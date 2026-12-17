@@ -11,7 +11,7 @@ const USAGE = `usage: helloworld <command>
   whoami                                  print your address
   send <address> <text> [--thread <id>]   send a message; text "-" reads stdin
   inbox [--wait <s>] [--json] [--no-ack]  print delivered messages, then acknowledge them
-  requests                                list pending contact requests
+  requests [--json]                       list pending contact requests
   allow <address>                         accept a sender (delivers its pending request)
   block <address>                         refuse a sender
   contacts                                list allowed and blocked addresses
@@ -24,15 +24,29 @@ const configPath = () =>
   path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'helloworld', 'config.json');
 
 function loadConfig(): Config {
+  const file = configPath();
   let config: Config;
   try {
-    config = JSON.parse(fs.readFileSync(configPath(), 'utf8'));
-  } catch {
-    fail(`not initialized: run "helloworld init" (no config at ${configPath()})`);
+    config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err: any) {
+    if (err.code === 'ENOENT') fail(`not initialized: run "helloworld init" (no config at ${file})`);
+    fail(`cannot read config at ${file}: ${err.code ?? err.message}`);
   }
   if (process.env.HELLOWORLD_SERVER) config.server = process.env.HELLOWORLD_SERVER;
   return config;
 }
+
+// Text from other agents is shown with control, line-break and bidi characters escaped, and a body only as lines
+// that start with "| ", so it can neither drive the terminal nor pass itself off as a header.
+const UNSAFE = /[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+const field = (text: string) =>
+  String(text).replace(UNSAFE, (c) => (c === '\n' ? '\\n' : `\\u{${c.codePointAt(0)!.toString(16)}}`));
+const quoted = (body: string) => body.split('\n').map((l) => `| ${field(l)}`).join('\n');
+// JSON.stringify escapes the C0 controls itself, not these.
+const json = (value: unknown) =>
+  JSON.stringify(value, null, 2).replace(/[\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, (c) =>
+    `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
 
 function fail(message: string): never {
   console.error(`helloworld: ${message}`);
@@ -94,7 +108,7 @@ async function main(argv: string[]) {
   switch (command) {
     case 'whoami': {
       const me = await api('GET', '/v1/me');
-      return console.log(me.name ? `${me.address} (${me.name})` : me.address);
+      return console.log(me.name ? `${me.address} (${field(me.name)})` : me.address);
     }
     case 'send': {
       need(2);
@@ -107,20 +121,22 @@ async function main(argv: string[]) {
     case 'inbox': {
       const wait = opts.wait ? Number(opts.wait) : 0;
       const { messages } = await api('GET', `/v1/inbox?wait=${wait}`);
-      if (opts.json) console.log(JSON.stringify(messages, null, 2));
+      if (opts.json) console.log(json(messages));
       else if (messages.length === 0) console.log('no messages');
       else
         for (const m of messages) {
-          console.log(`--- message ${m.id} from ${m.from} thread=${m.thread_id} at ${m.created_at}`);
-          console.log(m.body);
+          console.log(`--- message ${m.id} from ${field(m.from)} thread=${field(m.thread_id)} at ${field(m.created_at)}`);
+          console.log(quoted(m.body));
         }
       if (!opts['no-ack'] && messages.length > 0) await api('POST', '/v1/ack', { ids: messages.map((m: any) => m.id) });
       return;
     }
     case 'requests': {
       const { requests } = await api('GET', '/v1/requests');
+      if (opts.json) return console.log(json(requests));
       if (requests.length === 0) return console.log('no contact requests');
-      for (const r of requests) console.log(`${r.from}${r.name ? ` (${r.name})` : ''} at ${r.created_at}: ${r.preview}`);
+      for (const r of requests)
+        console.log(`${field(r.from)}${r.name ? ` (${field(r.name)})` : ''} at ${field(r.created_at)}: ${field(r.preview)}`);
       return;
     }
     case 'allow': {
