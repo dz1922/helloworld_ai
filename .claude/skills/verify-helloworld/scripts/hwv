@@ -24,6 +24,7 @@ usage: hwv <command>
   url                                             print the run's server URL
   note "<text>"                                   start a labelled step in the transcript
   expect <exit> <regex> <hwv command...>          run cli/http/db/config, check exit code and output; record PASS/FAIL
+  assert "<what it proves>" <command...>          run any command, PASS when it exits 0; record it
   verdict                                         print PASS/FAIL counts; exit 1 on any FAIL or no checks
   down                                            stop this run's server, delete its temp state, keep the evidence
   journey <name|all>                              run journeys/<name>.sh: its own up, drive, assert, down
@@ -240,9 +241,11 @@ cmd_cli() {
     in=$(mktemp "$STATE/in.XXXXXX")
     cat > "$in"
   fi
+  local started
+  started=$(stamp)
   env "${envs[@]}" "$CLI_TS" "$@" < "$in" > "$out" 2> "$err" || code=$?
 
-  record "" "[$(stamp) $agent] \$ $([ $server_env = 0 ] && echo '(no HELLOWORLD_SERVER) ')helloworld $(shell_words "$@")"
+  record "" "[$started $agent] \$ $([ $server_env = 0 ] && echo '(no HELLOWORLD_SERVER) ')helloworld $(shell_words "$@")"
   [ "$in" = /dev/null ] || record_stream stdin "$in"
   record_stream stdout "$out"
   record_stream stderr "$err"
@@ -308,7 +311,7 @@ cmd_url() { load; echo "$URL"; }
 cmd_note() {
   load
   record "" "=== $*"
-  printf '%s' "$*" > "$RUN/step"
+  printf '%s' "$*" > "$RUN/.step"
 }
 
 cmd_expect() {
@@ -317,21 +320,33 @@ cmd_expect() {
   shift 2
   case $1 in cli | http | db | config) ;; *) die "expect: wraps cli, http, db or config, got '$1'" ;; esac
   load
-  local out err code=0 text verdict=PASS step=''
+  local out err code=0 text verdict=PASS
   out=$(mktemp "$STATE/out.XXXXXX"); err=$(mktemp "$STATE/err.XXXXXX")
   "$SCRIPTS/hwv" "$@" > "$out" 2> "$err" || code=$?
   [ "$code" = 2 ] && { cat "$err" >&2; die "expect: the wrapped command is not valid"; }
   text=$(cat "$out" "$err")
   { [ "$code" = "$want" ] && [[ $text =~ $re ]]; } || verdict=FAIL
-  [ -f "$RUN/step" ] && step=$(cat "$RUN/step")
-  record "$verdict: wanted exit $want and output ~ /$re/; got exit $code"
-  printf '%s\t%s\t%s\t%s\t%s\n' "$(stamp)" "$verdict" "$step" "exit $want ~ /$re/" "$(shell_words "$@")" >> "$RUN/results.tsv"
   cat "$out"
   cat "$err" >&2
-  if [ $verdict = FAIL ]; then
-    echo "hwv: FAIL [$step]: hwv $* wanted exit $want and /$re/, got exit $code" >&2
-    return 1
-  fi
+  result "$verdict" "exit $want ~ /$re/" "hwv $(shell_words "$@")" "got exit $code"
+}
+
+cmd_assert() {
+  [ $# -ge 2 ] || die "assert: usage: hwv assert \"<what it proves>\" <command...>"
+  local what=$1 verdict=PASS code=0
+  shift
+  load
+  "$@" > /dev/null 2>&1 || code=$?
+  [ $code = 0 ] || verdict=FAIL
+  result "$verdict" "$what" "$(shell_words "$@")" "exit $code"
+}
+
+result() { # <PASS|FAIL> <expectation> <command> <actual>: record one check; return 1 on FAIL
+  local step=''
+  [ -f "$RUN/.step" ] && step=$(cat "$RUN/.step")
+  record "$1: $2 <- $3; $4"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(stamp)" "$1" "$step" "$2" "$3" >> "$RUN/results.tsv"
+  [ "$1" = PASS ] || { echo "hwv: FAIL [$step]: $3: wanted $2, $4" >&2; return 1; }
 }
 
 counts() { # prints "<pass> <fail>"
@@ -406,7 +421,7 @@ cmd_journey() {
 command=$1
 shift
 case $command in
-  up | doctor | cli | http | db | config | url | note | expect | verdict | down | journey) "cmd_$command" "$@" ;;
+  up | doctor | cli | http | db | config | url | note | expect | assert | verdict | down | journey) "cmd_$command" "$@" ;;
   help | -h | --help) usage ;;
   *) usage >&2; exit 2 ;;
 esac
