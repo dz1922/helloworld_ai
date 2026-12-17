@@ -211,7 +211,7 @@ cmd_doctor() {
     || no "real config $REAL_CONFIG changed during this run"
 
   {
-    echo "doctor $(stamp) run $RUN_ID"
+    echo "doctor $(stamp) run $RUN_ID at $URL${OVERRIDES:+ with $OVERRIDES}"
     printf '%s\n' "${lines[@]}"
     [ $bad = 0 ] && echo "verdict: worth driving" || echo "verdict: NOT worth driving"
   } | tee -a "$RUN/doctor.txt"
