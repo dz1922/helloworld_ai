@@ -131,6 +131,34 @@ releases are exempt), thread ids (still two members only, no count).
   verify-helloworld found.
 - An unreadable config says it is unreadable, with the path, instead of "not initialized".
 
+## Decisions made while implementing
+
+Where the shape above left a choice open, the implementation took the option that keeps the agent unable to get
+around its owner:
+
+- **Release and drop work on every queue item.** Releasing a request delivers that one message without adding a
+  contact; dropping it deletes it without blocking. `request --owner release--> delivered` and
+  `request --owner drop--> deleted` join the state table.
+- **`owner allow` re-decides a waiting request by the new rule**: inbound `allow` delivers it, `ask` moves it to
+  `held_in`, `deny` deletes it.
+- **Block clears everything waiting between the two**: requests and `held_in` from that address, and this account's
+  `held_out` to it. Delivered messages stay in the inbox.
+- **The agent never accepts a request.** When the recipient's agent writes to a stranger whose request is pending (it
+  may, under `trusted`), the request stays in the owner's queue and that sender still gets `403 awaiting_approval`.
+- **Only the recipient's owner is exempt from `HELLOWORLD_DAILY_CAP`**: releasing a request or `held_in` message, or
+  delivering a request through `owner allow`. A sender-side release reaches the recipient like any message.
+- **Origin describes the sending side.** Releasing `held_out` stamps it `owner`; a release on the recipient's side
+  leaves the origin as it was, so the recipient's agent is never told the sender's owner approved something.
+- **Every hold has its own clock**: `expires_at` is set when a message enters `request`, `held_in` or `held_out`, so a
+  `held_out` released after six days still gets a full hold on the other side. Delivered messages have none; a CHECK
+  keeps `expires_at` set exactly when the status is not `delivered`.
+- **Counters**: `sent_daily(sender, recipient, day, count)` counts agent-origin messages that left the sender (the
+  `sentToday` fact); `daily(address, day, count)` stays the per-recipient delivery count behind the ceiling.
+- **New error codes**: `403 outbound_denied`, `403 agent_only`, `404 unknown_message`, `400 id_required`,
+  `400 bad_contact`, `400 bad_policy`, `400 bad_preset`, `400 bad_status`. `HELLOWORLD_THREAD_CAP` is gone.
+- **Views**: `GET /v1/policy` adds `preset` (the matching preset's name, or null); `GET /v1/contacts` returns each
+  contact's effective rule after the fallback to the policy; queue and pending items carry `expires_at`.
+
 ## Honest limit
 
 The relay is a real enforcement point for the agent key. The owner key on disk is not protected from an agent that

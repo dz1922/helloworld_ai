@@ -1,15 +1,29 @@
-// helloworld relay: accounts, allow lists, contact requests and inboxes over plain HTTP + SQLite.
+// helloworld relay: accounts with an agent key and an owner key, the owner's policy enforced on every message,
+// messages held for an owner, and inboxes, over plain HTTP + SQLite.
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  PRESETS,
+  inbound,
+  outbound,
+  parseContact,
+  parsePolicy,
+  rule,
+  type Contact,
+  type Facts,
+  type Origin,
+  type Policy,
+  type Preset,
+} from './policy.ts';
 
 export type Config = {
   port: number;
   host?: string;
   db: string;
   maxBody: number; // bytes in one message body
-  threadCap: number; // messages per thread
-  dailyCap: number; // delivered messages per recipient per UTC day
+  dailyCap: number; // delivered messages per recipient per UTC day; releases by the recipient's owner are exempt
+  holdDays: number; // days a request or held message waits for an owner before it is deleted
   accountsPerHour: number; // account creations per client IP per hour
 };
 
@@ -20,30 +34,50 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
     host: env.HELLOWORLD_HOST || undefined,
     db: env.HELLOWORLD_DB || 'helloworld.db',
     maxBody: num('HELLOWORLD_MAX_BODY', 64 * 1024),
-    threadCap: num('HELLOWORLD_THREAD_CAP', 20),
     dailyCap: num('HELLOWORLD_DAILY_CAP', 200),
+    holdDays: num('HELLOWORLD_HOLD_DAYS', 7),
     accountsPerHour: num('HELLOWORLD_ACCOUNTS_PER_HOUR', 10),
   };
 }
 
+// messages.status: `request` (a stranger's first message) and `held_in` wait for the recipient's owner, `held_out`
+// for the sender's owner; each is deleted at expires_at. `delivered` waits in the inbox until acknowledged.
 const SCHEMA = `
-CREATE TABLE IF NOT EXISTS accounts (address TEXT PRIMARY KEY, name TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS accounts (
+  address TEXT PRIMARY KEY, name TEXT, policy TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS keys (
   key_hash TEXT PRIMARY KEY, address TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('agent', 'owner')));
 CREATE TABLE IF NOT EXISTS contacts (
-  owner TEXT NOT NULL, address TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('allow', 'block')),
-  PRIMARY KEY (owner, address));
-CREATE TABLE IF NOT EXISTS threads (
-  id TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, count INTEGER NOT NULL);
+  owner TEXT NOT NULL, address TEXT NOT NULL,
+  inbound TEXT CHECK (inbound IN ('allow', 'ask', 'deny')), outbound TEXT CHECK (outbound IN ('allow', 'ask', 'deny')),
+  daily INTEGER CHECK (daily >= 0), PRIMARY KEY (owner, address));
+CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, thread_id TEXT NOT NULL,
   body TEXT NOT NULL, origin TEXT NOT NULL CHECK (origin IN ('agent', 'owner')),
-  status TEXT NOT NULL CHECK (status IN ('pending', 'delivered')), created_at TEXT NOT NULL);
+  status TEXT NOT NULL CHECK (status IN ('request', 'held_in', 'held_out', 'delivered')),
+  expires_at TEXT, created_at TEXT NOT NULL, CHECK ((status = 'delivered') = (expires_at IS NULL)));
 CREATE INDEX IF NOT EXISTS messages_inbox ON messages (recipient, status, id);
-CREATE UNIQUE INDEX IF NOT EXISTS one_request ON messages (sender, recipient) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS messages_sent ON messages (sender, status, id);
+CREATE INDEX IF NOT EXISTS messages_expiry ON messages (expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS one_request ON messages (sender, recipient) WHERE status = 'request';
 CREATE TABLE IF NOT EXISTS daily (
   address TEXT NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (address, day));
+CREATE TABLE IF NOT EXISTS sent_daily (
+  sender TEXT NOT NULL, recipient TEXT NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL,
+  PRIMARY KEY (sender, recipient, day));
 `;
+
+type Status = 'request' | 'held_in' | 'held_out' | 'delivered';
+// What a sender is told: whether its own owner holds the message, not how the recipient's side handles it.
+const SEEN: Record<Status, string> = {
+  delivered: 'delivered',
+  held_out: 'pending_owner',
+  held_in: 'pending_recipient',
+  request: 'pending_recipient',
+};
+// The messages waiting for the owner of the account bound twice, as `?, ?`.
+const QUEUED = "((m.recipient = ? AND m.status IN ('request', 'held_in')) OR (m.sender = ? AND m.status = 'held_out'))";
 
 class HttpError extends Error {
   status: number;
@@ -101,87 +135,157 @@ export function createRelay(config: Config): http.Server {
 
   const exists = (address: unknown) =>
     typeof address === 'string' && q('SELECT 1 FROM accounts WHERE address = ?').get(address) !== undefined;
-  const contactKind = (owner: string, address: string) =>
-    (q('SELECT kind FROM contacts WHERE owner = ? AND address = ?').get(owner, address) as { kind: string } | undefined)
-      ?.kind;
-  const setContact = (owner: string, address: string, kind: 'allow' | 'block') =>
-    q('INSERT INTO contacts (owner, address, kind) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET kind = excluded.kind').run(
-      owner,
-      address,
-      kind,
-    );
-  const countDelivery = (recipient: string, n: number) =>
-    q('INSERT INTO daily (address, day, count) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET count = count + excluded.count').run(
-      recipient,
-      today(),
-      n,
-    );
-  // Allow `address` for `owner` and deliver its pending request, if any. Returns how many were delivered.
-  const allow = (owner: string, address: string) => {
-    setContact(owner, address, 'allow');
-    const { changes } = q(
-      "UPDATE messages SET status = 'delivered' WHERE sender = ? AND recipient = ? AND status = 'pending'",
-    ).run(address, owner);
-    if (changes) countDelivery(owner, Number(changes));
-    return Number(changes);
-  };
+  const policyOf = (address: string): Policy =>
+    JSON.parse((q('SELECT policy FROM accounts WHERE address = ?').get(address) as { policy: string }).policy);
+  const contactOf = (owner: string, address: string) =>
+    (q('SELECT inbound, outbound, daily FROM contacts WHERE owner = ? AND address = ?').get(owner, address) as
+      | Contact
+      | undefined) ?? null;
+  const setContact = (owner: string, address: string, c: Contact) =>
+    q(
+      `INSERT INTO contacts (owner, address, inbound, outbound, daily) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT DO UPDATE SET inbound = excluded.inbound, outbound = excluded.outbound, daily = excluded.daily`,
+    ).run(owner, address, c.inbound, c.outbound, c.daily);
+
   const deliveredToday = (recipient: string) =>
     ((q('SELECT count FROM daily WHERE address = ? AND day = ?').get(recipient, today()) as { count: number } | undefined)
       ?.count ?? 0);
+  const countDelivery = (recipient: string) =>
+    q('INSERT INTO daily (address, day, count) VALUES (?, ?, 1) ON CONFLICT DO UPDATE SET count = count + 1').run(
+      recipient,
+      today(),
+    );
+  const facts = (sender: string, recipient: string, origin: Origin): Facts => ({
+    origin,
+    sentToday:
+      (q('SELECT count FROM sent_daily WHERE sender = ? AND recipient = ? AND day = ?').get(sender, recipient, today()) as
+        | { count: number }
+        | undefined)?.count ?? 0,
+    hasPendingRequest:
+      q("SELECT 1 FROM messages WHERE sender = ? AND recipient = ? AND status = 'request'").get(sender, recipient) !==
+      undefined,
+  });
+
+  const expiry = (status: Status) =>
+    status === 'delivered' ? null : new Date(Date.now() + config.holdDays * 86_400_000).toISOString();
+  const move = (id: number, status: Status) =>
+    q('UPDATE messages SET status = ?, expires_at = ? WHERE id = ?').run(status, expiry(status), id);
+  const expire = () =>
+    q("DELETE FROM messages WHERE status IN ('request', 'held_in', 'held_out') AND expires_at <= ?").run(now());
   const inbox = (address: string) =>
     q(
       `SELECT id, sender AS "from", thread_id, origin, body, created_at FROM messages
        WHERE recipient = ? AND status = 'delivered' ORDER BY id`,
     ).all(address);
 
-  function send(from: string, origin: 'agent' | 'owner', input: any) {
+  // The message leaves its sender. The recipient's policy places it or refuses it; a stranger recipient becomes the
+  // sender's contact; an agent's message counts toward the pair's daily limit.
+  function leave(from: string, to: string, f: Facts): Status {
+    const verdict = inbound(policyOf(to), contactOf(to, from), f);
+    if (verdict === 'blocked' || verdict === 'not_accepting' || verdict === 'awaiting_approval') {
+      throw new HttpError(403, verdict);
+    }
+    const status = ({ deliver: 'delivered', hold: 'held_in', request: 'request' } as const)[verdict];
+    if (status === 'delivered') {
+      if (deliveredToday(to) >= config.dailyCap) throw new HttpError(429, 'daily_limit');
+      countDelivery(to);
+    }
+    if (!contactOf(from, to)) setContact(from, to, { inbound: null, outbound: null, daily: null });
+    if (f.origin === 'agent') {
+      q(
+        'INSERT INTO sent_daily (sender, recipient, day, count) VALUES (?, ?, ?, 1) ON CONFLICT DO UPDATE SET count = count + 1',
+      ).run(from, to, today());
+    }
+    return status;
+  }
+
+  function send(from: string, origin: Origin, input: any) {
     const { to, body, thread_id } = input ?? {};
     if (typeof body !== 'string' || body.length === 0) throw new HttpError(400, 'body_required');
     if (Buffer.byteLength(body) > config.maxBody) throw new HttpError(413, 'body_too_large');
     if (to === from) throw new HttpError(400, 'cannot_send_to_self');
     if (!exists(to)) throw new HttpError(404, 'unknown_address');
 
-    const kind = contactKind(to, from);
-    if (kind === 'block') throw new HttpError(403, 'blocked');
-    const pending = q("SELECT 1 FROM messages WHERE sender = ? AND recipient = ? AND status = 'pending'").get(from, to);
-    if (pending) throw new HttpError(403, 'awaiting_approval');
-
     let threadId: string;
     if (thread_id === undefined || thread_id === null) {
       threadId = randomId('t_', 12);
-      q('INSERT INTO threads (id, a, b, count) VALUES (?, ?, ?, 0)').run(threadId, from, to);
+      q('INSERT INTO threads (id, a, b) VALUES (?, ?, ?)').run(threadId, from, to);
     } else {
-      const thread = q('SELECT a, b, count FROM threads WHERE id = ?').get(String(thread_id)) as any;
+      const thread = q('SELECT a, b FROM threads WHERE id = ?').get(String(thread_id)) as any;
       const members = thread && [thread.a, thread.b].sort().join() === [from, to].sort().join();
       if (!members) throw new HttpError(404, 'unknown_thread');
-      if (thread.count >= config.threadCap) throw new HttpError(429, 'thread_limit');
       threadId = String(thread_id);
     }
 
-    const status = kind === 'allow' ? 'delivered' : 'pending';
-    if (status === 'delivered' && deliveredToday(to) >= config.dailyCap) throw new HttpError(429, 'daily_limit');
-
+    const f = facts(from, to, origin);
+    const verdict = outbound(policyOf(from), contactOf(from, to), f);
+    if (verdict === 'reject') throw new HttpError(403, 'outbound_denied');
+    const status = verdict === 'hold' ? 'held_out' : leave(from, to, f);
     const { lastInsertRowid } = q(
-      'INSERT INTO messages (sender, recipient, thread_id, body, origin, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(from, to, threadId, body, origin, status, now());
-    q('UPDATE threads SET count = count + 1 WHERE id = ?').run(threadId);
-    if (status === 'delivered') countDelivery(to, 1);
-    const repliesDelivered = allow(from, to); // sending to B means B may reply
-    return {
-      result: { id: Number(lastInsertRowid), thread_id: threadId, status: status === 'pending' ? 'pending_approval' : status },
-      wake: [status === 'delivered' && to, repliesDelivered > 0 && from].filter((a): a is string => !!a),
-    };
+      `INSERT INTO messages (sender, recipient, thread_id, body, origin, status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(from, to, threadId, body, origin, status, expiry(status), now());
+    return { id: Number(lastInsertRowid), thread_id: threadId, to: to as string, status };
   }
+
+  // An owner releases one message from their queue.
+  function release(owner: string, id: unknown): { id: number; status: Status; recipient: string } {
+    const m = queued(owner, id);
+    if (m.status === 'held_out') {
+      // The sender's owner sends it on as their own message; the recipient's policy still applies.
+      const status = leave(owner, m.recipient, facts(owner, m.recipient, 'owner'));
+      q("UPDATE messages SET status = ?, expires_at = ?, origin = 'owner' WHERE id = ?").run(status, expiry(status), m.id);
+      return { id: m.id, status, recipient: m.recipient };
+    }
+    // The recipient's owner delivers it, past the daily cap.
+    countDelivery(owner);
+    move(m.id, 'delivered');
+    return { id: m.id, status: 'delivered', recipient: owner };
+  }
+
+  function queued(owner: string, id: unknown) {
+    if (!Number.isInteger(id)) throw new HttpError(400, 'id_required');
+    const m = q(`SELECT id, recipient, status FROM messages m WHERE id = ? AND ${QUEUED}`).get(id as number, owner, owner);
+    if (!m) throw new HttpError(404, 'unknown_message');
+    return m as { id: number; recipient: string; status: Status };
+  }
+
+  // The owner adds or changes a contact. A request from that address waiting for them follows the new rule.
+  function allow(owner: string, address: string, contact: Contact) {
+    setContact(owner, address, contact);
+    const request = q("SELECT id FROM messages WHERE sender = ? AND recipient = ? AND status = 'request'").get(
+      address,
+      owner,
+    ) as { id: number } | undefined;
+    if (!request) return 0;
+    const action = rule(policyOf(owner), contact).inbound;
+    if (action === 'deny') q('DELETE FROM messages WHERE id = ?').run(request.id);
+    else if (action === 'ask') move(request.id, 'held_in');
+    else {
+      countDelivery(owner);
+      move(request.id, 'delivered');
+    }
+    return action === 'allow' ? 1 : 0;
+  }
+
+  const policyView = (address: string) => {
+    const policy = policyOf(address);
+    const preset = Object.keys(PRESETS).find((name) => JSON.stringify(PRESETS[name as Preset]) === JSON.stringify(policy));
+    return { preset: preset ?? null, ...policy };
+  };
 
   async function route(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<unknown> {
     const path = url.pathname;
     const method = req.method;
     if (method === 'GET' && path === '/health') return { ok: true };
+    expire();
 
     if (method === 'POST' && path === '/v1/accounts') {
       const input = await readJson(req, 4096);
-      const name = input?.name;
+      const { name, preset = 'cautious' } = input ?? {};
       if (name !== undefined && (typeof name !== 'string' || name.length > 64)) throw new HttpError(400, 'bad_name');
+      const policy = parsePolicy({ preset });
+      if (!policy) throw new HttpError(400, 'bad_preset');
       if (!allowCreation(req.socket.remoteAddress ?? '')) throw new HttpError(429, 'rate_limited');
       const agentKey = 'hwk_' + crypto.randomBytes(24).toString('base64url');
       const ownerKey = 'hwo_' + crypto.randomBytes(24).toString('base64url');
@@ -189,7 +293,12 @@ export function createRelay(config: Config): http.Server {
       do address = randomId('hw_', 8);
       while (exists(address));
       tx(() => {
-        q('INSERT INTO accounts (address, name, created_at) VALUES (?, ?, ?)').run(address, name ?? null, now());
+        q('INSERT INTO accounts (address, name, policy, created_at) VALUES (?, ?, ?, ?)').run(
+          address,
+          name ?? null,
+          JSON.stringify(policy),
+          now(),
+        );
         const key = q('INSERT INTO keys (key_hash, address, role) VALUES (?, ?, ?)');
         key.run(hash(agentKey), address, 'agent');
         key.run(hash(ownerKey), address, 'owner');
@@ -207,6 +316,11 @@ export function createRelay(config: Config): http.Server {
       : undefined;
     if (!account) throw new HttpError(401, 'unauthorized');
     const me: string = account.address;
+    const other = (address: unknown) => {
+      if (!exists(address)) throw new HttpError(404, 'unknown_address');
+      if (address === me) throw new HttpError(400, 'cannot_contact_self');
+      return address as string;
+    };
 
     if (method === 'GET' && path === '/v1/me') return { address: me, name: account.name };
     const ownerRoute = path.startsWith('/v1/owner/');
@@ -216,8 +330,8 @@ export function createRelay(config: Config): http.Server {
     if (method === 'POST' && (path === '/v1/messages' || path === '/v1/owner/messages')) {
       const input = await readJson(req, config.maxBody * 8 + 4096);
       const sent = tx(() => send(me, account.role, input));
-      sent.wake.forEach(wake);
-      return sent.result;
+      if (sent.status === 'delivered') wake(sent.to);
+      return { id: sent.id, thread_id: sent.thread_id, status: SEEN[sent.status] };
     }
 
     if (method === 'GET' && path === '/v1/inbox') {
@@ -248,42 +362,77 @@ export function createRelay(config: Config): http.Server {
       return { acked };
     }
 
-    if (method === 'GET' && path === '/v1/requests') {
-      const rows = q(
-        `SELECT m.sender AS "from", a.name, substr(m.body, 1, 100) AS preview, m.created_at FROM messages m
-         JOIN accounts a ON a.address = m.sender WHERE m.recipient = ? AND m.status = 'pending' ORDER BY m.id`,
-      ).all(me);
-      return { requests: rows };
-    }
+    if (method === 'GET' && path === '/v1/policy') return policyView(me);
 
     if (method === 'GET' && path === '/v1/contacts') {
-      const rows = q('SELECT address, kind FROM contacts WHERE owner = ? ORDER BY address').all(me) as any[];
-      return {
-        allowed: rows.filter((r) => r.kind === 'allow').map((r) => r.address),
-        blocked: rows.filter((r) => r.kind === 'block').map((r) => r.address),
-      };
+      const policy = policyOf(me);
+      const rows = q('SELECT address, inbound, outbound, daily FROM contacts WHERE owner = ? ORDER BY address').all(me) as any[];
+      return { contacts: rows.map((c) => ({ address: c.address, ...rule(policy, c) })) };
     }
 
-    if (method === 'POST' && (path === '/v1/contacts/allow' || path === '/v1/contacts/block')) {
-      const { address } = (await readJson(req, 4096)) ?? {};
-      if (!exists(address)) throw new HttpError(404, 'unknown_address');
-      if (address === me) throw new HttpError(400, 'cannot_contact_self');
-      if (path.endsWith('/block')) {
-        tx(() => {
-          setContact(me, address, 'block');
-          q("DELETE FROM messages WHERE sender = ? AND recipient = ? AND status = 'pending'").run(address, me);
-        });
-        return { ok: true };
-      }
-      const delivered = tx(() => allow(me, address));
+    if (method === 'GET' && path === '/v1/sent') {
+      if ((url.searchParams.get('status') ?? 'pending_owner') !== 'pending_owner') throw new HttpError(400, 'bad_status');
+      const messages = q(
+        `SELECT id, recipient AS "to", thread_id, body, created_at, expires_at FROM messages
+         WHERE sender = ? AND status = 'held_out' ORDER BY id`,
+      ).all(me);
+      return { messages };
+    }
+
+    if (method === 'GET' && path === '/v1/owner/queue') {
+      const queue = q(
+        `SELECT m.id, m.status, m.sender AS "from", a.name, m.recipient AS "to", m.thread_id, m.origin, m.body,
+         m.created_at, m.expires_at FROM messages m JOIN accounts a ON a.address = m.sender WHERE ${QUEUED} ORDER BY m.id`,
+      ).all(me, me);
+      return { queue };
+    }
+
+    if (method === 'POST' && path === '/v1/owner/release') {
+      const { id } = (await readJson(req, 4096)) ?? {};
+      const released = tx(() => release(me, id));
+      if (released.status === 'delivered') wake(released.recipient);
+      return { id: released.id, status: SEEN[released.status] };
+    }
+
+    if (method === 'POST' && path === '/v1/owner/drop') {
+      const { id } = (await readJson(req, 4096)) ?? {};
+      q('DELETE FROM messages WHERE id = ?').run(queued(me, id).id);
+      return { ok: true };
+    }
+
+    if (method === 'POST' && path === '/v1/owner/contacts') {
+      const input = (await readJson(req, 4096)) ?? {};
+      const address = other(input.address);
+      const contact = parseContact(input);
+      if (!contact) throw new HttpError(400, 'bad_contact');
+      const delivered = tx(() => allow(me, address, contact));
       if (delivered) wake(me);
       return { ok: true, delivered };
     }
 
-    if (method === 'DELETE' && path.startsWith('/v1/contacts/')) {
-      const address = decodeURIComponent(path.slice('/v1/contacts/'.length));
+    if (method === 'POST' && path === '/v1/owner/block') {
+      const address = other(((await readJson(req, 4096)) ?? {}).address);
+      tx(() => {
+        setContact(me, address, { inbound: 'deny', outbound: 'deny', daily: null });
+        q(
+          `DELETE FROM messages WHERE (sender = ? AND recipient = ? AND status IN ('request', 'held_in'))
+           OR (sender = ? AND recipient = ? AND status = 'held_out')`,
+        ).run(address, me, me, address);
+      });
+      return { ok: true };
+    }
+
+    if (method === 'DELETE' && path.startsWith('/v1/owner/contacts/')) {
+      const address = decodeURIComponent(path.slice('/v1/owner/contacts/'.length));
       const { changes } = q('DELETE FROM contacts WHERE owner = ? AND address = ?').run(me, address);
       return { ok: true, removed: Number(changes) > 0 };
+    }
+
+    if (method === 'PUT' && path === '/v1/owner/policy') {
+      const policy = parsePolicy(await readJson(req, 4096));
+      if (!policy) throw new HttpError(400, 'bad_policy');
+      q('UPDATE accounts SET policy = ? WHERE address = ?').run(JSON.stringify(policy), me);
+      return policyView(me);
     }
 
     throw new HttpError(404, 'not_found');

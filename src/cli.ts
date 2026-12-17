@@ -7,15 +7,27 @@ import { parseArgs } from 'node:util';
 
 const USAGE = `usage: helloworld <command>
 
-  init [--name <name>] [--server <url>]   create an account (once) and save it
+Agent commands, with the key in the config file:
+  init [--name <name>] [--server <url>] [--preset <p>]   create an account (once) and save it
   whoami                                  print your address
   send <address> <text> [--thread <id>]   send a message; text "-" reads stdin
   inbox [--wait <s>] [--json] [--no-ack]  print delivered messages, then acknowledge them
-  requests [--json]                       list pending contact requests
-  allow <address>                         accept a sender (delivers its pending request)
-  block <address>                         refuse a sender
-  contacts                                list allowed and blocked addresses
+  pending [--json]                        list your messages waiting for your owner
+  policy                                  print the policy your owner set
+  contacts                                list your contacts and their rules
 
+Owner commands, for the human, with HELLOWORLD_OWNER_KEY or --owner-key-file <path>:
+  owner queue [--json]                    contact requests and held messages, with full bodies
+  owner release <id>                      let a held message through
+  owner drop <id>                         delete a held message
+  owner allow <address> [--inbound <a>] [--outbound <a>] [--daily <n>]
+                                          add or change a contact; <a> is allow, ask or deny
+  owner block <address>                   refuse an address both ways
+  owner forget <address>                  remove a contact
+  owner policy <trusted|cautious|manual>  replace the policy with a preset
+  owner send <address> <text> [--thread <id>]   send as the owner
+
+Presets: trusted, cautious (the default), manual. See docs/specs/inbox-policy.md.
 HELLOWORLD_SERVER overrides the server URL. Config: $XDG_CONFIG_HOME/helloworld/config.json`;
 
 type Config = { server: string; address: string; key: string };
@@ -47,6 +59,30 @@ const json = (value: unknown) =>
   JSON.stringify(value, null, 2).replace(/[\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, (c) =>
     `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
   );
+
+function ownerKey(file: string | undefined): string {
+  if (file) {
+    try {
+      return fs.readFileSync(file, 'utf8').trim();
+    } catch (err: any) {
+      fail(`cannot read owner key file ${file}: ${err.code ?? err.message}`);
+    }
+  }
+  if (process.env.HELLOWORLD_OWNER_KEY) return process.env.HELLOWORLD_OWNER_KEY.trim();
+  fail('owner commands need the owner key: set HELLOWORLD_OWNER_KEY or pass --owner-key-file <path>');
+}
+
+const NOTE: Record<string, string> = {
+  pending_owner: ' (held until your owner releases it)',
+  pending_recipient: " (held on the recipient's side until their owner accepts it)",
+};
+const printSent = (sent: any) => console.log(`${sent.status} id=${sent.id} thread=${sent.thread_id}${NOTE[sent.status] ?? ''}`);
+const ruleText = (r: any) => `inbound=${r.inbound} outbound=${r.outbound} daily=${r.daily}`;
+const printPolicy = (p: any) => {
+  console.log(`preset: ${p.preset ?? '(custom)'}`);
+  console.log(`contacts: ${ruleText(p.contacts)}`);
+  console.log(`strangers: inbound=${p.strangers.inbound} outbound=${p.strangers.outbound}`);
+};
 
 function writePrivate(file: string, text: string) {
   fs.writeFileSync(file, text, { mode: 0o600 });
@@ -81,12 +117,20 @@ async function main(argv: string[]) {
       server: { type: 'string' },
       thread: { type: 'string' },
       wait: { type: 'string' },
+      preset: { type: 'string' },
+      inbound: { type: 'string' },
+      outbound: { type: 'string' },
+      daily: { type: 'string' },
+      'owner-key-file': { type: 'string' },
       json: { type: 'boolean' },
       'no-ack': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
-  const [command, ...args] = positionals;
+  // `owner <sub>` is one command here; it runs with the owner key instead of the agent's.
+  const owner = positionals[0] === 'owner';
+  const command = owner ? `owner ${positionals[1] ?? ''}`.trim() : positionals[0];
+  const args = positionals.slice(owner ? 2 : 1);
   const need = (n: number) => {
     if (args.length < n) fail(`missing argument\n\n${USAGE}`);
   };
@@ -100,7 +144,7 @@ async function main(argv: string[]) {
       return console.log(`already initialized as ${existing.address} (${file})`);
     }
     const server = process.env.HELLOWORLD_SERVER || opts.server || 'http://localhost:8787';
-    const account = await call(server, 'POST', '/v1/accounts', undefined, opts.name ? { name: opts.name } : {});
+    const account = await call(server, 'POST', '/v1/accounts', undefined, { name: opts.name, preset: opts.preset });
     const ownerFile = path.join(path.dirname(file), 'owner.key');
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     writePrivate(ownerFile, account.owner_key + '\n');
@@ -112,21 +156,22 @@ async function main(argv: string[]) {
     return console.log(account.address);
   }
 
-  const { server, key } = loadConfig();
-  const api = (method: string, route: string, body?: unknown) => call(server, method, route, key, body);
+  const config = loadConfig();
+  const key = owner ? ownerKey(opts['owner-key-file']) : config.key;
+  const api = (method: string, route: string, body?: unknown) => call(config.server, method, route, key, body);
 
   switch (command) {
     case 'whoami': {
       const me = await api('GET', '/v1/me');
       return console.log(me.name ? `${me.address} (${field(me.name)})` : me.address);
     }
-    case 'send': {
+    case 'send':
+    case 'owner send': {
       need(2);
       const [to, text] = args;
       const body = text === '-' ? fs.readFileSync(0, 'utf8') : text;
-      const sent = await api('POST', '/v1/messages', { to, body, thread_id: opts.thread });
-      const note = sent.status === 'pending_approval' ? ' (held as a contact request until the recipient allows you)' : '';
-      return console.log(`${sent.status} id=${sent.id} thread=${sent.thread_id}${note}`);
+      const route = owner ? '/v1/owner/messages' : '/v1/messages';
+      return printSent(await api('POST', route, { to, body, thread_id: opts.thread }));
     }
     case 'inbox': {
       const wait = opts.wait ? Number(opts.wait) : 0;
@@ -135,34 +180,76 @@ async function main(argv: string[]) {
       else if (messages.length === 0) console.log('no messages');
       else
         for (const m of messages) {
-          console.log(`--- message ${m.id} from ${field(m.from)} thread=${field(m.thread_id)} at ${field(m.created_at)}`);
+          console.log(
+            `--- message ${m.id} from ${field(m.from)} thread=${field(m.thread_id)} origin=${field(m.origin)} at ${field(m.created_at)}`,
+          );
           console.log(quoted(m.body));
         }
       if (!opts['no-ack'] && messages.length > 0) await api('POST', '/v1/ack', { ids: messages.map((m: any) => m.id) });
       return;
     }
-    case 'requests': {
-      const { requests } = await api('GET', '/v1/requests');
-      if (opts.json) return console.log(json(requests));
-      if (requests.length === 0) return console.log('no contact requests');
-      for (const r of requests)
-        console.log(`${field(r.from)}${r.name ? ` (${field(r.name)})` : ''} at ${field(r.created_at)}: ${field(r.preview)}`);
+    case 'pending': {
+      const { messages } = await api('GET', '/v1/sent?status=pending_owner');
+      if (opts.json) return console.log(json(messages));
+      if (messages.length === 0) return console.log('no messages waiting for your owner');
+      for (const m of messages) {
+        console.log(`--- pending ${m.id} to ${field(m.to)} thread=${field(m.thread_id)} at ${field(m.created_at)}, expires ${field(m.expires_at)}`);
+        console.log(quoted(m.body));
+      }
       return;
     }
-    case 'allow': {
-      need(1);
-      const { delivered } = await api('POST', '/v1/contacts/allow', { address: args[0] });
-      return console.log(`allowed ${args[0]}${delivered ? `; ${delivered} message moved to your inbox` : ''}`);
+    case 'policy':
+      return printPolicy(await api('GET', '/v1/policy'));
+    case 'contacts': {
+      const { contacts } = await api('GET', '/v1/contacts');
+      if (contacts.length === 0) return console.log('no contacts');
+      for (const c of contacts) console.log(`${field(c.address)} ${ruleText(c)}`);
+      return;
     }
-    case 'block': {
+    case 'owner queue': {
+      const { queue } = await api('GET', '/v1/owner/queue');
+      if (opts.json) return console.log(json(queue));
+      if (queue.length === 0) return console.log('nothing waiting for you');
+      for (const m of queue) {
+        const from = `${field(m.from)}${m.name ? ` (${field(m.name)})` : ''}`;
+        console.log(
+          `--- ${field(m.status)} ${m.id} from ${from} to ${field(m.to)} thread=${field(m.thread_id)} origin=${field(m.origin)} ` +
+            `at ${field(m.created_at)}, expires ${field(m.expires_at)}`,
+        );
+        console.log(quoted(m.body));
+      }
+      return;
+    }
+    case 'owner release': {
       need(1);
-      await api('POST', '/v1/contacts/block', { address: args[0] });
+      const released = await api('POST', '/v1/owner/release', { id: Number(args[0]) });
+      return console.log(`released ${released.id}: ${released.status}`);
+    }
+    case 'owner drop': {
+      need(1);
+      await api('POST', '/v1/owner/drop', { id: Number(args[0]) });
+      return console.log(`dropped ${args[0]}`);
+    }
+    case 'owner allow': {
+      need(1);
+      if (opts.daily !== undefined && !/^\d+$/.test(opts.daily)) fail('--daily takes a whole number');
+      const rule = { inbound: opts.inbound, outbound: opts.outbound, daily: opts.daily && Number(opts.daily) };
+      const { delivered } = await api('POST', '/v1/owner/contacts', { address: args[0], ...rule });
+      return console.log(`allowed ${args[0]}${delivered ? `; ${delivered} message moved to the inbox` : ''}`);
+    }
+    case 'owner block': {
+      need(1);
+      await api('POST', '/v1/owner/block', { address: args[0] });
       return console.log(`blocked ${args[0]}`);
     }
-    case 'contacts': {
-      const { allowed, blocked } = await api('GET', '/v1/contacts');
-      console.log(`allowed: ${allowed.join(' ') || '(none)'}`);
-      return console.log(`blocked: ${blocked.join(' ') || '(none)'}`);
+    case 'owner forget': {
+      need(1);
+      const { removed } = await api('DELETE', `/v1/owner/contacts/${encodeURIComponent(args[0])}`);
+      return console.log(removed ? `forgot ${args[0]}` : `${args[0]} was not a contact`);
+    }
+    case 'owner policy': {
+      need(1);
+      return printPolicy(await api('PUT', '/v1/owner/policy', { preset: args[0] }));
     }
     default:
       fail(`unknown command "${command}"\n\n${USAGE}`);
