@@ -39,12 +39,18 @@ async function setup(t: TestContext) {
 test('two agents talk through the CLI', async (t) => {
   const { url, cli, configFile } = await setup(t);
 
-  const alice = (await cli('alice', 'init', '--name', 'alice', '--server', url)).out;
+  const init = await cli('alice', 'init', '--name', 'alice', '--server', url);
+  const alice = init.out;
   const bob = (await cli('bob', 'init')).out;
   assert.match(alice, /^hw_[a-z0-9]{8}$/);
   assert.match(bob, /^hw_[a-z0-9]{8}$/);
-  assert.equal(fs.statSync(configFile('alice')).mode & 0o777, 0o600);
-  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(configFile('alice'), 'utf8'))).sort(), ['address', 'key', 'server']);
+  const ownerFile = path.join(path.dirname(configFile('alice')), 'owner.key');
+  assert.equal(init.err, `owner key saved to ${ownerFile}: it is for the human, not the agent. Move it into a password manager, then delete the file.`);
+  for (const file of [configFile('alice'), ownerFile]) assert.equal(fs.statSync(file).mode & 0o777, 0o600, file);
+  const config = JSON.parse(fs.readFileSync(configFile('alice'), 'utf8'));
+  assert.deepEqual(Object.keys(config).sort(), ['address', 'key', 'server']);
+  assert.match(config.key, /^hwk_/);
+  assert.match(fs.readFileSync(ownerFile, 'utf8'), /^hwo_\S+\n$/);
   assert.equal((await cli('alice', 'whoami')).out, `${alice} (alice)`);
   assert.match((await cli('alice', 'init')).out, /already initialized/);
 

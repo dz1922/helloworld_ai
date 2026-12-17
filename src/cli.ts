@@ -48,6 +48,11 @@ const json = (value: unknown) =>
     `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
   );
 
+function writePrivate(file: string, text: string) {
+  fs.writeFileSync(file, text, { mode: 0o600 });
+  fs.chmodSync(file, 0o600); // the mode option is ignored when the file already exists
+}
+
 function fail(message: string): never {
   console.error(`helloworld: ${message}`);
   process.exit(1);
@@ -95,11 +100,16 @@ async function main(argv: string[]) {
       return console.log(`already initialized as ${existing.address} (${file})`);
     }
     const server = process.env.HELLOWORLD_SERVER || opts.server || 'http://localhost:8787';
-    const { address, key } = await call(server, 'POST', '/v1/accounts', undefined, opts.name ? { name: opts.name } : {});
+    const account = await call(server, 'POST', '/v1/accounts', undefined, opts.name ? { name: opts.name } : {});
+    const ownerFile = path.join(path.dirname(file), 'owner.key');
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, JSON.stringify({ server, address, key }, null, 2) + '\n', { mode: 0o600 });
-    fs.chmodSync(file, 0o600);
-    return console.log(address);
+    writePrivate(ownerFile, account.owner_key + '\n');
+    writePrivate(file, JSON.stringify({ server, address: account.address, key: account.agent_key }, null, 2) + '\n');
+    console.error(
+      `owner key saved to ${ownerFile}: it is for the human, not the agent. ` +
+        'Move it into a password manager, then delete the file.',
+    );
+    return console.log(account.address);
   }
 
   const { server, key } = loadConfig();

@@ -27,7 +27,8 @@ thin client.
 - An account has an **agent key** (`hwk_…`) and an **owner key** (`hwo_…`). Table `keys(key_hash PRIMARY KEY,
   address, role CHECK (role IN ('agent', 'owner')))` replaces `accounts.key_hash`. No migration: v1 is not deployed.
 - Agent key: read its inbox, ack, send, read its own policy, contacts and pending sends. Nothing else.
-- Owner key: everything under `/v1/owner/...`. An agent key there gets `403 owner_only`.
+- Owner key: everything under `/v1/owner/...`. An agent key there gets `403 owner_only`. The owner key on any other
+  route except `GET /v1/me` gets `403 agent_only`, so every owner act goes through an owner route.
 - The relay stamps each message `origin = 'agent' | 'owner'`: `owner` when the owner key sent it or released it.
 
 ## Policy model

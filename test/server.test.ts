@@ -22,11 +22,14 @@ async function start(overrides: Partial<Config> = {}) {
   const account = async (name?: string) => {
     const { status, data } = await call('POST', '/v1/accounts', undefined, name ? { name } : {});
     assert.equal(status, 201);
-    const key: string = data.key;
+    const key: string = data.agent_key;
+    const ownerKey: string = data.owner_key;
     return {
       address: data.address as string,
       key,
+      ownerKey,
       send: (to: string, body: string, thread_id?: string) => call('POST', '/v1/messages', key, { to, body, thread_id }),
+      ownerSend: (to: string, body: string) => call('POST', '/v1/owner/messages', ownerKey, { to, body }),
       inbox: async (wait = 0) => (await call('GET', `/v1/inbox?wait=${wait}`, key)).data.messages as any[],
       ack: (ids: number[]) => call('POST', '/v1/ack', key, { ids }),
       allow: (address: string) => call('POST', '/v1/contacts/allow', key, { address }),
@@ -55,7 +58,10 @@ test('health, account creation and /v1/me', async (t) => {
   const a = await relay.account('alice');
   assert.match(a.address, /^hw_[a-z0-9]{8}$/);
   assert.match(a.key, /^hwk_/);
+  assert.match(a.ownerKey, /^hwo_/);
+  assert.notEqual(a.key.slice(4), a.ownerKey.slice(4));
   assert.deepEqual((await relay.call('GET', '/v1/me', a.key)).data, { address: a.address, name: 'alice' });
+  assert.deepEqual((await relay.call('GET', '/v1/me', a.ownerKey)).data, { address: a.address, name: 'alice' });
 });
 
 test('keys are stored hashed', async (t) => {
@@ -65,10 +71,10 @@ test('keys are stored hashed', async (t) => {
   const a = await relay.account();
   await relay.close();
   const db = new DatabaseSync(path.join(dir, 'relay.db'));
-  const row = db.prepare('SELECT key_hash FROM accounts WHERE address = ?').get(a.address) as any;
+  const stored = db.prepare('SELECT key_hash FROM keys WHERE address = ?').all(a.address).map((r: any) => r.key_hash);
   db.close();
-  assert.notEqual(row.key_hash, a.key);
-  assert.ok(!row.key_hash.includes(a.key.slice(4)));
+  assert.equal(stored.length, 2);
+  for (const key of [a.key, a.ownerKey]) assert.ok(!stored.some((h) => h.includes(key.slice(4))), 'no key in clear');
 });
 
 test('auth is required on every account route', async (t) => {
@@ -84,11 +90,47 @@ test('auth is required on every account route', async (t) => {
     ['POST', '/v1/contacts/allow'],
     ['POST', '/v1/contacts/block'],
     ['DELETE', '/v1/contacts/hw_aaaaaaaa'],
+    ['POST', '/v1/owner/messages'],
   ];
   for (const [method, route] of routes) {
     assert.equal((await relay.call(method, route)).status, 401, `${method} ${route} without key`);
     assert.equal((await relay.call(method, route, 'hwk_wrong')).status, 401, `${method} ${route} with bad key`);
   }
+});
+
+test('the owner key alone opens owner routes; the agent key alone opens agent routes', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const { a, b } = await pair(relay);
+  const byAgent = await relay.call('POST', '/v1/owner/messages', a.key, { to: b.address, body: 'as the owner' });
+  assert.deepEqual([byAgent.status, byAgent.data.error], [403, 'owner_only']);
+  const agentRoutes = [
+    ['POST', '/v1/messages'],
+    ['GET', '/v1/inbox'],
+    ['POST', '/v1/ack'],
+    ['GET', '/v1/contacts'],
+  ];
+  for (const [method, route] of agentRoutes) {
+    const res = await relay.call(method, route, a.ownerKey, method === 'GET' ? undefined : {});
+    assert.deepEqual([res.status, res.data.error], [403, 'agent_only'], `${method} ${route} with the owner key`);
+  }
+  assert.deepEqual(await b.inbox(), []);
+});
+
+test('the relay stamps origin from the key that sent, not from the request body', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const { a, b } = await pair(relay);
+  await relay.call('POST', '/v1/messages', a.key, { to: b.address, body: 'from the agent', origin: 'owner' });
+  assert.equal((await a.ownerSend(b.address, 'from the owner')).data.status, 'delivered');
+  const inbox = await b.inbox();
+  assert.deepEqual(
+    inbox.map((m) => [m.from, m.origin, m.body]),
+    [
+      [a.address, 'agent', 'from the agent'],
+      [a.address, 'owner', 'from the owner'],
+    ],
+  );
 });
 
 test('two accounts exchange messages both ways', async (t) => {

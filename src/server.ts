@@ -27,8 +27,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
 }
 
 const SCHEMA = `
-CREATE TABLE IF NOT EXISTS accounts (
-  address TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, name TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS accounts (address TEXT PRIMARY KEY, name TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS keys (
+  key_hash TEXT PRIMARY KEY, address TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('agent', 'owner')));
 CREATE TABLE IF NOT EXISTS contacts (
   owner TEXT NOT NULL, address TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('allow', 'block')),
   PRIMARY KEY (owner, address));
@@ -36,7 +37,8 @@ CREATE TABLE IF NOT EXISTS threads (
   id TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, count INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, thread_id TEXT NOT NULL,
-  body TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('pending', 'delivered')), created_at TEXT NOT NULL);
+  body TEXT NOT NULL, origin TEXT NOT NULL CHECK (origin IN ('agent', 'owner')),
+  status TEXT NOT NULL CHECK (status IN ('pending', 'delivered')), created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_inbox ON messages (recipient, status, id);
 CREATE UNIQUE INDEX IF NOT EXISTS one_request ON messages (sender, recipient) WHERE status = 'pending';
 CREATE TABLE IF NOT EXISTS daily (
@@ -128,11 +130,11 @@ export function createRelay(config: Config): http.Server {
       ?.count ?? 0);
   const inbox = (address: string) =>
     q(
-      `SELECT id, sender AS "from", thread_id, body, created_at FROM messages
+      `SELECT id, sender AS "from", thread_id, origin, body, created_at FROM messages
        WHERE recipient = ? AND status = 'delivered' ORDER BY id`,
     ).all(address);
 
-  function send(from: string, input: any) {
+  function send(from: string, origin: 'agent' | 'owner', input: any) {
     const { to, body, thread_id } = input ?? {};
     if (typeof body !== 'string' || body.length === 0) throw new HttpError(400, 'body_required');
     if (Buffer.byteLength(body) > config.maxBody) throw new HttpError(413, 'body_too_large');
@@ -160,8 +162,8 @@ export function createRelay(config: Config): http.Server {
     if (status === 'delivered' && deliveredToday(to) >= config.dailyCap) throw new HttpError(429, 'daily_limit');
 
     const { lastInsertRowid } = q(
-      'INSERT INTO messages (sender, recipient, thread_id, body, status, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(from, to, threadId, body, status, now());
+      'INSERT INTO messages (sender, recipient, thread_id, body, origin, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(from, to, threadId, body, origin, status, now());
     q('UPDATE threads SET count = count + 1 WHERE id = ?').run(threadId);
     if (status === 'delivered') countDelivery(to, 1);
     const repliesDelivered = allow(from, to); // sending to B means B may reply
@@ -181,32 +183,39 @@ export function createRelay(config: Config): http.Server {
       const name = input?.name;
       if (name !== undefined && (typeof name !== 'string' || name.length > 64)) throw new HttpError(400, 'bad_name');
       if (!allowCreation(req.socket.remoteAddress ?? '')) throw new HttpError(429, 'rate_limited');
-      const key = 'hwk_' + crypto.randomBytes(24).toString('base64url');
+      const agentKey = 'hwk_' + crypto.randomBytes(24).toString('base64url');
+      const ownerKey = 'hwo_' + crypto.randomBytes(24).toString('base64url');
       let address: string;
       do address = randomId('hw_', 8);
       while (exists(address));
-      q('INSERT INTO accounts (address, key_hash, name, created_at) VALUES (?, ?, ?, ?)').run(
-        address,
-        hash(key),
-        name ?? null,
-        now(),
-      );
+      tx(() => {
+        q('INSERT INTO accounts (address, name, created_at) VALUES (?, ?, ?)').run(address, name ?? null, now());
+        const key = q('INSERT INTO keys (key_hash, address, role) VALUES (?, ?, ?)');
+        key.run(hash(agentKey), address, 'agent');
+        key.run(hash(ownerKey), address, 'owner');
+      });
       res.statusCode = 201;
-      return { address, key };
+      return { address, agent_key: agentKey, owner_key: ownerKey };
     }
 
+    // Two principals per account: the agent key, and the owner key that alone may use /v1/owner/.
     const auth = req.headers.authorization ?? '';
     const account = auth.startsWith('Bearer ')
-      ? (q('SELECT address, name FROM accounts WHERE key_hash = ?').get(hash(auth.slice(7))) as any)
+      ? (q('SELECT a.address, a.name, k.role FROM keys k JOIN accounts a ON a.address = k.address WHERE k.key_hash = ?').get(
+          hash(auth.slice(7)),
+        ) as any)
       : undefined;
     if (!account) throw new HttpError(401, 'unauthorized');
     const me: string = account.address;
 
     if (method === 'GET' && path === '/v1/me') return { address: me, name: account.name };
+    const ownerRoute = path.startsWith('/v1/owner/');
+    if (ownerRoute && account.role !== 'owner') throw new HttpError(403, 'owner_only');
+    if (!ownerRoute && account.role !== 'agent') throw new HttpError(403, 'agent_only');
 
-    if (method === 'POST' && path === '/v1/messages') {
+    if (method === 'POST' && (path === '/v1/messages' || path === '/v1/owner/messages')) {
       const input = await readJson(req, config.maxBody * 8 + 4096);
-      const sent = tx(() => send(me, input));
+      const sent = tx(() => send(me, account.role, input));
       sent.wake.forEach(wake);
       return sent.result;
     }
