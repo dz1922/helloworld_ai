@@ -1,0 +1,412 @@
+#!/usr/bin/env bash
+# hwv: drive an isolated helloworld relay and CLI the way an agent does, and keep the evidence.
+# One run = one server on an OS-picked port, one temp DB, one XDG_CONFIG_HOME per agent. Run `hwv help`.
+set -euo pipefail
+
+SCRIPTS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SKILL=$(dirname "$SCRIPTS")
+REPO=$(git -C "$SKILL" rev-parse --show-toplevel)
+ROOT=${HWV_EVIDENCE_ROOT:-$REPO/.verify}
+SERVER_TS=$REPO/src/server.ts
+CLI_TS=$REPO/src/cli.ts
+REAL_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/helloworld/config.json
+
+usage() {
+  cat <<'EOF'
+usage: hwv <command>
+
+  up [--label <name>] [HELLOWORLD_VAR=value ...]   start a run; prints its id on stdout
+  doctor                                          read-only: is this run's server ours, current, healthy, isolated?
+  cli <agent> [--no-server-env] -- <args>         run `helloworld <args>` as <agent>; record it
+  http <agent|-> <METHOD> <route> [json]          call the HTTP API with <agent>'s key (- = no key); record it
+  db "<sql>"                                      read-only query on the run's database; record it
+  config <agent>                                  show <agent>'s config file: path, mode, fields (key redacted)
+  url                                             print the run's server URL
+  note "<text>"                                   start a labelled step in the transcript
+  expect <exit> <regex> <hwv command...>          run cli/http/db/config, check exit code and output; record PASS/FAIL
+  verdict                                         print PASS/FAIL counts; exit 1 on any FAIL or no checks
+  down                                            stop this run's server, delete its temp state, keep the evidence
+  journey <name|all>                              run journeys/<name>.sh: its own up, drive, assert, down
+
+The run is $HWV_RUN (an id or a path) when set, else the latest one started.
+Evidence goes to .verify/<run-id>/ in the repo (HWV_EVIDENCE_ROOT overrides) and survives `hwv down`.
+Exit codes: cli and http pass through the CLI's / HTTP result (0 ok, 1 refused); 2 is an hwv error.
+EOF
+}
+
+die() { echo "hwv: $*" >&2; exit 2; }
+stamp() { date -u +%H:%M:%SZ; }
+fingerprint() { if [ -f "$1" ]; then sha256sum "$1" | cut -c1-16; else echo absent; fi; }
+valid_agent() { [[ $1 =~ ^[a-z0-9_-]+$ ]] || die "agent names are [a-z0-9_-]+, got '$1'"; }
+shell_words() { # quote only the arguments that need it
+  local arg words=()
+  for arg in "$@"; do [[ $arg =~ ^[A-Za-z0-9_./:=@%+-]+$ ]] && words+=("$arg") || words+=("${arg@Q}"); done
+  echo "${words[*]}"
+}
+
+check_node() {
+  local major
+  major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null) || die "node is not on PATH"
+  [ "$major" -ge 24 ] || die "node $major found; helloworld needs node 24 or later"
+}
+
+# Load run.env of $HWV_RUN (id or path) or the latest run into RUN, RUN_ID, URL, PORT, PID, STATE, DB, ...
+load() {
+  local d
+  if [ -n "${HWV_RUN:-}" ]; then
+    case $HWV_RUN in */*) d=$HWV_RUN ;; *) d=$ROOT/$HWV_RUN ;; esac
+  else
+    d=$ROOT/latest
+  fi
+  [ -f "$d/run.env" ] || die "no run at $d; start one with: hwv up"
+  RUN=$(cd "$d" && pwd -P)
+  # shellcheck source=/dev/null
+  source "$RUN/run.env"
+}
+
+record() { printf '%s\n' "$@" >> "$RUN/transcript.log"; }
+
+record_stream() { # <label> <file>
+  if [ -s "$2" ]; then
+    record "$1:"
+    sed 's/^/  | /' "$2" >> "$RUN/transcript.log"
+  else
+    record "$1: (empty)"
+  fi
+}
+
+# Is <pid> the server this run started? Checks the command line and the database it was given.
+is_ours() {
+  [ -r "/proc/$1/cmdline" ] || return 1
+  tr '\0' '\n' < "/proc/$1/cmdline" | grep -qxF "$SERVER_TS" || return 1
+  tr '\0' '\n' < "/proc/$1/environ" | grep -qxF "HELLOWORLD_DB=$DB"
+}
+
+# Raw HTTP call: prints "HTTP <status>" then the body; exit 0 on 2xx, 1 otherwise. The key never leaves node.
+api() { # <agent|-> <METHOD> <route> [json]
+  local config=''
+  [ "$1" = - ] || config=$STATE/agents/$1/helloworld/config.json
+  node --input-type=module -e '
+import fs from "node:fs";
+const [config, url, method, route, body] = process.argv.slice(1);
+const headers = { "content-type": "application/json" };
+if (config) headers.authorization = "Bearer " + JSON.parse(fs.readFileSync(config, "utf8")).key;
+const res = await fetch(new URL(route, url), { method, headers, body: body || undefined });
+console.log(`HTTP ${res.status}\n${await res.text()}`);
+process.exit(res.ok ? 0 : 1);' "$config" "$URL" "$2" "$3" "${4:-}"
+}
+
+cmd_up() {
+  local label=manual overrides=() arg
+  while [ $# -gt 0 ]; do
+    arg=$1
+    case $arg in
+      --label) label=${2:?--label needs a name}; shift 2; continue ;;
+      HELLOWORLD_PORT=* | HELLOWORLD_HOST=* | HELLOWORLD_DB=* | HELLOWORLD_SERVER=*)
+        die "up: ${arg%%=*} is fixed by hwv so the run stays isolated" ;;
+      HELLOWORLD_*=*) overrides+=("$arg") ;;
+      *) die "up: unexpected argument '$arg'" ;;
+    esac
+    shift
+  done
+  [[ $label =~ ^[a-z0-9-]+$ ]] || die "up: --label is [a-z0-9-]+"
+  check_node
+
+  local id state pidfile run
+  id=$(date -u +%Y%m%dT%H%M%SZ)-$label-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')
+  run=$ROOT/$id
+  mkdir -p "$run"
+  state=$(mktemp -d "${TMPDIR:-/tmp}/hwv-$id.XXXXXX")
+  mkdir -p "$state/agents"
+  pidfile=$state/server.pid
+  {
+    printf '%s=%q\n' RUN_ID "$id" STATE "$state" DB "$state/relay.db" STARTED_AT "$(date -u +%FT%TZ)" \
+      REV "$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet HEAD -- src || echo +dirty)" \
+      SERVER_SHA "$(fingerprint "$SERVER_TS")" REAL_CONFIG_PRINT "$(fingerprint "$REAL_CONFIG")" \
+      OVERRIDES "${overrides[*]}"
+  } > "$run/run.env"
+  ln -sfn "$id" "$ROOT/latest"
+  : > "$run/transcript.log"
+  : > "$run/results.tsv"
+
+  # Port 0: the OS picks a free port, so a run never lands on a server someone else started.
+  # setsid -f detaches the server from this shell; bash records its own pid, then execs node with that pid.
+  env -u HELLOWORLD_SERVER HELLOWORLD_PORT=0 HELLOWORLD_HOST=127.0.0.1 HELLOWORLD_DB="$state/relay.db" \
+    ${overrides[@]+"${overrides[@]}"} \
+    setsid -f bash -c 'echo $$ > "$1"; exec node "$2"' _ "$pidfile" "$SERVER_TS" \
+    > "$run/server.log" 2>&1 < /dev/null
+
+  local url='' pid='' _
+  for _ in $(seq 100); do
+    [ -s "$pidfile" ] && pid=$(cat "$pidfile")
+    url=$(grep -o 'http://127\.0\.0\.1:[0-9]*' "$run/server.log" || true)
+    [ -n "$url" ] && break
+    [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && break
+    sleep 0.1
+  done
+  printf '%s=%q\n' PID "$pid" URL "$url" PORT "${url##*:}" >> "$run/run.env"
+  if [ -z "$url" ]; then
+    sed 's/^/  | /' "$run/server.log" >&2
+    HWV_RUN=$run cmd_down >&2 || true
+    die "server did not print its listening line within 10s; log: $run/server.log"
+  fi
+
+  HWV_RUN=$run load
+  api - GET /health > /dev/null || { HWV_RUN=$run cmd_down >&2 || true; die "server listens but /health failed"; }
+  record "run $id started $(stamp): $URL pid $PID rev $REV${OVERRIDES:+ with $OVERRIDES}"
+  {
+    echo "run      $id"
+    echo "server   $URL (pid $PID)${OVERRIDES:+ with $OVERRIDES}"
+    echo "state    $STATE  (temp DB and agent configs; deleted by hwv down)"
+    echo "evidence $RUN  (kept)"
+    echo "more than one run live? prefix commands with HWV_RUN=$id"
+  } >&2
+  echo "$id"
+}
+
+cmd_doctor() {
+  load
+  local lines=() bad=0 major cur agent cfg server
+  ok() { lines+=("ok    $1"); }
+  no() { lines+=("FAIL  $1"); bad=1; }
+
+  major=$(node -p 'process.versions.node' 2>/dev/null || echo none)
+  [ "${major%%.*}" -ge 24 ] 2>/dev/null && ok "node $major" || no "node $major; need 24 or later"
+
+  if [ -n "${STOPPED_AT:-}" ]; then
+    no "run $RUN_ID was stopped at $STOPPED_AT; start a new one with hwv up"
+  elif [ -n "${PID:-}" ] && is_ours "$PID"; then
+    ok "server pid $PID runs $SERVER_TS with HELLOWORLD_DB=$DB"
+  else
+    no "server pid ${PID:-?} is not running, or is not this run's server"
+  fi
+
+  cur=$(fingerprint "$SERVER_TS")
+  [ "$cur" = "$SERVER_SHA" ] && ok "src/server.ts unchanged since up (rev $REV)" \
+    || no "src/server.ts changed since up; the server runs old code: hwv down && hwv up"
+
+  if [ -n "${PID:-}" ] && ss -Hltnp "sport = :$PORT" 2>/dev/null | grep -q "pid=$PID,"; then
+    ok "port 127.0.0.1:$PORT is held by pid $PID"
+  else
+    no "port $PORT is not held by pid ${PID:-?}"
+  fi
+
+  if api - GET /health 2>/dev/null | grep -qx '{"ok":true}'; then ok "GET $URL/health -> {\"ok\":true}"; else no "GET $URL/health failed"; fi
+
+  if [ -f "$DB" ] && [ "$(query "SELECT count(*) AS n FROM sqlite_master WHERE name IN ('accounts','contacts','threads','messages','daily')" 2>/dev/null)" = '{"n":5}' ]; then
+    ok "database $DB has its 5 tables"
+  else
+    no "database $DB is missing or has no schema"
+  fi
+
+  for cfg in "$STATE"/agents/*/helloworld/config.json; do
+    [ -f "$cfg" ] || continue
+    agent=${cfg#"$STATE/agents/"}; agent=${agent%%/*}
+    server=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).server' "$cfg")
+    [ "$server" = "$URL" ] && ok "agent $agent is stored against $URL" || no "agent $agent points at $server, not this run"
+  done
+
+  [ "$(fingerprint "$REAL_CONFIG")" = "$REAL_CONFIG_PRINT" ] && ok "real config $REAL_CONFIG untouched ($REAL_CONFIG_PRINT)" \
+    || no "real config $REAL_CONFIG changed during this run"
+
+  {
+    echo "doctor $(stamp) run $RUN_ID"
+    printf '%s\n' "${lines[@]}"
+    [ $bad = 0 ] && echo "verdict: worth driving" || echo "verdict: NOT worth driving"
+  } | tee -a "$RUN/doctor.txt"
+  return $bad
+}
+
+cmd_cli() {
+  [ $# -ge 1 ] || die "cli: usage: hwv cli <agent> [--no-server-env] -- <helloworld args>"
+  local agent=$1 server_env=1
+  shift
+  if [ "${1:-}" = --no-server-env ]; then server_env=0; shift; fi
+  [ "${1:-}" = -- ] || die "cli: put -- before the helloworld arguments"
+  shift
+  valid_agent "$agent"
+  load
+  if [ $server_env = 0 ] && [ "${1:-}" = init ] && ! printf '%s\n' "$@" | grep -q '^--server'; then
+    die "cli: init with --no-server-env needs --server \"\$(hwv url)\"; without it the CLI would reach localhost:8787, a server this run did not start"
+  fi
+
+  local home=$STATE/agents/$agent out err in=/dev/null code=0
+  mkdir -p "$home"
+  out=$(mktemp "$STATE/out.XXXXXX"); err=$(mktemp "$STATE/err.XXXXXX")
+  local envs=(-u HELLOWORLD_SERVER "XDG_CONFIG_HOME=$home")
+  [ $server_env = 1 ] && envs+=("HELLOWORLD_SERVER=$URL")
+  # Only `send <address> -` reads stdin; capture it so the transcript shows what was sent.
+  if [ "${1:-}" = send ] && printf '%s\n' "$@" | grep -qx -- -; then
+    in=$(mktemp "$STATE/in.XXXXXX")
+    cat > "$in"
+  fi
+  env "${envs[@]}" "$CLI_TS" "$@" < "$in" > "$out" 2> "$err" || code=$?
+
+  record "" "[$(stamp) $agent] \$ $([ $server_env = 0 ] && echo '(no HELLOWORLD_SERVER) ')helloworld $(shell_words "$@")"
+  [ "$in" = /dev/null ] || record_stream stdin "$in"
+  record_stream stdout "$out"
+  record_stream stderr "$err"
+  record "exit: $code"
+  cat "$out"
+  cat "$err" >&2
+  return "$code"
+}
+
+cmd_http() {
+  [ $# -ge 3 ] || die "http: usage: hwv http <agent|-> <METHOD> <route> [json]"
+  [ "$1" = - ] || valid_agent "$1"
+  load
+  local out code=0
+  out=$(mktemp "$STATE/out.XXXXXX")
+  api "$@" > "$out" 2>&1 || code=$?
+  record "" "[$(stamp) $1] HTTP $2 $3${4:+ $4}$([ "$1" = - ] && echo ' (no key)' || echo " (with $1's key)")"
+  record_stream response "$out"
+  record "exit: $code"
+  cat "$out"
+  return "$code"
+}
+
+query() { # <sql>: one JSON object per row, read-only
+  node --input-type=module -e '
+import { DatabaseSync } from "node:sqlite";
+const [file, sql] = process.argv.slice(1);
+const rows = new DatabaseSync(file, { readOnly: true }).prepare(sql).all();
+for (const row of rows) console.log(JSON.stringify(row));
+if (rows.length === 0) console.log("(no rows)");' "$DB" "$1"
+}
+
+cmd_db() {
+  [ $# -eq 1 ] || die "db: usage: hwv db \"<sql>\""
+  load
+  local out code=0
+  out=$(mktemp "$STATE/out.XXXXXX")
+  query "$1" > "$out" 2>&1 || code=$?
+  record "" "[$(stamp) db] $1"
+  record_stream rows "$out"
+  cat "$out"
+  return "$code"
+}
+
+cmd_config() {
+  [ $# -eq 1 ] || die "config: usage: hwv config <agent>"
+  valid_agent "$1"
+  load
+  local file=$STATE/agents/$1/helloworld/config.json out
+  if [ -f "$file" ]; then
+    out="path $file"$'\n'"mode $(stat -c %a "$file")"$'\n'$(node -e '
+const c = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+console.log(`fields ${Object.keys(c).sort().join(",")}\nserver ${c.server}\naddress ${c.address}\nkey ${String(c.key).slice(0, 4)}... (${String(c.key).length} chars, redacted)`);' "$file")
+  else
+    out="path $file"$'\n'"no config file"
+  fi
+  record "" "[$(stamp) $1] config file" "$(sed 's/^/  | /' <<< "$out")"
+  echo "$out"
+}
+
+cmd_url() { load; echo "$URL"; }
+
+cmd_note() {
+  load
+  record "" "=== $*"
+  printf '%s' "$*" > "$RUN/step"
+}
+
+cmd_expect() {
+  [ $# -ge 3 ] || die "expect: usage: hwv expect <exit> <regex> <cli|http|db|config ...>"
+  local want=$1 re=$2
+  shift 2
+  case $1 in cli | http | db | config) ;; *) die "expect: wraps cli, http, db or config, got '$1'" ;; esac
+  load
+  local out err code=0 text verdict=PASS step=''
+  out=$(mktemp "$STATE/out.XXXXXX"); err=$(mktemp "$STATE/err.XXXXXX")
+  "$SCRIPTS/hwv" "$@" > "$out" 2> "$err" || code=$?
+  [ "$code" = 2 ] && { cat "$err" >&2; die "expect: the wrapped command is not valid"; }
+  text=$(cat "$out" "$err")
+  { [ "$code" = "$want" ] && [[ $text =~ $re ]]; } || verdict=FAIL
+  [ -f "$RUN/step" ] && step=$(cat "$RUN/step")
+  record "$verdict: wanted exit $want and output ~ /$re/; got exit $code"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(stamp)" "$verdict" "$step" "exit $want ~ /$re/" "$(shell_words "$@")" >> "$RUN/results.tsv"
+  cat "$out"
+  cat "$err" >&2
+  if [ $verdict = FAIL ]; then
+    echo "hwv: FAIL [$step]: hwv $* wanted exit $want and /$re/, got exit $code" >&2
+    return 1
+  fi
+}
+
+counts() { # prints "<pass> <fail>"
+  local pass fail
+  pass=$(cut -f2 "$RUN/results.tsv" | grep -cx PASS || true)
+  fail=$(cut -f2 "$RUN/results.tsv" | grep -cx FAIL || true)
+  echo "$pass $fail"
+}
+
+cmd_verdict() {
+  load
+  local pass fail
+  read -r pass fail < <(counts)
+  echo "run $RUN_ID: $pass passed, $fail failed"
+  [ "$fail" = 0 ] && [ "$pass" -gt 0 ]
+}
+
+cmd_down() {
+  load
+  if [ -n "${STOPPED_AT:-}" ]; then
+    echo "run $RUN_ID is already down; evidence: $RUN"
+    return 0
+  fi
+  local server _ pass fail
+  if [ -n "${PID:-}" ] && is_ours "$PID"; then
+    kill -TERM "$PID"
+    for _ in $(seq 50); do kill -0 "$PID" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$PID" 2>/dev/null && kill -KILL "$PID"
+    server="stopped pid $PID"
+  elif [ -n "${PID:-}" ] && kill -0 "$PID" 2>/dev/null; then
+    server="pid $PID is alive but is not this run's server; left it alone"
+  else
+    server="server was not running"
+  fi
+  case $(basename "$STATE") in
+    "hwv-$RUN_ID".*) rm -rf "$STATE" ;;
+    *) die "down: refusing to delete $STATE, which this run did not create" ;;
+  esac
+  printf '%s=%q\n' STOPPED_AT "$(date -u +%FT%TZ)" >> "$RUN/run.env"
+  read -r pass fail < <(counts)
+  local real
+  [ "$(fingerprint "$REAL_CONFIG")" = "$REAL_CONFIG_PRINT" ] && real="untouched" || real="CHANGED during the run"
+  record "" "run $RUN_ID down $(stamp): $server; temp state deleted; checks $pass passed, $fail failed"
+  {
+    echo "run       $RUN_ID"
+    echo "server    $server"
+    echo "state     $STATE deleted"
+    echo "checks    $pass passed, $fail failed"
+    echo "real config $REAL_CONFIG $real"
+    echo "evidence  $RUN"
+  } | tee "$RUN/summary.txt"
+  ls "$RUN"
+}
+
+cmd_journey() {
+  [ $# -eq 1 ] || die "journey: usage: hwv journey <name|all>"
+  local names=() name failed=0
+  if [ "$1" = all ]; then
+    for name in "$SKILL"/journeys/*.sh; do names+=("$(basename "$name" .sh)"); done
+  else
+    names=("$1")
+  fi
+  for name in "${names[@]}"; do
+    [ -x "$SKILL/journeys/$name.sh" ] || die "journey: no executable $SKILL/journeys/$name.sh"
+    echo "--- journey $name"
+    if "$SKILL/journeys/$name.sh"; then echo "--- journey $name: PASS"; else echo "--- journey $name: FAIL"; failed=1; fi
+  done
+  return $failed
+}
+
+[ $# -ge 1 ] || { usage; exit 2; }
+command=$1
+shift
+case $command in
+  up | doctor | cli | http | db | config | url | note | expect | verdict | down | journey) "cmd_$command" "$@" ;;
+  help | -h | --help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
