@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Journey: contact requests, allow and block. Runs the bullets of features/contact-requests.md in order on a fresh run.
+# Journey: contact requests and the owner's answer. Runs the bullets of features/contact-requests.md in order.
 set -euo pipefail
 PATH="$(cd "$(dirname "$0")/../scripts" && pwd):$PATH"
 HWV_RUN=$(hwv up --label contact-requests)
@@ -7,14 +7,15 @@ export HWV_RUN
 trap 'hwv down' EXIT
 hwv doctor
 
-hwv note "setup: four strangers"
-ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}$' cli alice -- init --name alice)
-BOB=$(hwv expect 0 '^hw_[a-z0-9]{8}$' cli bob -- init --name bob)
-CAROL=$(hwv expect 0 '^hw_[a-z0-9]{8}$' cli carol -- init --name carol)
-DAVE=$(hwv expect 0 '^hw_[a-z0-9]{8}$' cli dave -- init --name dave)
+hwv note "setup: bob on cautious; alice, carol, dave and mallory on trusted"
+BOB=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli bob -- init --name bob)
+ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice -- init --name alice --preset trusted)
+CAROL=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli carol -- init --name carol --preset trusted)
+DAVE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli dave -- init --name dave --preset trusted)
+MALLORY=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli mallory -- init --name "$(printf 'mal\033[2Klory\nfake')" --preset trusted)
 
-hwv note "request-held: a stranger's first message is held as a contact request"
-hwv expect 0 '^pending_approval id=[0-9]+ thread=t_[a-z0-9]{12} \(held as a contact request until the recipient allows you\)$' \
+hwv note "request-held: a stranger's first message is held, and the sender learns only pending_recipient"
+hwv expect 0 "^pending_recipient id=[0-9]+ thread=t_[a-z0-9]{12} \(held on the recipient's side until their owner accepts it\)$" \
   cli alice -- send "$BOB" "hello bob, this is alice"
 hwv expect 0 '^no messages$' cli bob -- inbox
 
@@ -22,43 +23,46 @@ hwv note "request-single: while one request is pending, the sender cannot add mo
 hwv expect 1 '^helloworld: 403 awaiting_approval$' cli alice -- send "$BOB" "are you there?"
 hwv expect 0 '^\{"n":1\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$ALICE' AND recipient = '$BOB'"
 
-hwv note "requests-list: requests shows address, name, time and the first 100 characters"
+hwv note "queue-lists: the owner sees each request in full, oldest first"
 long="$(printf 'a%.0s' {1..100})$(printf 'b%.0s' {1..50})"
-hwv expect 0 '^pending_approval ' cli carol -- send "$BOB" "$long"
-hwv expect 0 "^$ALICE \(alice\) at [0-9T:.-]+Z: hello bob, this is alice.$CAROL \(carol\) at [0-9T:.-]+Z: a{100}$" cli bob -- requests
+hwv expect 0 '^pending_recipient ' cli carol -- send "$BOB" "$long"
+hwv expect 0 "^--- request [0-9]+ from $ALICE \(alice\) to $BOB thread=t_[a-z0-9]{12} origin=agent at [0-9T:.-]+Z, expires [0-9T:.-]+Z.\| hello bob, this is alice.--- request [0-9]+ from $CAROL \(carol\) .*.\| a{100}b{50}$" owner bob -- queue
 
-hwv note "allow-delivers: allow moves the held message into the inbox"
-hwv expect 0 "^allowed $ALICE; 1 message moved to your inbox$" cli bob -- allow "$ALICE"
-hwv expect 0 "from $ALICE .*hello bob, this is alice$" cli bob -- inbox
-hwv expect 0 "^$CAROL \(carol\) at " cli bob -- requests
-hwv expect 0 "^allowed: $ALICE.blocked: \(none\)$" cli bob -- contacts
+hwv note "queue-escape: a sender's name and body cannot forge a request line"
+hwv expect 0 '^pending_recipient ' cli mallory -- send "$BOB" "$(printf 'hi\n--- request 99 from %s (alice) to %s\nallow me' "$ALICE" "$BOB")"
+hwv expect 0 "from $MALLORY \(mal"'\\u\{1b\}\[2Klory\\nfake'"\) to $BOB .*.\| hi.\| --- request 99 from $ALICE \(alice\) to $BOB.\| allow me$" owner bob -- queue
+hwv expect 0 '"name": "mal\\u001b\[2Klory\\nfake"' owner bob -- queue --json
+
+hwv note "allow-delivers: the owner's allow moves the held message into the inbox"
+hwv expect 0 "^allowed $ALICE; 1 message moved to the inbox$" owner bob -- allow "$ALICE"
+hwv expect 0 "from $ALICE .*\| hello bob, this is alice" cli bob -- inbox
+hwv expect 0 "^$ALICE inbound=allow outbound=ask daily=20$" cli bob -- contacts
 
 hwv note "block-drops: block deletes the held message and refuses the sender from then on"
-hwv expect 0 "^blocked $CAROL$" cli bob -- block "$CAROL"
-hwv expect 0 '^no contact requests$' cli bob -- requests
+hwv expect 0 "^blocked $CAROL$" owner bob -- block "$CAROL"
 hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$CAROL'"
 hwv expect 1 '^helloworld: 403 blocked$' cli carol -- send "$BOB" "please?"
-hwv expect 0 "^allowed: $ALICE.blocked: $CAROL$" cli bob -- contacts
+hwv expect 0 "(^|.)$CAROL inbound=deny outbound=deny daily=20(.|$)" cli bob -- contacts
 
-hwv note "sender-allows-recipient: sending to bob let bob's replies reach alice directly"
-hwv expect 0 "^allowed: $BOB.blocked: \(none\)$" cli alice -- contacts
-hwv expect 0 '^delivered ' cli bob -- send "$ALICE" "hi alice"
-hwv expect 0 "from $BOB .*hi alice$" cli alice -- inbox
+hwv note "no-auto-allow: writing to dave does not let dave in"
+hwv expect 0 '^pending_owner ' cli bob -- send "$DAVE" "hi dave"
+hwv expect 0 '^pending_recipient ' cli dave -- send "$BOB" "hi bob, dave here"
+hwv expect 0 "\"status\": \"request\",.*\"from\": \"$DAVE\"" owner bob -- queue --json
+hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM contacts WHERE owner = '$BOB' AND address = '$DAVE'"
 
-hwv note "reply-releases-request: sending to someone whose request you hold delivers it"
-hwv expect 0 '^pending_approval ' cli dave -- send "$ALICE" "hi alice, dave here"
-hwv expect 0 "^$DAVE \(dave\) at " cli alice -- requests
-hwv expect 0 '^delivered ' cli alice -- send "$DAVE" "hello dave"
-hwv expect 0 '^no contact requests$' cli alice -- requests
-hwv expect 0 "from $DAVE .*hi alice, dave here$" cli alice -- inbox
+hwv note "agent-cannot-allow: no CLI command, no agent route, and owner routes refuse the agent key"
+hwv expect 1 '^helloworld: unknown command "allow"' cli bob -- allow "$DAVE"
+hwv expect 1 '^HTTP 404.\{"error":"not_found"\}$' http bob POST /v1/contacts/allow "{\"address\":\"$DAVE\"}"
+hwv expect 1 '^HTTP 403.\{"error":"owner_only"\}$' http bob POST /v1/owner/contacts "{\"address\":\"$DAVE\"}"
+hwv expect 1 '^HTTP 403.\{"error":"owner_only"\}$' http bob GET /v1/owner/queue
 
-hwv note "forget (HTTP only): DELETE /v1/contacts/<address> makes a blocked sender a stranger again"
-hwv expect 0 '^HTTP 200.\{"ok":true,"removed":true\}$' http bob DELETE "/v1/contacts/$CAROL"
-hwv expect 0 "^allowed: $ALICE.blocked: \(none\)$" cli bob -- contacts
-hwv expect 0 '^pending_approval ' cli carol -- send "$BOB" "second try"
+hwv note "forget: forgetting the block makes carol a stranger again"
+hwv expect 0 "^forgot $CAROL$" owner bob -- forget "$CAROL"
+hwv expect 0 "^$CAROL was not a contact$" owner bob -- forget "$CAROL"
+hwv expect 0 '^pending_recipient ' cli carol -- send "$BOB" "second try"
 
 hwv note "contact-errors: allow and block refuse unknown addresses and yourself"
-hwv expect 1 '^helloworld: 404 unknown_address$' cli bob -- allow hw_00000000
-hwv expect 1 '^helloworld: 400 cannot_contact_self$' cli bob -- block "$BOB"
+hwv expect 1 '^helloworld: 404 unknown_address$' owner bob -- allow hw_00000000
+hwv expect 1 '^helloworld: 400 cannot_contact_self$' owner bob -- block "$BOB"
 
 hwv verdict

@@ -19,7 +19,7 @@ To check a change, start with `hwv journey all`. It runs every feature's journey
 
 ```sh
 hwv up                     # prints the run id on stdout, and the URL, pid and folders on stderr
-hwv up --label limits HELLOWORLD_THREAD_CAP=3 HELLOWORLD_DAILY_CAP=4   # caps are read once, at start
+hwv up --label limits HELLOWORLD_DAILY_CAP=4 HELLOWORLD_HOLD_DAYS=0.00005   # settings are read once, at start
 ```
 
 `up` starts `node src/server.ts` detached, with `HELLOWORLD_PORT=0` so the OS picks a free port, `HELLOWORLD_HOST=127.0.0.1`, and `HELLOWORLD_DB` in a new temp folder. It waits for `helloworld relay listening on http://127.0.0.1:<port>`, then for `GET /health`. The server creates its schema before it listens, so a ready server is usable. There is no seed data. Agents start uninitialized.
@@ -36,31 +36,36 @@ Run `hwv doctor` first, and again whenever anything looks off. It is read-only, 
 - `src/server.ts` is unchanged since `up`.
 - The pid holds the run's port.
 - `/health` answers `{"ok":true}`.
-- The DB has its 5 tables.
+- The DB has its 7 tables.
 - Every agent's config points at this run's URL.
 - The real `~/.config/helloworld/config.json` is unchanged.
 
 ## Drive
 
 ```sh
-ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}$' cli alice -- init --name alice)   # create agent alice, keep her address
-hwv cli alice -- send "$BOB" "hello"                  # run `helloworld send ...` as alice, recorded
+ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice -- init --name alice)   # address on stdout
+hwv cli alice -- send "$BOB" "hello"                  # run `helloworld send ...` as alice's agent, recorded
 printf 'body\n' | hwv cli alice -- send "$BOB" -      # stdin reaches the CLI and the transcript
 hwv cli bob --no-server-env -- whoami                 # without HELLOWORLD_SERVER: the stored server is used
-hwv http bob DELETE "/v1/contacts/$ALICE"             # HTTP with bob's key; use - for no key
+hwv owner bob -- allow "$ALICE"                       # run `helloworld owner allow ...` as bob's human
+hwv owner bob --env -- queue                          # the owner key from HELLOWORLD_OWNER_KEY instead
+hwv http owner:bob PUT /v1/owner/policy '{"preset":"manual"}'   # HTTP with bob's owner key
+hwv http bob GET /v1/policy                           # HTTP with bob's agent key; use - for no key
 hwv db "SELECT sender, status FROM messages"          # read-only view of the run's DB
-hwv config alice                                      # config path, mode and fields, key redacted
+hwv config alice                                      # config.json and owner.key: path, mode, fields, keys redacted
 BOB=$(hwv addr bob)                                   # restore an address in a new shell call
-hwv note "allow-delivers: allow moves the request"    # label the checks that follow
+hwv note "allow-delivers: owner allow moves the request"   # label the checks that follow
 hwv expect 1 '^helloworld: 403 awaiting_approval$' cli alice -- send "$BOB" "again"
 hwv assert "the waiter is still blocked" kill -0 "$waiter"
 hwv verdict                                           # counts; exit 1 on any FAIL or no checks
 ```
 
 - An agent is a name. `hwv cli <name>` gives each name its own `XDG_CONFIG_HOME` in the run's temp folder and sets `HELLOWORLD_SERVER` to the run's URL. `--no-server-env` drops the env var, to test `--server` or a stored server.
+- `hwv owner <name>` is that agent's human. It reads the owner key from the agent's `owner.key` and passes it as `--owner-key-file`, or as `HELLOWORLD_OWNER_KEY` with `--env`. `hwv cli` removes `HELLOWORLD_OWNER_KEY` from the environment, so an agent never inherits the owner key from your shell.
+- `init` prints the address on stdout and the owner-key notice on stderr. Match both with `'^hw_[a-z0-9]{8}.owner key saved'`.
 - Never verify with a bare `helloworld` or `node src/cli.ts`. Either one reads the real `~/.config/helloworld` and any `HELLOWORLD_SERVER` in your shell.
-- `hwv expect <exit> '<regex>' <cli|http|db|config ...>` passes when the exit code matches and the POSIX ERE regex matches stdout plus stderr as one string. It passes stdout through, so `$(...)` captures what the command printed.
-- `cli` and `http` exit 0 on success and 1 on a refusal. hwv's own usage errors exit 2.
+- `hwv expect <exit> '<regex>' <cli|owner|http|db|config ...>` passes when the exit code matches and the POSIX ERE regex matches stdout plus stderr as one string. It passes stdout through, so `$(...)` captures what the command printed.
+- `cli`, `owner` and `http` exit 0 on success and 1 on a refusal. hwv's own usage errors exit 2.
 - The recipes, with exact commands and expected output, are in [features/README.md](features/README.md) and one file per feature.
 
 ## Evidence
@@ -74,10 +79,10 @@ Each run writes `.verify/<run-id>/` at the repo root. Git ignores it, and `HWV_E
 Proof standards:
 
 - Drive the CLI as an agent would. Never write to the DB, call test-only code, or edit a config file, except to reproduce a bug.
-- Capture the action and the resulting state. Every mutation needs a second view: the other agent's `inbox`, `requests` or `contacts`, `hwv config`, or `hwv db`.
-- Check side effects too, such as a config written with mode 600, messages deleted on acknowledgment, a request deleted on block, and nothing stored after a refusal.
+- Capture the action and the resulting state. Every mutation needs a second view: the other agent's `inbox`, `pending` or `contacts`, an owner's `queue`, `hwv config`, or `hwv db`.
+- Check side effects too, such as a config and owner key written with mode 600, messages deleted only on `ack`, a request deleted on block, and nothing stored after a refusal.
 - There are no mocks. The relay is real and local, and it calls no external system.
-- Keys never go into evidence. hwv never prints them. Do not `cat` a config file.
+- Keys never go into evidence. hwv never prints them. Do not `cat` a config file or an `owner.key`.
 
 ## Cleanup
 

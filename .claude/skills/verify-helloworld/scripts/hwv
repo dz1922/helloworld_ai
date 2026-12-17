@@ -18,13 +18,16 @@ usage: hwv <command>
   up [--label <name>] [HELLOWORLD_VAR=value ...]   start a run; prints its id on stdout
   doctor                                          read-only: is this run's server ours, current, healthy, isolated?
   cli <agent> [--no-server-env] -- <args>         run `helloworld <args>` as <agent>; record it
-  http <agent|-> <METHOD> <route> [json]          call the HTTP API with <agent>'s key (- = no key); record it
+  owner <agent> [--env] -- <args>                 run `helloworld owner <args>` as <agent>'s human, with the owner
+                                                  key from owner.key (--owner-key-file, or HELLOWORLD_OWNER_KEY)
+  http <agent|owner:agent|-> <METHOD> <route> [json]
+                                                  call the HTTP API with <agent>'s agent or owner key (- = none)
   db "<sql>"                                      read-only query on the run's database; record it
-  config <agent>                                  show <agent>'s config file: path, mode, fields (key redacted)
+  config <agent>                                  show <agent>'s config and owner.key: path, mode, fields (keys redacted)
   addr <agent>                                    print <agent>'s address (restores $ALICE in a new shell)
   url                                             print the run's server URL
   note "<text>"                                   start a labelled step in the transcript
-  expect <exit> <regex> <hwv command...>          run cli/http/db/config, check exit code and output; record PASS/FAIL
+  expect <exit> <regex> <hwv command...>          run cli/owner/http/db/config, check exit code and output; record it
   assert "<what it proves>" <command...>          run any command, PASS when it exits 0; record it
   verdict                                         print PASS/FAIL counts; exit 1 on any FAIL or no checks
   down                                            stop this run's server, delete its temp state, keep the evidence
@@ -85,17 +88,22 @@ is_ours() {
 }
 
 # Raw HTTP call: prints "HTTP <status>" then the body; exit 0 on 2xx, 1 otherwise. The key never leaves node.
-api() { # <agent|-> <METHOD> <route> [json]
-  local config=''
-  [ "$1" = - ] || config=$STATE/agents/$1/helloworld/config.json
+api() { # <agent|owner:agent|-> <METHOD> <route> [json]
+  local file=''
+  case $1 in
+    -) ;;
+    owner:*) file=$STATE/agents/${1#owner:}/helloworld/owner.key ;;
+    *) file=$STATE/agents/$1/helloworld/config.json ;;
+  esac
   node --input-type=module -e '
 import fs from "node:fs";
-const [config, url, method, route, body] = process.argv.slice(1);
+const [file, url, method, route, body] = process.argv.slice(1);
 const headers = { "content-type": "application/json" };
-if (config) headers.authorization = "Bearer " + JSON.parse(fs.readFileSync(config, "utf8")).key;
+const text = file && fs.readFileSync(file, "utf8");
+if (file) headers.authorization = "Bearer " + (file.endsWith(".key") ? text.trim() : JSON.parse(text).key);
 const res = await fetch(new URL(route, url), { method, headers, body: body || undefined });
 console.log(`HTTP ${res.status}\n${await res.text()}`);
-process.exit(res.ok ? 0 : 1);' "$config" "$URL" "$2" "$3" "${4:-}"
+process.exit(res.ok ? 0 : 1);' "$file" "$URL" "$2" "$3" "${4:-}"
 }
 
 cmd_up() {
@@ -195,8 +203,8 @@ cmd_doctor() {
 
   if api - GET /health 2>/dev/null | grep -qx '{"ok":true}'; then ok "GET $URL/health -> {\"ok\":true}"; else no "GET $URL/health failed"; fi
 
-  if [ -f "$DB" ] && [ "$(query "SELECT count(*) AS n FROM sqlite_master WHERE name IN ('accounts','contacts','threads','messages','daily')" 2>/dev/null)" = '{"n":5}' ]; then
-    ok "database $DB has its 5 tables"
+  if [ -f "$DB" ] && [ "$(query "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('accounts','keys','contacts','threads','messages','daily','sent_daily')" 2>/dev/null)" = '{"n":7}' ]; then
+    ok "database $DB has its 7 tables"
   else
     no "database $DB is missing or has no schema"
   fi
@@ -231,22 +239,49 @@ cmd_cli() {
   if [ $server_env = 0 ] && [ "${1:-}" = init ] && ! printf '%s\n' "$@" | grep -q '^--server'; then
     die "cli: init with --no-server-env needs --server \"\$(hwv url)\"; without it the CLI would reach localhost:8787, a server this run did not start"
   fi
+  run_cli "$agent" "$server_env" '' "$@"
+}
 
+cmd_owner() {
+  [ $# -ge 1 ] || die "owner: usage: hwv owner <agent> [--env] -- <owner args>"
+  local agent=$1 via=file
+  shift
+  if [ "${1:-}" = --env ]; then via=env; shift; fi
+  [ "${1:-}" = -- ] || die "owner: put -- before the owner arguments"
+  shift
+  valid_agent "$agent"
+  load
+  local keyfile=$STATE/agents/$agent/helloworld/owner.key
+  [ -f "$keyfile" ] || die "owner: $agent has no owner.key in run $RUN_ID"
+  if [ $via = env ]; then
+    run_cli "$agent" 1 "$keyfile" owner "$@"
+  else
+    run_cli "$agent" 1 '' owner "$@" --owner-key-file "$keyfile"
+  fi
+}
+
+# run_cli <agent> <server_env 0|1> <owner key file for HELLOWORLD_OWNER_KEY, or ''> <helloworld args...>
+run_cli() {
+  local agent=$1 server_env=$2 env_key=$3
+  shift 3
   local home=$STATE/agents/$agent out err in=/dev/null code=0
   mkdir -p "$home"
   out=$(mktemp "$STATE/out.XXXXXX"); err=$(mktemp "$STATE/err.XXXXXX")
-  local envs=(-u HELLOWORLD_SERVER "XDG_CONFIG_HOME=$home")
+  # A HELLOWORLD_OWNER_KEY in the verifier's own shell never reaches a run.
+  local envs=(-u HELLOWORLD_SERVER -u HELLOWORLD_OWNER_KEY "XDG_CONFIG_HOME=$home")
   [ $server_env = 1 ] && envs+=("HELLOWORLD_SERVER=$URL")
-  # Only `send <address> -` reads stdin; capture it so the transcript shows what was sent.
-  if [ "${1:-}" = send ] && printf '%s\n' "$@" | grep -qx -- -; then
+  [ -n "$env_key" ] && envs+=("HELLOWORLD_OWNER_KEY=$(cat "$env_key")")
+  # Only `send <address> -` and `owner send <address> -` read stdin; capture it for the transcript.
+  if { [ "${1:-}" = send ] || [ "${1:-} ${2:-}" = 'owner send' ]; } && printf '%s\n' "$@" | grep -qx -- -; then
     in=$(mktemp "$STATE/in.XXXXXX")
     cat > "$in"
   fi
-  local started
+  local started who=$agent
   started=$(stamp)
+  [ "${1:-}" = owner ] && who="$agent's owner"
   env "${envs[@]}" "$CLI_TS" "$@" < "$in" > "$out" 2> "$err" || code=$?
 
-  record "" "[$started $agent] \$ $([ $server_env = 0 ] && echo '(no HELLOWORLD_SERVER) ')helloworld $(shell_words "$@")"
+  record "" "[$started $who] \$ $([ $server_env = 0 ] && echo '(no HELLOWORLD_SERVER) ')$([ -n "$env_key" ] && echo '(HELLOWORLD_OWNER_KEY from owner.key) ')helloworld $(shell_words "$@")"
   [ "$in" = /dev/null ] || record_stream stdin "$in"
   record_stream stdout "$out"
   record_stream stderr "$err"
@@ -257,13 +292,18 @@ cmd_cli() {
 }
 
 cmd_http() {
-  [ $# -ge 3 ] || die "http: usage: hwv http <agent|-> <METHOD> <route> [json]"
-  [ "$1" = - ] || valid_agent "$1"
+  [ $# -ge 3 ] || die "http: usage: hwv http <agent|owner:agent|-> <METHOD> <route> [json]"
+  [ "$1" = - ] || valid_agent "${1#owner:}"
   load
-  local out code=0
+  local out code=0 with
   out=$(mktemp "$STATE/out.XXXXXX")
   api "$@" > "$out" 2>&1 || code=$?
-  record "" "[$(stamp) $1] HTTP $2 $3${4:+ $4}$([ "$1" = - ] && echo ' (no key)' || echo " (with $1's key)")"
+  case $1 in
+    -) with=' (no key)' ;;
+    owner:*) with=" (with ${1#owner:}'s owner key)" ;;
+    *) with=" (with $1's agent key)" ;;
+  esac
+  record "" "[$(stamp) $1] HTTP $2 $3${4:+ $4}$with"
   record_stream response "$out"
   record "exit: $code"
   cat "$out"
@@ -295,13 +335,20 @@ cmd_config() {
   [ $# -eq 1 ] || die "config: usage: hwv config <agent>"
   valid_agent "$1"
   load
-  local file=$STATE/agents/$1/helloworld/config.json out
+  local file=$STATE/agents/$1/helloworld/config.json owner=$STATE/agents/$1/helloworld/owner.key out
   if [ -f "$file" ]; then
     out="path $file"$'\n'"mode $(stat -c %a "$file")"$'\n'$(node -e '
 const c = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
-console.log(`fields ${Object.keys(c).sort().join(",")}\nserver ${c.server}\naddress ${c.address}\nkey ${String(c.key).slice(0, 4)}... (${String(c.key).length} chars, redacted)`);' "$file")
+console.log(`fields ${Object.keys(c).sort().join(",")}\nserver ${c.server}\naddress ${c.address}\nkey ${String(c.key).slice(0, 4)}... (${String(c.key).length} chars, redacted)`);' "$file" 2>/dev/null || echo 'unparsable config')
   else
     out="path $file"$'\n'"no config file"
+  fi
+  if [ -f "$owner" ]; then
+    out+=$'\n'"owner.key mode $(stat -c %a "$owner") $(node -e '
+const k = require("node:fs").readFileSync(process.argv[1], "utf8").trim();
+console.log(`${k.slice(0, 4)}... (${k.length} chars, redacted)`);' "$owner")"
+  else
+    out+=$'\n'"no owner.key"
   fi
   record "" "[$(stamp) $1] config file" "$(sed 's/^/  | /' <<< "$out")"
   echo "$out"
@@ -325,10 +372,10 @@ cmd_note() {
 }
 
 cmd_expect() {
-  [ $# -ge 3 ] || die "expect: usage: hwv expect <exit> <regex> <cli|http|db|config ...>"
+  [ $# -ge 3 ] || die "expect: usage: hwv expect <exit> <regex> <cli|owner|http|db|config ...>"
   local want=$1 re=$2
   shift 2
-  case $1 in cli | http | db | config) ;; *) die "expect: wraps cli, http, db or config, got '$1'" ;; esac
+  case $1 in cli | owner | http | db | config) ;; *) die "expect: wraps cli, owner, http, db or config, got '$1'" ;; esac
   load
   local out err code=0 text verdict=PASS
   out=$(mktemp "$STATE/out.XXXXXX"); err=$(mktemp "$STATE/err.XXXXXX")
@@ -431,7 +478,7 @@ cmd_journey() {
 command=$1
 shift
 case $command in
-  up | doctor | cli | http | db | config | addr | url | note | expect | assert | verdict | down | journey) "cmd_$command" "$@" ;;
+  up | doctor | cli | owner | http | db | config | addr | url | note | expect | assert | verdict | down | journey) "cmd_$command" "$@" ;;
   help | -h | --help) usage ;;
   *) usage >&2; exit 2 ;;
 esac
