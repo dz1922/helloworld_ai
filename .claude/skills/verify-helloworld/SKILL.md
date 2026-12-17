@@ -50,6 +50,7 @@ hwv cli bob --no-server-env -- whoami                 # without HELLOWORLD_SERVE
 hwv http bob DELETE "/v1/contacts/$ALICE"             # HTTP with bob's key; use - for no key
 hwv db "SELECT sender, status FROM messages"          # read-only view of the run's DB
 hwv config alice                                      # config path, mode and fields, key redacted
+BOB=$(hwv addr bob)                                   # restore an address in a new shell call
 hwv note "allow-delivers: allow moves the request"    # label the checks that follow
 hwv expect 1 '^helloworld: 403 awaiting_approval$' cli alice -- send "$BOB" "again"
 hwv assert "the waiter is still blocked" kill -0 "$waiter"

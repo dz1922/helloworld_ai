@@ -16,7 +16,7 @@ This directory is the maintained source for verifying what a helloworld user, an
 - The CLI is the primary surface: `hwv cli <agent> -- <helloworld args>`. Use `hwv http` only for what the CLI cannot do, such as forgetting a contact or calling without a key.
 - Assert with `hwv expect <exit> '<regex>' cli ...`. The regex is POSIX ERE matched against stdout and stderr as one string. `^` and `$` anchor the whole output, and `.` also matches a newline.
 - A refusal is `helloworld: <status> <code>` on stderr with exit 1. hwv's own usage errors exit 2.
-- Addresses and thread ids are random per run. Capture them, as in `ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}$' cli alice -- init --name alice)`.
+- Addresses and thread ids are random per run. Capture them, as in `ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}$' cli alice -- init --name alice)`. Shell variables die with each shell call. Restore an address in a new call with `ALICE=$(hwv addr alice)`.
 - When the sender matters, assert on `inbox --json`. Plain `inbox` and `requests` print sender text raw (see [messaging](./messaging.md) Gotchas).
 - Label each step with `hwv note "<sub-feature id>: <what it proves>"` so results.tsv groups checks by sub-feature.
 

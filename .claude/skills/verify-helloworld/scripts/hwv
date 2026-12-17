@@ -21,6 +21,7 @@ usage: hwv <command>
   http <agent|-> <METHOD> <route> [json]          call the HTTP API with <agent>'s key (- = no key); record it
   db "<sql>"                                      read-only query on the run's database; record it
   config <agent>                                  show <agent>'s config file: path, mode, fields (key redacted)
+  addr <agent>                                    print <agent>'s address (restores $ALICE in a new shell)
   url                                             print the run's server URL
   note "<text>"                                   start a labelled step in the transcript
   expect <exit> <regex> <hwv command...>          run cli/http/db/config, check exit code and output; record PASS/FAIL
@@ -308,6 +309,15 @@ console.log(`fields ${Object.keys(c).sort().join(",")}\nserver ${c.server}\naddr
 
 cmd_url() { load; echo "$URL"; }
 
+cmd_addr() {
+  [ $# -eq 1 ] || die "addr: usage: hwv addr <agent>"
+  valid_agent "$1"
+  load
+  local file=$STATE/agents/$1/helloworld/config.json
+  [ -f "$file" ] || die "addr: $1 has not run init in run $RUN_ID"
+  node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).address' "$file"
+}
+
 cmd_note() {
   load
   record "" "=== $*"
@@ -421,7 +431,7 @@ cmd_journey() {
 command=$1
 shift
 case $command in
-  up | doctor | cli | http | db | config | url | note | expect | assert | verdict | down | journey) "cmd_$command" "$@" ;;
+  up | doctor | cli | http | db | config | addr | url | note | expect | assert | verdict | down | journey) "cmd_$command" "$@" ;;
   help | -h | --help) usage ;;
   *) usage >&2; exit 2 ;;
 esac
