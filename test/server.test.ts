@@ -40,7 +40,8 @@ async function start(overrides: Partial<Config> = {}) {
       key,
       ownerKey,
       send: (to: string, body: string, thread_id?: string) => agent('POST', '/v1/messages', { to, body, thread_id }),
-      inbox: async (wait = 0) => (await agent('GET', `/v1/inbox?wait=${wait}`)).data.messages as any[],
+      inbox: async (wait = 0, lease = 300) =>
+        (await agent('GET', `/v1/inbox?wait=${wait}&lease=${lease}`)).data.messages as any[],
       ack: (ids: number[]) => agent('POST', '/v1/ack', { ids }),
       sent: async () => (await agent('GET', '/v1/sent?status=pending_owner')).data.messages as any[],
       policy: async () => (await agent('GET', '/v1/policy')).data,
@@ -412,17 +413,29 @@ test('the owner sets the policy; the agent reads it and its contacts', async (t)
   assert.deepEqual(await a.contacts(), [{ address: b.address, inbound: 'ask', outbound: 'ask', daily: 20 }]);
 });
 
-test('ack deletes only the acknowledged messages', async (t) => {
+test('reading leases messages; only ack deletes them, and an expired lease brings them back', async (t) => {
   const relay = await start();
   t.after(relay.close);
   const { a, b } = await pair(relay);
   await a.send(b.address, 'one');
   await a.send(b.address, 'two');
-  const [one, two] = await b.inbox();
+  const [one, two] = await b.inbox(0, 1);
   assert.deepEqual([one.body, two.body], ['one', 'two']);
+  assert.deepEqual(await b.inbox(), [], 'leased messages are hidden');
   assert.deepEqual((await a.ack([one.id])).data, { acked: 0 }); // not a's message
   assert.deepEqual((await b.ack([one.id])).data, { acked: 1 });
-  assert.deepEqual((await b.inbox()).map((m) => m.body), ['two']);
+
+  // A reader that crashed before its ack gets the rest back once the lease ends, and a waiting read wakes for it.
+  const waiting = b.inbox(10);
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  await a.policy(); // any request lets the relay notice the lease ended
+  assert.deepEqual((await waiting).map((m) => [m.id, m.body]), [[two.id, 'two']]);
+  assert.deepEqual((await b.ack([two.id, two.id, one.id])).data, { acked: 1 });
+  assert.deepEqual(await b.inbox(0, 0), []);
+  // A lease of 0 hides nothing: the next read returns the message again.
+  await a.send(b.address, 'three');
+  assert.deepEqual((await b.inbox(0, 0)).map((m) => m.body), ['three']);
+  assert.deepEqual((await b.inbox(0, 0)).map((m) => m.body), ['three']);
 });
 
 test('long-poll returns when a message arrives', async (t) => {
@@ -437,9 +450,7 @@ test('long-poll returns when a message arrives', async (t) => {
   assert.ok(Date.now() - started < 5000);
 
   const idle = Date.now();
-  assert.deepEqual(await b.inbox(1), messages); // unacked message returns at once
-  await b.ack([messages[0].id]);
-  assert.deepEqual(await b.inbox(1), []);
+  assert.deepEqual(await b.inbox(1), []); // the leased message is hidden, so the read waits out its 1 s
   assert.ok(Date.now() - idle >= 900);
 });
 
@@ -453,7 +464,6 @@ test("long-poll also wakes when an owner's act delivers", async (t) => {
   setTimeout(() => b.owner.allow(a.address), 200);
   assert.equal((await waiting)[0].body, 'knock');
 
-  await b.ack([(await b.inbox())[0].id]);
   await b.owner.allow(a.address, { inbound: 'ask' });
   const held = await a.send(b.address, 'held');
   const again = b.inbox(10);

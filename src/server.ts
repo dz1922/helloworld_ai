@@ -41,7 +41,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
 }
 
 // messages.status: `request` (a stranger's first message) and `held_in` wait for the recipient's owner, `held_out`
-// for the sender's owner; each is deleted at expires_at. `delivered` waits in the inbox until acknowledged.
+// for the sender's owner; each is deleted at expires_at. `delivered` waits in the inbox; a read leases it until
+// expires_at, when it is `delivered` again, and only an ack deletes it.
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS accounts (
   address TEXT PRIMARY KEY, name TEXT, policy TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -55,7 +56,7 @@ CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, thread_id TEXT NOT NULL,
   body TEXT NOT NULL, origin TEXT NOT NULL CHECK (origin IN ('agent', 'owner')),
-  status TEXT NOT NULL CHECK (status IN ('request', 'held_in', 'held_out', 'delivered')),
+  status TEXT NOT NULL CHECK (status IN ('request', 'held_in', 'held_out', 'delivered', 'leased')),
   expires_at TEXT, created_at TEXT NOT NULL, CHECK ((status = 'delivered') = (expires_at IS NULL)));
 CREATE INDEX IF NOT EXISTS messages_inbox ON messages (recipient, status, id);
 CREATE INDEX IF NOT EXISTS messages_sent ON messages (sender, status, id);
@@ -68,9 +69,9 @@ CREATE TABLE IF NOT EXISTS sent_daily (
   PRIMARY KEY (sender, recipient, day));
 `;
 
-type Status = 'request' | 'held_in' | 'held_out' | 'delivered';
+type Status = 'request' | 'held_in' | 'held_out' | 'delivered' | 'leased';
 // What a sender is told: whether its own owner holds the message, not how the recipient's side handles it.
-const SEEN: Record<Status, string> = {
+const SEEN: Record<Exclude<Status, 'leased'>, string> = {
   delivered: 'delivered',
   held_out: 'pending_owner',
   held_in: 'pending_recipient',
@@ -166,17 +167,25 @@ export function createRelay(config: Config): http.Server {
       undefined,
   });
 
-  const expiry = (status: Status) =>
+  const expiry = (status: Exclude<Status, 'leased'>) =>
     status === 'delivered' ? null : new Date(Date.now() + config.holdDays * 86_400_000).toISOString();
-  const move = (id: number, status: Status) =>
+  const move = (id: number, status: Exclude<Status, 'leased'>) =>
     q('UPDATE messages SET status = ?, expires_at = ? WHERE id = ?').run(status, expiry(status), id);
-  const expire = () =>
+  const expire = () => {
     q("DELETE FROM messages WHERE status IN ('request', 'held_in', 'held_out') AND expires_at <= ?").run(now());
-  const inbox = (address: string) =>
-    q(
-      `SELECT id, sender AS "from", thread_id, origin, body, created_at FROM messages
-       WHERE recipient = ? AND status = 'delivered' ORDER BY id`,
-    ).all(address);
+    const back = q(
+      "UPDATE messages SET status = 'delivered', expires_at = NULL WHERE status = 'leased' AND expires_at <= ? RETURNING recipient",
+    ).all(now()) as { recipient: string }[];
+    new Set(back.map((m) => m.recipient)).forEach(wake);
+  };
+  // Leases every delivered message of `address` for `seconds` and returns them, oldest first.
+  const lease = (address: string, seconds: number) =>
+    (
+      q(
+        `UPDATE messages SET status = 'leased', expires_at = ? WHERE recipient = ? AND status = 'delivered'
+         RETURNING id, sender AS "from", thread_id, origin, body, created_at`,
+      ).all(new Date(Date.now() + seconds * 1000).toISOString(), address) as { id: number }[]
+    ).sort((x, y) => x.id - y.id);
 
   // The message leaves its sender. The recipient's policy places it or refuses it; a stranger recipient becomes the
   // sender's contact; an agent's message counts toward the pair's daily limit.
@@ -335,14 +344,19 @@ export function createRelay(config: Config): http.Server {
     }
 
     if (method === 'GET' && path === '/v1/inbox') {
-      const wait = Math.min(Math.max(Number(url.searchParams.get('wait')) || 0, 0), 30);
-      const messages = inbox(me);
+      const seconds = (name: string, fallback: number, max: number) => {
+        const value = Number(url.searchParams.get(name) ?? fallback);
+        return Number.isFinite(value) ? Math.min(Math.max(value, 0), max) : fallback;
+      };
+      const wait = seconds('wait', 0, 30);
+      const leaseFor = seconds('lease', 300, 3600);
+      const messages = lease(me, leaseFor);
       if (messages.length > 0 || wait === 0) return { messages };
       return new Promise((resolve) => {
         const done = () => {
           clearTimeout(timer);
           waiters.get(me)?.delete(done);
-          resolve({ messages: inbox(me) });
+          resolve({ messages: lease(me, leaseFor) });
         };
         const timer = setTimeout(done, wait * 1000);
         res.on('close', () => {
@@ -357,7 +371,7 @@ export function createRelay(config: Config): http.Server {
     if (method === 'POST' && path === '/v1/ack') {
       const { ids } = (await readJson(req, 1024 * 1024)) ?? {};
       if (!Array.isArray(ids)) throw new HttpError(400, 'ids_required');
-      const del = q("DELETE FROM messages WHERE id = ? AND recipient = ? AND status = 'delivered'");
+      const del = q("DELETE FROM messages WHERE id = ? AND recipient = ? AND status IN ('leased', 'delivered')");
       const acked = tx(() => ids.filter(Number.isInteger).reduce((n: number, id) => n + Number(del.run(id, me).changes), 0));
       return { acked };
     }

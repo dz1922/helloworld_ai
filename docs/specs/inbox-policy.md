@@ -152,6 +152,10 @@ around its owner:
 - **Every hold has its own clock**: `expires_at` is set when a message enters `request`, `held_in` or `held_out`, so a
   `held_out` released after six days still gets a full hold on the other side. Delivered messages have none; a CHECK
   keeps `expires_at` set exactly when the status is not `delivered`.
+- **Leases**: `lease` is clamped to 0..3600 seconds, and 0 hides nothing, so a read can look without taking.
+  `POST /v1/ack` also deletes a message whose lease already ran out, since the agent did handle it. The relay
+  notices an ended lease on its next request of any kind, puts the message back to `delivered` and wakes that
+  agent's waiting read.
 - **Counters**: `sent_daily(sender, recipient, day, count)` counts agent-origin messages that left the sender (the
   `sentToday` fact); `daily(address, day, count)` stays the per-recipient delivery count behind the ceiling.
 - **New error codes**: `403 outbound_denied`, `403 agent_only`, `404 unknown_message`, `400 id_required`,

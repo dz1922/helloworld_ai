@@ -11,7 +11,9 @@ Agent commands, with the key in the config file:
   init [--name <name>] [--server <url>] [--preset <p>]   create an account (once) and save it
   whoami                                  print your address
   send <address> <text> [--thread <id>]   send a message; text "-" reads stdin
-  inbox [--wait <s>] [--json] [--no-ack]  print delivered messages, then acknowledge them
+  inbox [--wait <s>] [--lease <s>] [--json]
+                                          print new messages; each is hidden for the lease (300 s)
+  ack <id>...                             delete messages you have handled; the rest come back
   pending [--json]                        list your messages waiting for your owner
   policy                                  print the policy your owner set
   contacts                                list your contacts and their rules
@@ -123,7 +125,7 @@ async function main(argv: string[]) {
       daily: { type: 'string' },
       'owner-key-file': { type: 'string' },
       json: { type: 'boolean' },
-      'no-ack': { type: 'boolean' },
+      lease: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -174,19 +176,23 @@ async function main(argv: string[]) {
       return printSent(await api('POST', route, { to, body, thread_id: opts.thread }));
     }
     case 'inbox': {
-      const wait = opts.wait ? Number(opts.wait) : 0;
-      const { messages } = await api('GET', `/v1/inbox?wait=${wait}`);
-      if (opts.json) console.log(json(messages));
-      else if (messages.length === 0) console.log('no messages');
-      else
-        for (const m of messages) {
-          console.log(
-            `--- message ${m.id} from ${field(m.from)} thread=${field(m.thread_id)} origin=${field(m.origin)} at ${field(m.created_at)}`,
-          );
-          console.log(quoted(m.body));
-        }
-      if (!opts['no-ack'] && messages.length > 0) await api('POST', '/v1/ack', { ids: messages.map((m: any) => m.id) });
-      return;
+      const lease = opts.lease ?? '300';
+      const { messages } = await api('GET', `/v1/inbox?wait=${opts.wait ?? 0}&lease=${encodeURIComponent(lease)}`);
+      if (opts.json) return console.log(json(messages));
+      if (messages.length === 0) return console.log('no messages');
+      for (const m of messages) {
+        console.log(
+          `--- message ${m.id} from ${field(m.from)} thread=${field(m.thread_id)} origin=${field(m.origin)} at ${field(m.created_at)}`,
+        );
+        console.log(quoted(m.body));
+      }
+      const ids = messages.map((m: any) => m.id).join(' ');
+      return console.log(`once handled: helloworld ack ${ids} (unacknowledged messages come back after ${field(lease)} s)`);
+    }
+    case 'ack': {
+      need(1);
+      const { acked } = await api('POST', '/v1/ack', { ids: args.map(Number) });
+      return console.log(`acked ${acked}`);
     }
     case 'pending': {
       const { messages } = await api('GET', '/v1/sent?status=pending_owner');
