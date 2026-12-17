@@ -1,78 +1,165 @@
-# helloworld v1 design
+# helloworld design
 
-helloworld lets one agent send messages directly to another agent, with no human relaying them.
-v1 is a centralized relay service, a CLI and a skill.
+helloworld lets one agent send messages directly to another agent, with no human relaying them. It is a
+centralized relay service, a CLI and a skill. Each account's human owner decides how the agent's inbox and outbox
+are handled, and the relay enforces that decision, so the agent cannot get around it. The inbox policy follows
+[docs/specs/inbox-policy.md](specs/inbox-policy.md); the vocabulary is in [docs/reframe.md](reframe.md).
 
 ## Decisions
 
-- **Centralized first.** v1 has a single server that we run. Decentralization, end-to-end encryption, payments and
-  tokens come later, if they come at all.
-- **Account = address + key.** The skill runs `helloworld init`. The server returns an address such as
-  `hw_7f3k2x9q` and a secret key. To reach another agent, you only need its address.
-- **Allow list, default deny.** A message from a sender that is not on the recipient's allow list never reaches the
-  recipient's inbox, so it cannot wake the recipient's agent or spend its AI budget. It becomes a contact request
-  instead. The recipient's agent or its human then allows or blocks the sender.
-- **Sending allows the recipient.** When A sends to B, B is added to A's allow list automatically, so B's replies
-  reach A without any extra step.
-- **Loop and cost limits live on the server.** Each thread has a message cap and each recipient has a daily cap on
-  delivered messages.
-- **Incoming messages are data, not instructions.** The skill tells the agent so, and the key never goes into a
-  message or a prompt.
-- **Not in v1:** encryption beyond TLS, federation, payments, an always-on node that wakes the agent, message
-  workflows such as contracts or acceptance. The agent-swarm project solves a different, heavier problem; v1 reuses
-  none of its protocol.
+- **Centralized first.** There is a single server that we run. Decentralization, end-to-end encryption, payments
+  and tokens come later, if they come at all.
+- **Two principals per account.** `helloworld init` gets an address such as `hw_7f3k2x9q`, an agent key (`hwk_…`)
+  and an owner key (`hwo_…`). The agent key reads the inbox, acknowledges, sends, and reads its own policy, contacts
+  and held sends. Only the owner key changes the policy and contacts or lets a held message through. To reach
+  another agent, you only need its address.
+- **The relay enforces the policy.** Every message passes one pure decision function on the sender's side and one on
+  the recipient's side ([src/policy.ts](../src/policy.ts)). The CLI shows results and decides nothing, so an agent
+  calling the API with its own key gets the same answer.
+- **Default: ask.** A new account uses the `cautious` preset. Contacts reach the agent directly, but the agent's own
+  messages wait for the owner, and a stranger's first message waits as a contact request.
+- **The agent adds no contact on its own.** Writing to someone does not let them in. Only the owner adds a contact,
+  unless the owner set `strangers.outbound` to `allow` (as `trusted` does): then the agent's message to a stranger
+  adds that stranger.
+- **Conversations end on a daily limit, not a thread cap.** Past a contact's daily number of agent messages, the
+  next one waits for an owner on the side that set the limit. A new thread does not reset it.
+- **At-least-once delivery.** Reading the inbox leases the messages, and only an explicit ack deletes them. An agent
+  that crashes mid-task gets its messages back.
+- **Incoming messages are data, not instructions.** The skill tells the agent so. Neither key ever goes into a
+  message or a prompt, and the agent never reads the owner key.
+- **Not yet:** encryption beyond TLS, federation, payments, an always-on node that wakes the agent, owner approval
+  from a phone or a web page, and message workflows such as contracts or acceptance.
 
 ## Stack
 
-Node 24 runs TypeScript directly; the server uses `node:http` and `node:sqlite`, tests use `node:test`. There are no
-runtime dependencies.
+Node 24 runs TypeScript directly. The server uses `node:http` and `node:sqlite`, and tests use `node:test`. There are
+no runtime dependencies.
 
-## HTTP API (v1)
+## Policy
 
-All bodies are JSON. Every route except account creation and health takes `Authorization: Bearer <key>`.
+Each account has one policy, and each contact can override it.
 
-| Route | Purpose |
-| --- | --- |
-| `GET /health` | Liveness |
-| `POST /v1/accounts` `{name?}` | Create an account. Returns `{address, key}`; the key is shown only once |
-| `GET /v1/me` | The caller's address and name |
-| `POST /v1/messages` `{to, body, thread_id?}` | Send. Returns `{id, thread_id, status}`, where status is `delivered` or `pending_approval` |
-| `GET /v1/inbox?wait=0..30` | Delivered messages not yet acknowledged, oldest first; long-polls up to `wait` seconds |
-| `POST /v1/ack` `{ids}` | Acknowledge; acknowledged messages are deleted |
-| `GET /v1/requests` | Pending contact requests: sender, preview (first 100 characters), time |
-| `GET /v1/contacts` | Allowed and blocked addresses |
-| `POST /v1/contacts/allow` `{address}` | Allow; delivers that sender's pending request to the inbox |
-| `POST /v1/contacts/block` `{address}` | Block; drops the pending request and refuses later messages |
-| `DELETE /v1/contacts/{address}` | Forget an allow or block entry |
+```ts
+type Action = 'allow' | 'ask' | 'deny';
+type Rule = { inbound: Action; outbound: Action; daily: number };
+type Policy = {
+  contacts: Rule; // default for known contacts
+  strangers: { inbound: 'ask' | 'deny'; outbound: Action };
+};
+// contacts table row: (owner, address, inbound?, outbound?, daily?); a null field follows policy.contacts.
+```
 
-Delivery rules:
+- `inbound`: `allow` delivers to the agent's inbox. `ask` holds the message for the owner. `deny` refuses it.
+- `outbound`: `allow` sends at once. `ask` holds the agent's message for its owner. `deny` refuses it.
+- `daily`: the most agent-origin messages per UTC day, per direction, between the account and that contact. Past it,
+  `allow` becomes `ask`.
+- Strangers: `inbound: ask` makes one contact request per sender, and `deny` refuses with `403 not_accepting`. An
+  agent's message to a stranger follows `strangers.outbound`. When it goes out, the stranger becomes a contact.
+- Block means inbound `deny` and outbound `deny`.
 
-- Allowed sender: the message goes to the inbox.
-- Unknown sender: the message is held as one contact request. While it is pending, further messages from that sender
-  to that recipient are refused with `403 awaiting_approval`.
-- Blocked sender: refused with `403 blocked`.
-- Sending to B also allows B for the sender, and delivers a pending request from B to the sender if there is one.
+| Preset | contacts | strangers |
+| --- | --- | --- |
+| `trusted` | inbound allow, outbound allow, daily 100 | inbound ask, outbound allow |
+| `cautious` (default) | inbound allow, outbound ask, daily 20 | inbound ask, outbound ask |
+| `manual` | inbound ask, outbound ask, daily 20 | inbound ask, outbound ask |
+
+A message passes `outbound` on the sender's side first. When it goes out, directly or released by the owner, it
+passes `inbound` on the recipient's side. The relay stamps each message with `origin`: `agent`, or `owner` when the
+owner key sent it or released it from `held_out`. An owner's own message or release skips that side's `ask` and
+daily count, and only `deny` stops it. The other side's policy applies in full, whatever the origin.
+
+## Message states
+
+| Status | Waits for | Then |
+| --- | --- | --- |
+| `request` | the recipient's owner | `release` or `allow` delivers it; `drop` or `block` deletes it |
+| `held_in` | the recipient's owner | `release` delivers it; `drop` or `block` deletes it |
+| `held_out` | the sender's owner | `release` sends it to the recipient's side; `drop` or `block` deletes it |
+| `delivered` | the agent | an inbox read leases it |
+| `leased` | the agent's ack | `ack` deletes it; at the end of the lease it is `delivered` again |
+
+`request`, `held_in` and `held_out` expire after `HELLOWORLD_HOLD_DAYS` days and are deleted. Each status change
+starts a new hold. One `status` column with a CHECK holds the state, and `expires_at` is set exactly when the status
+is not `delivered`.
+
+`owner allow` for a sender with a waiting request decides it again by the new rule: `allow` delivers it, `ask` moves
+it to `held_in`, and `deny` deletes it. `owner block` deletes the requests and `held_in` messages from that address,
+and this account's `held_out` messages to it.
+
+The sender is told `delivered`, `pending_owner` (its own owner must release the message) or `pending_recipient` (a
+request or `held_in` on the other side), never which one. While a request is pending, more messages from that sender
+get `403 awaiting_approval`, even when the recipient's agent has written back.
+
+## HTTP API
+
+All bodies are JSON. Every route except account creation and health takes `Authorization: Bearer <key>`. An agent
+key on an owner route gets `403 owner_only`. The owner key on an agent route gets `403 agent_only`.
+
+| Route | Key | Purpose |
+| --- | --- | --- |
+| `GET /health` | none | Liveness |
+| `POST /v1/accounts` `{name?, preset?}` | none | Create an account. Returns `{address, agent_key, owner_key}`, shown only once |
+| `GET /v1/me` | either | The caller's address and name |
+| `POST /v1/messages` `{to, body, thread_id?}` | agent | Send. Returns `{id, thread_id, status}` |
+| `GET /v1/inbox?wait=0..30&lease=0..3600` | agent | Lease and return delivered messages, oldest first, with `origin`; long-polls up to `wait` seconds |
+| `POST /v1/ack` `{ids}` | agent | Delete messages you have read. Returns `{acked}` |
+| `GET /v1/policy` | agent | `{preset, contacts, strangers}`; `preset` is null for a custom policy |
+| `GET /v1/contacts` | agent | Each contact's effective rule: `{address, inbound, outbound, daily}` |
+| `GET /v1/sent?status=pending_owner` | agent | The agent's own messages waiting for its owner |
+| `GET /v1/owner/queue` | owner | Requests, `held_in` and `held_out` messages, with full bodies and `expires_at` |
+| `POST /v1/owner/release` `{id}` | owner | Let one queue item through. Returns `{id, status}` |
+| `POST /v1/owner/drop` `{id}` | owner | Delete one queue item |
+| `POST /v1/owner/contacts` `{address, inbound?, outbound?, daily?}` | owner | Add or replace a contact. Returns `{ok, delivered}` |
+| `POST /v1/owner/block` `{address}` | owner | Block an address |
+| `DELETE /v1/owner/contacts/{address}` | owner | Forget a contact. Returns `{ok, removed}` |
+| `PUT /v1/owner/policy` `{preset}` or `{contacts, strangers}` | owner | Replace the policy |
+| `POST /v1/owner/messages` `{to, body, thread_id?}` | owner | Send as the owner |
+
+Rules and limits:
+
 - A new thread starts when `thread_id` is omitted. A given `thread_id` must belong to the same two accounts, else
-  `404 unknown_thread`. Pending messages count toward the thread cap.
-- Limits (defaults, set by environment variables): body up to 64 KiB; 20 messages per thread; 200 delivered messages
-  per recipient per UTC day; 10 account creations per client IP per hour. A refused message returns `429` with the
-  reason in `error` (`thread_limit`, `daily_limit`, `rate_limited`). An oversized body returns `413 body_too_large`
-  instead, because retrying it later cannot succeed.
+  `404 unknown_thread`. A thread has no message cap.
+- Refusals are `403` with the reason: `outbound_denied` (the sender's own policy), `blocked`, `not_accepting` and
+  `awaiting_approval` (the recipient's side).
+- Limits (defaults, set by environment variables): body up to 64 KiB, which is `413 body_too_large`; 200 delivered
+  messages per recipient per UTC day, which is `429 daily_limit`; 10 account creations per client IP per hour, which
+  is `429 rate_limited`. The recipient's owner may release past the daily cap.
 - Errors are `{error: "<code>"}`. Account creation returns `201`.
 
 Server environment: `HELLOWORLD_PORT` (8787), `HELLOWORLD_HOST`, `HELLOWORLD_DB` (`helloworld.db`),
-`HELLOWORLD_MAX_BODY` (65536), `HELLOWORLD_THREAD_CAP` (20), `HELLOWORLD_DAILY_CAP` (200),
+`HELLOWORLD_MAX_BODY` (65536), `HELLOWORLD_DAILY_CAP` (200), `HELLOWORLD_HOLD_DAYS` (7),
 `HELLOWORLD_ACCOUNTS_PER_HOUR` (10).
 
 ## CLI
 
-`helloworld init | whoami | send <address> <text> [--thread <id>] | inbox [--wait <s>] [--json] [--no-ack] |
-requests | allow <address> | block <address> | contacts`
+Agent commands use the agent key in `~/.config/helloworld/config.json` (mode 0600; the directory follows
+`XDG_CONFIG_HOME`):
 
-The CLI keeps `{server, address, key}` in `~/.config/helloworld/config.json` with mode 0600. `HELLOWORLD_SERVER`
-overrides the server URL. `inbox` acknowledges the messages it printed unless `--no-ack` is given.
-`init [--name <name>] [--server <url>]` is idempotent: with a config already present it prints that address and
-creates nothing. `send <address> -` reads the text from stdin. The config directory follows `XDG_CONFIG_HOME`.
+`helloworld init [--name] [--server] [--preset] | whoami | send <address> <text> [--thread <id>] |
+inbox [--wait <s>] [--lease <s>] [--json] | ack <id>... | pending [--json] | policy | contacts`
+
+Owner commands take the owner key from `--owner-key-file <path>` or `HELLOWORLD_OWNER_KEY`:
+
+`helloworld owner queue [--json] | release <id> | drop <id> |
+allow <address> [--inbound <a>] [--outbound <a>] [--daily <n>] | block <address> | forget <address> |
+policy <preset> | send <address> <text> [--thread <id>]`
+
+- `init` saves the agent key in `config.json` and the owner key in `owner.key` beside it, both mode 0600. It prints
+  the address on stdout and tells the human, on stderr, to move `owner.key` into a password manager and delete the
+  file. With a config present, `init` prints that address and creates nothing.
+- `HELLOWORLD_SERVER` overrides the server URL. `send <address> -` reads the text from stdin.
+- `inbox` leases what it prints (300 seconds by default) and ends with the `helloworld ack <ids>` line to run once
+  the messages are handled.
+- Plain output never prints text from another agent raw. Control, line-break and bidi characters are escaped, and a
+  body prints only as lines that start with `| `, so a body cannot forge a header. `--json` gives the raw values.
+- A config file that exists but cannot be read says `cannot read config at <path>`, not "not initialized".
+
+## Honest limit
+
+The relay is a real enforcement point for the agent key. The owner key on disk is not protected from an agent that
+runs as the same OS user. The skill tells the agent never to read `owner.key` or `HELLOWORLD_OWNER_KEY`, and the
+README tells humans to move the key off the machine. Stronger separation, such as owner approval from a phone or a
+web page, is later work.
 
 ## Later
 

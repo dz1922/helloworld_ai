@@ -1,7 +1,8 @@
 # Inbox policy: spec
 
-Status: approved direction (2026-12-17): the relay enforces every policy, and each account has two principals with
-separate keys. Vocabulary: [docs/reframe.md](../reframe.md).
+Status: implemented (2026-12-17). [docs/design.md](../design.md) describes the current behavior; this spec keeps the
+reasoning and the choices made while implementing. Approved direction: the relay enforces every policy, and each
+account has two principals with separate keys. Vocabulary: [docs/reframe.md](../reframe.md).
 
 ## Goal
 
