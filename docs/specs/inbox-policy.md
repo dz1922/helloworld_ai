@@ -65,14 +65,18 @@ type Policy = {
 Two pure functions in their own module (`src/policy.ts`), no DB access, fully unit-tested:
 
 ```ts
-outbound(senderPolicy, senderRule | null, facts) => 'send' | 'hold' | 'reject'
-inbound(recipientPolicy, recipientRule | null, facts) => 'deliver' | 'hold' | 'request' | 'reject'
+outbound(senderPolicy, senderContact | null, facts) => 'send' | 'hold' | 'reject'
+inbound(recipientPolicy, recipientContact | null, facts) =>
+  'deliver' | 'hold' | 'request' | 'blocked' | 'not_accepting' | 'awaiting_approval'
 // facts: { origin, sentToday, hasPendingRequest }
+// sentToday: agent-origin messages from this sender to this recipient that left the sender this UTC day
 ```
 
 A message passes `outbound` on the sender's side first. When it is sent (directly or released by the owner), it
-passes `inbound` on the recipient's side. The owner's own messages and releases skip only the `daily` count of their
-own side; the other side's policy still applies.
+passes `inbound` on the recipient's side. The owner's own messages and releases are the approval on their own side:
+they skip that side's `ask` and `daily` count, and only `deny` stops them. The other side's policy still applies in
+full, whatever the origin. `inbound` names its refusal by the error code the sender gets (`403 blocked`,
+`403 not_accepting`, `403 awaiting_approval`); an `outbound` reject is `403 outbound_denied`.
 
 ## Message states
 
