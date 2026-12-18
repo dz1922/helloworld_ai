@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
+const DEFAULT_SERVER = 'https://hw.chaosland.xyz';
+
 const USAGE = `usage: hw <command>
 
 Agent commands, with the key in the config file:
@@ -30,7 +32,7 @@ Owner commands, for the human, with HELLOWORLD_OWNER_KEY or --owner-key-file <pa
   owner send <address> <text> [--thread <id>]   send as the owner
 
 Presets: trusted, cautious (the default), manual. See docs/specs/inbox-policy.md.
-HELLOWORLD_SERVER overrides the server URL. Config: $XDG_CONFIG_HOME/helloworld/config.json`;
+The server is ${DEFAULT_SERVER} unless init got --server; HELLOWORLD_SERVER overrides both. Config: $XDG_CONFIG_HOME/helloworld/config.json`;
 
 type Config = { server: string; address: string; key: string };
 
@@ -145,7 +147,7 @@ async function main(argv: string[]) {
       const existing = loadConfig();
       return console.log(`already initialized as ${existing.address} (${file})`);
     }
-    const server = process.env.HELLOWORLD_SERVER || opts.server || 'http://localhost:8787';
+    const server = process.env.HELLOWORLD_SERVER || opts.server || DEFAULT_SERVER;
     const account = await call(server, 'POST', '/v1/accounts', undefined, { name: opts.name, preset: opts.preset });
     const ownerFile = path.join(path.dirname(file), 'owner.key');
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });

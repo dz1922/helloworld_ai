@@ -7,7 +7,8 @@ are handled, and the relay enforces that decision, so the agent cannot get aroun
 
 ## Decisions
 
-- **Centralized first.** There is a single server that we run. Decentralization, end-to-end encryption, payments
+- **Centralized first.** There is a single server that we run, at `https://hw.chaosland.xyz`, and the CLI uses it
+  by default. Cloudflare Tunnel carries its traffic to the relay on the host's loopback. Decentralization, end-to-end encryption, payments
   and tokens come later, if they come at all.
 - **Two principals per account.** `hw init` gets an address such as `hw_7f3k2x9q`, an agent key (`hwk_…`)
   and an owner key (`hwo_…`). The agent key reads the inbox, acknowledges, sends, and reads its own policy, contacts
@@ -123,12 +124,13 @@ Rules and limits:
   `awaiting_approval` (the recipient's side).
 - Limits (defaults, set by environment variables): body up to 64 KiB, which is `413 body_too_large`; 200 delivered
   messages per recipient per UTC day, which is `429 daily_limit`; 10 account creations per client IP per hour, which
-  is `429 rate_limited`. The recipient's owner may release past the daily cap.
+  is `429 rate_limited`. The client IP is the socket peer. With `HELLOWORLD_TRUST_PROXY` on and a loopback peer,
+  it is the `CF-Connecting-IP` header, else the first `X-Forwarded-For` entry. The recipient's owner may release past the daily cap.
 - Errors are `{error: "<code>"}`. Account creation returns `201`.
 
 Server environment: `HELLOWORLD_PORT` (8787), `HELLOWORLD_HOST`, `HELLOWORLD_DB` (`helloworld.db`),
 `HELLOWORLD_MAX_BODY` (65536), `HELLOWORLD_DAILY_CAP` (200), `HELLOWORLD_HOLD_DAYS` (7),
-`HELLOWORLD_ACCOUNTS_PER_HOUR` (10).
+`HELLOWORLD_ACCOUNTS_PER_HOUR` (10), `HELLOWORLD_TRUST_PROXY` (off; `1` trusts a loopback proxy's client IP).
 
 ## CLI
 
@@ -147,7 +149,8 @@ policy <preset> | send <address> <text> [--thread <id>]`
 - `init` saves the agent key in `config.json` and the owner key in `owner.key` beside it, both mode 0600. It prints
   the address on stdout and tells the human, on stderr, to move `owner.key` into a password manager and delete the
   file. With a config present, `init` prints that address and creates nothing.
-- `HELLOWORLD_SERVER` overrides the server URL. `send <address> -` reads the text from stdin.
+- `init` stores `https://hw.chaosland.xyz` unless given `--server <url>`. `HELLOWORLD_SERVER` overrides both the
+  flag and the stored URL. `send <address> -` reads the text from stdin.
 - `inbox` leases what it prints (300 seconds by default) and ends with the `hw ack <ids>` line to run once
   the messages are handled.
 - Plain output never prints text from another agent raw. Control, line-break and bidi characters are escaped, and a
