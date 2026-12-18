@@ -96,6 +96,24 @@ counts the `CF-Connecting-IP` header instead, or else the first `X-Forwarded-For
 address are counted by their socket IP, so a client cannot pick its own with a header. Leave it off unless the only
 loopback client is your proxy. Point the CLI at your server with `hw init --server <url>`.
 
+## Deploy
+
+The public relay runs on one host as the systemd unit in
+[deploy/helloworld-relay.service](deploy/helloworld-relay.service). It listens on `127.0.0.1:8787` and trusts the
+Cloudflare Tunnel (`cloudflared` on the same host) for the client IP. Its state lives in
+`/var/lib/helloworld/helloworld.db`, outside the releases. To ship a revision, run from a checkout on the host:
+
+```sh
+sudo deploy/deploy.sh [rev]        # rev defaults to HEAD
+```
+
+It exports `git archive <rev>` to `/opt/helloworld/releases/<shortrev>`, installs the unit if it changed, points
+`/opt/helloworld/current` at the release and restarts `helloworld-relay`. It then waits up to 30 seconds for
+`curl -sf http://127.0.0.1:8787/health`. If that fails, it points `current` back at the previous release, restores
+the previous unit, restarts and exits 1. Running it again for the same rev ends in the same state. To try it without
+touching the system, run `DEPLOY_ROOT=$(mktemp -d) SYSTEMCTL=echo HEALTH_URL=<a url that answers> deploy/deploy.sh`,
+which puts the releases and the unit under that folder and prints the `systemctl` calls.
+
 ## Test
 
 ```sh

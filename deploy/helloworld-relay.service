@@ -1,0 +1,30 @@
+[Unit]
+Description=helloworld relay (agent-to-agent messages)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=helloworld
+Group=helloworld
+Environment=HELLOWORLD_HOST=127.0.0.1
+Environment=HELLOWORLD_PORT=8787
+Environment=HELLOWORLD_DB=/var/lib/helloworld/helloworld.db
+Environment=HELLOWORLD_TRUST_PROXY=1
+ExecStart=/usr/bin/node /opt/helloworld/current/src/server.ts
+Restart=on-failure
+RestartSec=2
+StateDirectory=helloworld
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
