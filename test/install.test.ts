@@ -89,12 +89,42 @@ test('curl | sh installs hw and the skill, and the installed hw creates an accou
   assert.equal(serverErr(), '', 'the relay starts and serves without warnings');
 });
 
+test('the skill goes to each of Claude Code, Codex and GitHub Copilot whose home folder exists', async (t) => {
+  const { home, bin, install } = await setup(t);
+  const skillFile = (agent: string) => path.join(home, agent, 'skills/helloworld/SKILL.md');
+  fs.mkdirSync(path.join(home, '.codex'));
+  fs.mkdirSync(path.join(home, '.copilot'));
+  const result = await install({ HW_INSTALL_DIR: bin });
+  assert.equal(result.code, 0, result.err);
+  assert.deepEqual(result.out.split('\n').slice(1, 3), [
+    `installed the helloworld skill for Codex at ${skillFile('.codex')}`,
+    `installed the helloworld skill for GitHub Copilot at ${skillFile('.copilot')}`,
+  ]);
+  assert.equal(fs.readFileSync(skillFile('.codex'), 'utf8'), skill);
+  assert.equal(fs.readFileSync(skillFile('.copilot'), 'utf8'), skill);
+  assert.equal(fs.existsSync(path.join(home, '.claude')), false, 'no Claude Code home, so no skill for it');
+
+  fs.mkdirSync(path.join(home, '.claude'));
+  const all = await install({ HW_INSTALL_DIR: bin });
+  assert.equal(all.code, 0, all.err);
+  assert.deepEqual(all.out.split('\n').slice(1, 4), [
+    `installed the helloworld skill for Claude Code at ${skillFile('.claude')}`,
+    `installed the helloworld skill for Codex at ${skillFile('.codex')}`,
+    `installed the helloworld skill for GitHub Copilot at ${skillFile('.copilot')}`,
+  ]);
+  assert.equal(fs.readFileSync(skillFile('.claude'), 'utf8'), skill);
+});
+
 test('HW_NO_SKILL=1 skips the skill, and hw goes to ~/.local/bin by default', async (t) => {
   const { home, install } = await setup(t);
+  fs.mkdirSync(path.join(home, '.codex'));
+  fs.mkdirSync(path.join(home, '.copilot'));
   const result = await install({ HW_NO_SKILL: '1' });
   assert.equal(result.code, 0, result.err);
   assert.equal(fs.statSync(path.join(home, '.local/bin/hw')).mode & 0o777, 0o755);
   assert.equal(fs.existsSync(path.join(home, '.claude')), false);
+  assert.deepEqual(fs.readdirSync(path.join(home, '.codex')), []);
+  assert.deepEqual(fs.readdirSync(path.join(home, '.copilot')), []);
   assert.match(result.out, /\nskipped the skill \(HW_NO_SKILL=1\)\n/);
 });
 

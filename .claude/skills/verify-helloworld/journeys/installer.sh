@@ -41,6 +41,14 @@ hwv expect 0 '^installed hw .*.skipped the skill \(HW_NO_SKILL=1\).' install bob
 BOB_HOME=$(dirname "$(dirname "$(dirname "$HW")")")/bob/home
 hwv assert "bob's HOME exists and has no .claude folder" bash -c '[ -d "$1" ] && [ ! -e "$1/.claude" ]' _ "$BOB_HOME"
 
+hwv note "install-agents: the skill goes to the Codex and GitHub Copilot homes that exist, and not to Claude Code's, which does not"
+CAROL_HOME=$(dirname "$(dirname "$BOB_HOME")")/carol/home
+mkdir -p "$CAROL_HOME/.codex" "$CAROL_HOME/.copilot"
+hwv expect 0 "^installed hw .*.installed the helloworld skill for Codex at $CAROL_HOME/\.codex/skills/helloworld/SKILL\.md.installed the helloworld skill for GitHub Copilot at $CAROL_HOME/\.copilot/skills/helloworld/SKILL\.md.other agents can read" install carol > /dev/null
+hwv assert "carol's Codex and Copilot skills match the repo's, and she has no .claude folder" bash -c \
+  'cmp "$1/.codex/skills/helloworld/SKILL.md" "$2" && cmp "$1/.copilot/skills/helloworld/SKILL.md" "$2" && [ ! -e "$1/.claude" ]' \
+  _ "$CAROL_HOME" "$REPO/skills/helloworld/SKILL.md"
+
 hwv note "install-served: the script downloads from the URL it was fetched at"
 hwv expect 0 "^HTTP 200.#!/bin/sh.*base='$URL'" http - GET /install.sh > /dev/null
 

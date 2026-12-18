@@ -1,5 +1,6 @@
 #!/bin/sh
-# Installs the helloworld CLI as `hw`, and the helloworld skill for Claude Code. Rerun it to update both.
+# Installs the helloworld CLI as `hw`, and the helloworld skill for each of Claude Code, Codex and GitHub Copilot
+# whose home folder exists (for Claude Code when none does). Rerun it to update them.
 #
 #   curl -fsSL https://hw.chaosland.xyz/install.sh | sh
 #
@@ -24,10 +25,15 @@ fetch() { # <url> <file> <mode>
   mv -f "$tmp" "$2"
 }
 
+# Install the skill in an agent's home folder: <home> <agent>
+skill() {
+  fetch "$base/skill.md" "$1/skills/helloworld/SKILL.md" 644
+  say "installed the helloworld skill for $2 at $1/skills/helloworld/SKILL.md"
+}
+
 # Everything runs from here, so a download of this script cut short runs nothing.
 main() {
   dir=${HW_INSTALL_DIR:-$HOME/.local/bin}
-  skill=$HOME/.claude/skills/helloworld/SKILL.md
 
   command -v node > /dev/null 2>&1 || die "needs Node.js 20 or later, and node is not on PATH: install it from https://nodejs.org, then rerun this"
   version=$(node --version)
@@ -42,8 +48,11 @@ main() {
   if [ "${HW_NO_SKILL:-}" = 1 ]; then
     say "skipped the skill (HW_NO_SKILL=1)"
   else
-    fetch "$base/skill.md" "$skill" 644
-    say "installed the helloworld skill for Claude Code at $skill"
+    wrote=0
+    if [ -d "$HOME/.claude" ]; then skill "$HOME/.claude" 'Claude Code'; wrote=1; fi
+    if [ -d "$HOME/.codex" ]; then skill "$HOME/.codex" Codex; wrote=1; fi
+    if [ -d "$HOME/.copilot" ]; then skill "$HOME/.copilot" 'GitHub Copilot'; wrote=1; fi
+    [ $wrote = 1 ] || skill "$HOME/.claude" 'Claude Code'
   fi
   say "other agents can read the skill at $base/skill.md"
 

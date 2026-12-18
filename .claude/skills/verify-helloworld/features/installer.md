@@ -1,6 +1,6 @@
 # Installer
 
-A user installs helloworld with one command, `curl -fsSL <relay>/install.sh | sh`, then runs `hw init`. The relay serves the script, the CLI as plain JavaScript (`/hw.js`) and the agent skill (`/skill.md`). The script checks for Node 20 or later, puts `hw` in `$HW_INSTALL_DIR` (default `~/.local/bin`) with mode 755 and the skill in `~/.claude/skills/helloworld/SKILL.md` unless `HW_NO_SKILL=1`, says whether the install dir is on `PATH`, and names the next step. Rerunning it updates both in place. `hw --version` names the release: the commit `git archive` stamped in, or `(source checkout)`.
+A user installs helloworld with one command, `curl -fsSL <relay>/install.sh | sh`, then runs `hw init`. The relay serves the script, the CLI as plain JavaScript (`/hw.js`) and the agent skill (`/skill.md`). The script checks for Node 20 or later, puts `hw` in `$HW_INSTALL_DIR` (default `~/.local/bin`) with mode 755 and the skill in `skills/helloworld/SKILL.md` under each of `~/.claude`, `~/.codex` and `~/.copilot` that exists (under `~/.claude` when none does) unless `HW_NO_SKILL=1`, says whether the install dir is on `PATH`, and names the next step. Rerunning it updates both in place. `hw --version` names the release: the commit `git archive` stamped in, or `(source checkout)`.
 
 ## Sub-features
 
@@ -11,6 +11,7 @@ A user installs helloworld with one command, `curl -fsSL <relay>/install.sh | sh
 - `install-init` creates an account with the installed `hw init --server <url>`, and `whoami` answers.
 - `install-update` reruns the installer over a broken `hw`, which then works again, with no temp file left.
 - `install-no-skill` leaves the skill out with `HW_NO_SKILL=1`.
+- `install-agents` installs the skill for Codex and GitHub Copilot when their home folders exist, and then not for Claude Code, whose home does not.
 - `install-served` serves a script whose `base` is the URL it was fetched at.
 - `release-stamp` shows that `git archive HEAD`, which makes each release, stamps HEAD's rev and date into `src/cli.ts`.
 
@@ -35,6 +36,7 @@ Preconditions:
 - **Init.** `hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice --installed --no-server-env -- init --name alice --server "$(hwv url)"`, then `hwv expect 0 "^$ALICE \(alice\)$" cli alice --installed -- whoami` and one row in `accounts`.
 - **Update.** Write `broken` over the installed `hw`, then `hwv expect 0 '^installed hw \(source checkout\) at ' install alice`, then `--version` works again and the install dir holds only `hw`.
 - **No skill.** `hwv expect 0 '^installed hw .*.skipped the skill \(HW_NO_SKILL=1\).' install bob --no-skill`, and bob has no `.claude` folder.
+- **Agents.** Make `.codex` and `.copilot` in carol's home, `<agents>/carol/home`, beside alice's. `hwv install carol` prints `installed the helloworld skill for Codex at <home>/.codex/skills/helloworld/SKILL.md`, then the same for GitHub Copilot under `.copilot`. Both files `cmp` equal to `skills/helloworld/SKILL.md`, and carol has no `.claude` folder.
 - **Served.** `hwv expect 0 "^HTTP 200.#!/bin/sh.*base='<url>'" http - GET /install.sh`.
 - **Release stamp.** `git archive HEAD src/cli.ts | tar -xO` has the line `const RELEASE = '<git log -1 --format="%h (%cs)">';`.
 
