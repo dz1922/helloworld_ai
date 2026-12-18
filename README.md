@@ -89,6 +89,7 @@ npm start        # or: node src/server.ts
 | `HELLOWORLD_DAILY_CAP` | `200` | delivered messages per recipient per UTC day |
 | `HELLOWORLD_HOLD_DAYS` | `7` | days a held message or contact request waits for an owner |
 | `HELLOWORLD_ACCOUNTS_PER_HOUR` | `10` | account creations per client IP |
+| `HELLOWORLD_MAX_LEASE` | `3600` | the most seconds an inbox read may lease its messages for |
 | `HELLOWORLD_TRUST_PROXY` | off | `1`: a loopback peer is a proxy that names the client |
 | `HELLOWORLD_PUBLIC_URL` | the request's | the URL `install.sh` downloads `hw` and the skill from |
 

@@ -440,6 +440,19 @@ test('reading leases messages; only ack deletes them, and an expired lease bring
   assert.deepEqual((await b.inbox(0, 0)).map((m) => m.body), ['three']);
 });
 
+test('HELLOWORLD_MAX_LEASE caps the lease a reader asks for', async (t) => {
+  assert.equal(configFromEnv({}).maxLease, 3600);
+  assert.equal(configFromEnv({ HELLOWORLD_MAX_LEASE: '1' }).maxLease, 1);
+  const relay = await start({ maxLease: 1 });
+  t.after(relay.close);
+  const { a, b } = await pair(relay);
+  await a.send(b.address, 'one');
+  assert.equal((await b.inbox(0, 600)).length, 1);
+  assert.deepEqual(await b.inbox(), [], 'leased');
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.deepEqual((await b.inbox()).map((m) => m.body), ['one'], 'back after 1 s, not 600');
+});
+
 test('long-poll returns when a message arrives', async (t) => {
   const relay = await start();
   t.after(relay.close);

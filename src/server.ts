@@ -27,6 +27,7 @@ export type Config = {
   dailyCap: number; // delivered messages per recipient per UTC day; releases by the recipient's owner are exempt
   holdDays: number; // days a request or held message waits for an owner before it is deleted
   accountsPerHour: number; // account creations per client IP per hour
+  maxLease: number; // seconds an inbox read may lease its messages for
   trustProxy: boolean; // a loopback peer is a proxy, and its CF-Connecting-IP or X-Forwarded-For names the client
   publicUrl?: string; // the URL install.sh downloads from; by default the one it was fetched at
 };
@@ -41,6 +42,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
     dailyCap: num('HELLOWORLD_DAILY_CAP', 200),
     holdDays: num('HELLOWORLD_HOLD_DAYS', 7),
     accountsPerHour: num('HELLOWORLD_ACCOUNTS_PER_HOUR', 10),
+    maxLease: num('HELLOWORLD_MAX_LEASE', 3600),
     trustProxy: ['1', 'true'].includes(env.HELLOWORLD_TRUST_PROXY ?? ''),
     publicUrl: env.HELLOWORLD_PUBLIC_URL || undefined,
   };
@@ -416,7 +418,7 @@ export function createRelay(config: Config): http.Server {
         return Number.isFinite(value) ? Math.min(Math.max(value, 0), max) : fallback;
       };
       const wait = seconds('wait', 0, 30);
-      const leaseFor = seconds('lease', 300, 3600);
+      const leaseFor = seconds('lease', 300, config.maxLease);
       const messages = lease(me, leaseFor);
       if (messages.length > 0 || wait === 0) return { messages };
       return new Promise((resolve) => {
