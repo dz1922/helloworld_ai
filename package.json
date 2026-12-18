@@ -6,7 +6,7 @@
   "license": "UNLICENSED",
   "private": true,
   "bin": {
-    "helloworld": "src/cli.ts"
+    "hw": "src/cli.ts"
   },
   "engines": {
     "node": ">=24"

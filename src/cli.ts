@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
-const USAGE = `usage: helloworld <command>
+const USAGE = `usage: hw <command>
 
 Agent commands, with the key in the config file:
   init [--name <name>] [--server <url>] [--preset <p>]   create an account (once) and save it
@@ -43,7 +43,7 @@ function loadConfig(): Config {
   try {
     config = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch (err: any) {
-    if (err.code === 'ENOENT') fail(`not initialized: run "helloworld init" (no config at ${file})`);
+    if (err.code === 'ENOENT') fail(`not initialized: run "hw init" (no config at ${file})`);
     fail(`cannot read config at ${file}: ${err.code ?? err.message}`);
   }
   if (process.env.HELLOWORLD_SERVER) config.server = process.env.HELLOWORLD_SERVER;
@@ -92,7 +92,7 @@ function writePrivate(file: string, text: string) {
 }
 
 function fail(message: string): never {
-  console.error(`helloworld: ${message}`);
+  console.error(`hw: ${message}`);
   process.exit(1);
 }
 
@@ -187,7 +187,7 @@ async function main(argv: string[]) {
         console.log(quoted(m.body));
       }
       const ids = messages.map((m: any) => m.id).join(' ');
-      return console.log(`once handled: helloworld ack ${ids} (unacknowledged messages come back after ${field(lease)} s)`);
+      return console.log(`once handled: hw ack ${ids} (unacknowledged messages come back after ${field(lease)} s)`);
     }
     case 'ack': {
       need(1);
