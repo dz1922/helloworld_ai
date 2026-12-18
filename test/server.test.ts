@@ -19,11 +19,12 @@ const MANUAL = {
 
 async function start(overrides: Partial<Config> = {}) {
   const server = createRelay({ ...configFromEnv({}), db: ':memory:', accountsPerHour: 1000, ...overrides });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const host = overrides.host ?? '127.0.0.1';
+  await new Promise<void>((resolve) => server.listen(0, host, resolve));
   const { port } = server.address() as { port: number };
-  const url = `http://127.0.0.1:${port}`;
-  const call = async (method: string, route: string, key?: string, body?: unknown) => {
-    const headers: Record<string, string> = { 'content-type': 'application/json' };
+  const url = `http://${host}:${port}`;
+  const call = async (method: string, route: string, key?: string, body?: unknown, extra: Record<string, string> = {}) => {
+    const headers: Record<string, string> = { 'content-type': 'application/json', ...extra };
     if (key) headers.authorization = `Bearer ${key}`;
     const res = await fetch(url + route, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: res.status, data: (await res.json()) as any };
@@ -492,4 +493,39 @@ test('oversized body, bad input and account rate limit', async (t) => {
   assert.equal((await relay.account()).address.length, 11);
   assert.equal((await relay.account()).address.length, 11); // fourth account this hour
   expect(await relay.call('POST', '/v1/accounts', undefined, {}), 429, 'rate_limited');
+});
+
+test('behind a trusted proxy on loopback, the account limit counts CF-Connecting-IP, then X-Forwarded-For', async (t) => {
+  const relay = await start({ accountsPerHour: 1, trustProxy: true });
+  t.after(relay.close);
+  const create = (headers: Record<string, string>) =>
+    relay.call('POST', '/v1/accounts', undefined, {}, headers).then((res) => res.status);
+  assert.equal(await create({ 'cf-connecting-ip': '203.0.113.1' }), 201);
+  assert.equal(await create({ 'cf-connecting-ip': '203.0.113.1', 'x-forwarded-for': '203.0.113.9' }), 429);
+  assert.equal(await create({ 'cf-connecting-ip': '203.0.113.2' }), 201);
+  assert.equal(await create({ 'x-forwarded-for': '203.0.113.3, 10.0.0.1' }), 201);
+  assert.equal(await create({ 'x-forwarded-for': '203.0.113.3' }), 429);
+  assert.equal(await create({}), 201); // the socket address
+  assert.equal(await create({}), 429);
+});
+
+test('proxy headers are ignored unless the proxy is trusted', async (t) => {
+  const relay = await start({ accountsPerHour: 1 });
+  t.after(relay.close);
+  const create = (ip: string) =>
+    relay.call('POST', '/v1/accounts', undefined, {}, { 'cf-connecting-ip': ip, 'x-forwarded-for': ip }).then((r) => r.status);
+  assert.equal(await create('203.0.113.1'), 201);
+  assert.equal(await create('203.0.113.2'), 429);
+});
+
+const external = Object.values(os.networkInterfaces())
+  .flat()
+  .find((a) => a && a.family === 'IPv4' && !a.internal)?.address;
+
+test('a trusted proxy setting ignores headers from a peer that is not loopback', { skip: !external && 'no external IPv4' }, async (t) => {
+  const relay = await start({ accountsPerHour: 1, trustProxy: true, host: external });
+  t.after(relay.close);
+  const create = (ip: string) => relay.call('POST', '/v1/accounts', undefined, {}, { 'cf-connecting-ip': ip }).then((r) => r.status);
+  assert.equal(await create('203.0.113.1'), 201);
+  assert.equal(await create('203.0.113.2'), 429);
 });

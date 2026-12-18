@@ -25,6 +25,7 @@ export type Config = {
   dailyCap: number; // delivered messages per recipient per UTC day; releases by the recipient's owner are exempt
   holdDays: number; // days a request or held message waits for an owner before it is deleted
   accountsPerHour: number; // account creations per client IP per hour
+  trustProxy: boolean; // a loopback peer is a proxy, and its CF-Connecting-IP or X-Forwarded-For names the client
 };
 
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
@@ -37,6 +38,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
     dailyCap: num('HELLOWORLD_DAILY_CAP', 200),
     holdDays: num('HELLOWORLD_HOLD_DAYS', 7),
     accountsPerHour: num('HELLOWORLD_ACCOUNTS_PER_HOUR', 10),
+    trustProxy: ['1', 'true'].includes(env.HELLOWORLD_TRUST_PROXY ?? ''),
   };
 }
 
@@ -97,6 +99,16 @@ const randomId = (prefix: string, length: number) => {
   for (let i = 0; i < length; i++) id += chars[crypto.randomInt(chars.length)];
   return id;
 };
+
+const LOOPBACK = /^(127\.|::1$|::ffff:127\.)/;
+
+// The client's IP: the socket peer, unless that is a trusted proxy on this host.
+function clientIp(req: http.IncomingMessage, trustProxy: boolean): string {
+  const peer = req.socket.remoteAddress ?? '';
+  if (!trustProxy || !LOOPBACK.test(peer)) return peer;
+  const first = (name: string) => String(req.headers[name] ?? '').split(',')[0].trim();
+  return first('cf-connecting-ip') || first('x-forwarded-for') || peer;
+}
 
 export function createRelay(config: Config): http.Server {
   const db = new DatabaseSync(config.db);
@@ -295,7 +307,7 @@ export function createRelay(config: Config): http.Server {
       if (name !== undefined && (typeof name !== 'string' || name.length > 64)) throw new HttpError(400, 'bad_name');
       const policy = parsePolicy({ preset });
       if (!policy) throw new HttpError(400, 'bad_preset');
-      if (!allowCreation(req.socket.remoteAddress ?? '')) throw new HttpError(429, 'rate_limited');
+      if (!allowCreation(clientIp(req, config.trustProxy))) throw new HttpError(429, 'rate_limited');
       const agentKey = 'hwk_' + crypto.randomBytes(24).toString('base64url');
       const ownerKey = 'hwo_' + crypto.randomBytes(24).toString('base64url');
       let address: string;
