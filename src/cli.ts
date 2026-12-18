@@ -6,6 +6,9 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 
 const DEFAULT_SERVER = 'https://hw.chaosland.xyz';
+// `git archive`, which makes each release, writes the commit here (see .gitattributes); a checkout keeps the placeholder.
+const RELEASE = '$Format:%h (%cs)$';
+const VERSION = `hw ${RELEASE.startsWith('$') ? '(source checkout)' : RELEASE}`;
 
 const USAGE = `usage: hw <command>
 
@@ -30,6 +33,8 @@ Owner commands, for the human, with HELLOWORLD_OWNER_KEY or --owner-key-file <pa
   owner forget <address>                  remove a contact
   owner policy <trusted|cautious|manual>  replace the policy with a preset
   owner send <address> <text> [--thread <id>]   send as the owner
+
+  --version                               print which release this hw is
 
 Presets: trusted, cautious (the default), manual. See docs/specs/inbox-policy.md.
 The server is ${DEFAULT_SERVER} unless init got --server; HELLOWORLD_SERVER overrides both. Config: $XDG_CONFIG_HOME/helloworld/config.json`;
@@ -129,6 +134,7 @@ async function main(argv: string[]) {
       json: { type: 'boolean' },
       lease: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
+      version: { type: 'boolean' },
     },
   });
   // `owner <sub>` is one command here; it runs with the owner key instead of the agent's.
@@ -139,6 +145,7 @@ async function main(argv: string[]) {
     if (args.length < n) fail(`missing argument\n\n${USAGE}`);
   };
 
+  if (opts.version) return console.log(VERSION);
   if (!command || opts.help) return console.log(USAGE);
 
   if (command === 'init') {
