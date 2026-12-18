@@ -47,3 +47,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Limits](./limits.md) covers the body, daily and account-creation caps, and who is exempt from the daily ceiling.
 - [Installer](./installer.md) covers `curl <relay>/install.sh | sh`: the installed `hw` and skill, `HW_INSTALL_DIR`, `HW_NO_SKILL`, rerunning to update, `hw --version` and the release stamp.
 - [Trusted proxy](./trusted-proxy.md) covers `HELLOWORLD_TRUST_PROXY`: which client IP the account cap counts behind a loopback proxy.
+- [Watch](./watch.md) covers `hw watch --run`: the thread log, runs per thread with their stdin and env, ack, retry, give-up, timeout, the lock, the daily budget, and two agents that hold a conversation on their own until one stops or the owner's daily number holds the next message.

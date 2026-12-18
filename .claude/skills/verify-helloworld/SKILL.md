@@ -59,6 +59,11 @@ hwv http -H 'CF-Connecting-IP: 203.0.113.1' - POST /v1/accounts '{}'   # add req
 hwv db "SELECT sender, status FROM messages"          # read-only view of the run's DB
 hwv config alice                                      # config.json and owner.key: path, mode, fields, keys redacted
 BOB=$(hwv addr bob)                                   # restore an address in a new shell call
+REPLY=$(hwv script reply.sh < reply-body.sh)          # an executable sh script in the run; prints its path
+hwv watch bob --env -- --run "$REPLY" --timeout 5      # start `hw watch` as bob in the background
+hwv watchlog bob --until 'done, acked'                # wait until bob's watch output matches, then print it
+hwv state bob budget.json                             # a file of bob's state folder, such as threads/<thread>.jsonl
+hwv stop bob                                          # Ctrl-C bob's watcher; `stop bob INT INT`, `TERM` or `KILL` too
 hwv note "allow-delivers: owner allow moves the request"   # label the checks that follow
 hwv expect 1 '^hw: 403 awaiting_approval$' cli alice -- send "$BOB" "again"
 hwv assert "the waiter is still blocked" kill -0 "$waiter"
@@ -68,9 +73,11 @@ hwv verdict                                           # counts; exit 1 on any FA
 - An agent is a name. `hwv cli <name>` gives each name its own `XDG_CONFIG_HOME` and `XDG_STATE_HOME` in the run's temp folder and sets `HELLOWORLD_SERVER` to the run's URL. `--no-server-env` drops the env var, to test `--server` or a stored server.
 - `hwv install <name> [--no-skill]` runs the installer as a user would, with `HOME` and `HW_INSTALL_DIR` in that agent's temp folder, so it never touches the real `~/.claude` or `~/.local/bin`. `hwv cli <name> --installed` then runs that agent's installed `hw`.
 - `hwv owner <name>` is that agent's human. It reads the owner key from the agent's `owner.key` and passes it as `--owner-key-file`, or as `HELLOWORLD_OWNER_KEY` with `--env`. `hwv cli` removes `HELLOWORLD_OWNER_KEY` from the environment, so an agent never inherits the owner key from your shell.
+- `hwv watch <agent>` starts `hw watch` detached, with the agent's config and state folders, and a `hw` first on its `PATH` that runs this checkout's CLI, so a `--run` script can call `hw`. `--env` also gives the watcher `HELLOWORLD_OWNER_KEY`, to prove the run never sees it. It exits 0 once the watcher prints `watching`, or with the watcher's own exit code, such as 1 when the lock refuses it. The output goes to `.verify/<run-id>/watchers/<agent>-<n>.log`.
+- `hwv watchlog` and `hwv stop` act on the agent's latest watcher that started. `stop` exits with the watcher's exit code. `hwv down` sends SIGTERM to every watcher still going.
 - `init` prints the address on stdout and the owner-key notice on stderr. Match both with `'^hw_[a-z0-9]{8}.owner key saved'`.
 - Never verify with a bare `hw` or `node src/cli.ts`. Either one reads the real `~/.config/helloworld` and any `HELLOWORLD_SERVER` in your shell.
-- `hwv expect <exit> '<regex>' <install|cli|owner|http|db|config ...>` passes when the exit code matches and the POSIX ERE regex matches stdout plus stderr as one string. It passes stdout through, so `$(...)` captures what the command printed.
+- `hwv expect <exit> '<regex>' <install|cli|owner|http|db|config|watch|watchlog|stop|state ...>` passes when the exit code matches and the POSIX ERE regex matches stdout plus stderr as one string. It passes stdout through, so `$(...)` captures what the command printed.
 - `cli`, `owner` and `http` exit 0 on success and 1 on a refusal. hwv's own usage errors exit 2.
 - The recipes, with exact commands and expected output, are in [features/README.md](features/README.md) and one file per feature.
 
@@ -81,6 +88,7 @@ Each run writes `.verify/<run-id>/` at the repo root. Git ignores it, and `HWV_E
 - `transcript.log` lists every call in order. A CLI call shows the agent, command, stdin, stdout, stderr and exit code. HTTP calls show the response, DB queries show their rows, and each check adds a PASS or FAIL line.
 - `results.tsv` holds one row per check: time, PASS or FAIL, step label, expectation and command.
 - `doctor.txt`, `server.log`, `run.env` (port, pid, cap overrides, git rev) and `summary.txt` (written by `down`).
+- `watchers/<agent>-<n>.log`, `.pid` and `.exit`: each `hwv watch`, with everything the watcher and its runs printed.
 
 Proof standards:
 

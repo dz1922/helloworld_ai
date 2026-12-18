@@ -33,6 +33,16 @@ usage: hwv <command>
                                                   call the HTTP API with <agent>'s agent or owner key (- = none),
                                                   adding each -H header
   db "<sql>"                                      read-only query on the run's database; record it
+  script <name> < body                            write body as an executable sh script in the run; print its path
+  watch <agent> [--env] -- <watch args>           start `hw watch <args>` as <agent> in the background, with a `hw`
+                                                  on its PATH that runs this checkout; exit 0 once it is watching, or
+                                                  its own exit code. --env also gives it HELLOWORLD_OWNER_KEY
+  watchlog <agent> [--until <ERE>] [--within <s>] print <agent>'s watch output; with --until, wait (20 s) until the
+                                                  whole output matches; exit 1 if it never does
+  stop <agent> [INT|TERM|KILL]...                 send the signals (default INT) to <agent>'s watcher, wait for it to
+                                                  exit, print its output; exit with its exit code
+  state <agent> <file>                            print a file of <agent>'s state folder, such as budget.json or
+                                                  threads/<thread>.jsonl; exit 1 if there is none
   config <agent>                                  show <agent>'s config and owner.key: path, mode, fields (keys redacted)
   addr <agent>                                    print <agent>'s address (restores $ALICE in a new shell)
   url                                             print the run's server URL
@@ -417,6 +427,156 @@ console.log(`${k.slice(0, 4)}... (${k.length} chars, redacted)`);' "$owner")"
 
 cmd_url() { load; echo "$URL"; }
 
+cmd_script() {
+  [ $# -eq 1 ] || die "script: usage: hwv script <name> < body"
+  [[ $1 =~ ^[A-Za-z0-9_.-]+$ ]] || die "script: names are [A-Za-z0-9_.-]+"
+  load
+  local file=$STATE/scripts/$1
+  mkdir -p "$STATE/scripts"
+  { echo '#!/bin/sh'; cat; } > "$file"
+  chmod +x "$file"
+  record "" "[$(stamp) script] $file"
+  record_stream content "$file"
+  echo "$file"
+}
+
+# A watcher is one `hw watch` process: $RUN/watchers/<agent>-<n>.log, .pid and, once it exits, .exit with its code.
+# The latest one of an agent that got as far as watching is the one watchlog and stop act on.
+latest_watcher() {
+  local log
+  for log in $(ls -v "$RUN"/watchers/"$1"-*.log 2>/dev/null | tac); do
+    grep -q ' watching ' "$log" && { echo "${log%.log}"; return 0; }
+  done
+  return 1
+}
+
+# Is <pid> a `hw watch` of this run, started from this checkout?
+is_watcher() {
+  [ -r "/proc/$1/cmdline" ] || return 1
+  tr '\0' '\n' < "/proc/$1/cmdline" | grep -qxF "$CLI_TS" || return 1
+  tr '\0' '\n' < "/proc/$1/environ" | grep -q "^XDG_CONFIG_HOME=$STATE/agents/"
+}
+
+cmd_watch() {
+  [ $# -ge 1 ] || die "watch: usage: hwv watch <agent> [--env] -- <hw watch args>"
+  local agent=$1 key=''
+  shift
+  valid_agent "$agent"
+  load
+  if [ "${1:-}" = --env ]; then
+    key=$STATE/agents/$agent/helloworld/owner.key
+    [ -f "$key" ] || die "watch: $agent has no owner.key in run $RUN_ID"
+    shift
+  fi
+  [ "${1:-}" = -- ] || die "watch: put -- before the watch arguments"
+  shift
+  local home=$STATE/agents/$agent n base
+  mkdir -p "$RUN/watchers" "$home" "$STATE/bin"
+  n=$(find "$RUN/watchers" -name "$agent-*.log" | wc -l)
+  base=$RUN/watchers/$agent-$((n + 1))
+  # The agent's scripts call `hw`, which must be this checkout's CLI with this agent's config.
+  printf '#!/bin/sh\nexec node %s "$@"\n' "${CLI_TS@Q}" > "$STATE/bin/hw"
+  chmod +x "$STATE/bin/hw"
+  local envs=(-u HELLOWORLD_SERVER -u HELLOWORLD_OWNER_KEY "XDG_CONFIG_HOME=$home" "XDG_STATE_HOME=$home/state"
+    "HELLOWORLD_SERVER=$URL" "PATH=$STATE/bin:$PATH")
+  [ -n "$key" ] && envs+=("HELLOWORLD_OWNER_KEY=$(cat "$key")")
+  : > "$base.log"
+  # bash waits for the watcher to record its exit code; signals go to the watcher's own pid.
+  env "${envs[@]}" setsid -f bash -c 'cli=$1 base=$2; shift 2
+node "$cli" watch "$@" >> "$base.log" 2>&1 < /dev/null &
+echo $! > "$base.pid"
+wait $!
+echo $? > "$base.exit"' _ "$CLI_TS" "$base" "$@" < /dev/null > /dev/null 2>&1
+  local _ pid=''
+  for _ in $(seq 100); do
+    [ -s "$base.exit" ] && break
+    grep -q ' watching ' "$base.log" && break
+    sleep 0.1
+  done
+  [ -s "$base.pid" ] && pid=$(cat "$base.pid")
+  record "" "[$(stamp) $agent] \$ $([ -n "$key" ] && echo '(HELLOWORLD_OWNER_KEY from owner.key) ')hw watch $(shell_words "$@") &   (pid ${pid:-?}; output in $base.log)"
+  cat "$base.log"
+  if [ -s "$base.exit" ]; then
+    record_stream output "$base.log"
+    record "exit: $(cat "$base.exit")"
+    return "$(cat "$base.exit")"
+  fi
+  grep -q ' watching ' "$base.log" || die "watch: $agent's watcher did not start within 10 s; see $base.log"
+  record "started: $(head -1 "$base.log")"
+}
+
+cmd_watchlog() {
+  [ $# -ge 1 ] || die "watchlog: usage: hwv watchlog <agent> [--until <ERE>] [--within <s>]"
+  local agent=$1 until='' within=20 base code=0
+  shift
+  valid_agent "$agent"
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --until) until=${2:?--until needs a regex}; shift 2 ;;
+      --within) within=${2:?--within needs seconds}; shift 2 ;;
+      *) die "watchlog: unexpected argument '$1'" ;;
+    esac
+  done
+  load
+  base=$(latest_watcher "$agent") || die "watchlog: $agent has no watcher in run $RUN_ID"
+  if [ -n "$until" ]; then
+    local end=$((SECONDS + within))
+    until grep -Ezq -- "$until" "$base.log"; do
+      [ $SECONDS -lt $end ] || { code=1; break; }
+      sleep 0.1
+    done
+  fi
+  record "" "[$(stamp) $agent] watch output ($base.log)${until:+ until /$until/: $([ $code = 0 ] && echo matched || echo "no match within $within s")}"
+  record_stream output "$base.log"
+  cat "$base.log"
+  return $code
+}
+
+cmd_stop() {
+  [ $# -ge 1 ] || die "stop: usage: hwv stop <agent> [INT|TERM|KILL]..."
+  local agent=$1 base pid sig _
+  shift
+  valid_agent "$agent"
+  local signals=("$@")
+  [ ${#signals[@]} -gt 0 ] || signals=(INT)
+  for sig in "${signals[@]}"; do [[ $sig =~ ^(INT|TERM|KILL)$ ]] || die "stop: signals are INT, TERM or KILL"; done
+  load
+  base=$(latest_watcher "$agent") || die "stop: $agent has no watcher in run $RUN_ID"
+  pid=$(cat "$base.pid")
+  [ -s "$base.exit" ] || is_watcher "$pid" || die "stop: pid $pid is not $agent's watcher; left it alone"
+  for sig in "${signals[@]}"; do
+    [ -s "$base.exit" ] && break
+    kill -"$sig" "$pid" 2> /dev/null || true
+    sleep 0.3
+  done
+  for _ in $(seq 200); do [ -s "$base.exit" ] && break; sleep 0.1; done
+  [ -s "$base.exit" ] || die "stop: $agent's watcher (pid $pid) did not exit within 20 s"
+  record "" "[$(stamp) $agent] stop the watcher, pid $pid, with SIG${signals[*]}"
+  record_stream output "$base.log"
+  record "exit: $(cat "$base.exit")"
+  cat "$base.log"
+  return "$(cat "$base.exit")"
+}
+
+cmd_state() {
+  [ $# -eq 2 ] || die "state: usage: hwv state <agent> <file>"
+  valid_agent "$1"
+  [[ $2 =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ && $2 != *..* ]] || die "state: <file> is a path inside the agent's state folder"
+  load
+  local config=$STATE/agents/$1/helloworld/config.json file
+  [ -f "$config" ] || die "state: $1 has not run init in run $RUN_ID"
+  file=$STATE/agents/$1/state/helloworld/$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).address' "$config")/$2
+  record "" "[$(stamp) $1] state file $2"
+  if [ -f "$file" ]; then
+    record_stream content "$file"
+    cat "$file"
+  else
+    record "no file"
+    echo "no file $2"
+    return 1
+  fi
+}
+
 cmd_addr() {
   [ $# -eq 1 ] || die "addr: usage: hwv addr <agent>"
   valid_agent "$1"
@@ -433,10 +593,11 @@ cmd_note() {
 }
 
 cmd_expect() {
-  [ $# -ge 3 ] || die "expect: usage: hwv expect <exit> <regex> <install|cli|owner|http|db|config ...>"
+  [ $# -ge 3 ] || die "expect: usage: hwv expect <exit> <regex> <install|cli|owner|http|db|config|watch|watchlog|stop|state ...>"
   local want=$1 re=$2
   shift 2
-  case $1 in install | cli | owner | http | db | config) ;; *) die "expect: wraps install, cli, owner, http, db or config, got '$1'" ;; esac
+  case $1 in install | cli | owner | http | db | config | watch | watchlog | stop | state) ;;
+    *) die "expect: wraps install, cli, owner, http, db, config, watch, watchlog, stop or state, got '$1'" ;; esac
   load
   local out err code=0 text verdict=PASS
   out=$(mktemp "$STATE/out.XXXXXX"); err=$(mktemp "$STATE/err.XXXXXX")
@@ -488,7 +649,18 @@ cmd_down() {
     echo "run $RUN_ID is already down; evidence: $RUN"
     return 0
   fi
-  local server _ pass fail
+  local server _ pass fail base wpid
+  # Watchers first: SIGTERM makes each kill its current run and exit.
+  for base in "$RUN"/watchers/*.pid; do
+    [ -f "$base" ] || continue
+    base=${base%.pid}
+    [ -s "$base.exit" ] && continue
+    wpid=$(cat "$base.pid")
+    is_watcher "$wpid" || continue
+    kill -TERM "$wpid" 2> /dev/null || true
+    for _ in $(seq 50); do [ -s "$base.exit" ] && break; sleep 0.1; done
+    record "" "run $RUN_ID down: stopped watcher pid $wpid ($base.log)"
+  done
   if [ -n "${PID:-}" ] && is_ours "$PID"; then
     kill -TERM "$PID"
     for _ in $(seq 50); do kill -0 "$PID" 2>/dev/null || break; sleep 0.1; done
@@ -541,7 +713,8 @@ cmd_journey() {
 command=$1
 shift
 case $command in
-  up | doctor | install | cli | owner | http | db | config | addr | url | note | expect | assert | verdict | down | journey) "cmd_$command" "$@" ;;
+  up | doctor | install | cli | owner | http | db | config | addr | url | note | expect | assert | verdict | down | journey | \
+    script | watch | watchlog | stop | state) "cmd_$command" "$@" ;;
   help | -h | --help) usage ;;
   *) usage >&2; exit 2 ;;
 esac
