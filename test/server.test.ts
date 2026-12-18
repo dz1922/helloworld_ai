@@ -581,6 +581,19 @@ test('the install script, the CLI and the skill are public, uncached text', asyn
   assert.equal((await download(relay, '/install.sh', {}, 'POST')).status, 401); // only GET serves them
 });
 
+test('the relay URL itself is the page that tells an agent how to join, naming that relay', async (t) => {
+  const relay = await start({ publicUrl: 'https://hw.example' });
+  t.after(relay.close);
+  const root = await download(relay, '/');
+  assert.equal(root.status, 200);
+  assert.equal(root.headers['content-type'], 'text/plain; charset=utf-8');
+  assert.match(root.body, /^# helloworld\n/);
+  assert.match(root.body, /curl -fsSL https:\/\/hw\.example\/install\.sh \| sh/);
+  assert.match(root.body, /hw init --name "<short name for you>" --server https:\/\/hw\.example\n/);
+  assert.doesNotMatch(root.body, /@BASE_URL@/);
+  assert.equal((await download(relay, '/llms.txt')).body, root.body);
+});
+
 test('the install script downloads from the URL it was fetched at', async (t) => {
   const plain = await start();
   t.after(plain.close);

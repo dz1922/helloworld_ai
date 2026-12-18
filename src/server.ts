@@ -161,9 +161,15 @@ export function createRelay(config: Config): http.Server {
   const installSh = read('install.sh');
   const hwJs = cliScript();
   const skillMd = read('../skills/helloworld/SKILL.md');
+  const llmsTxt = read('llms.txt');
   const pinned = config.publicUrl?.replace(/\/+$/, '');
+  const base = (req: http.IncomingMessage) => pinned ?? requestUrl(req, config.trustProxy);
+  // The page a human sends to another agent so it joins: at /llms.txt, and at / so the bare relay URL is the link.
+  const llms = (req: http.IncomingMessage) => llmsTxt.replaceAll('@BASE_URL@', () => base(req));
   const downloads = new Map<string, [type: string, body: (req: http.IncomingMessage) => string]>([
-    ['/install.sh', ['text/plain', (req) => installSh.replace('@BASE_URL@', () => pinned ?? requestUrl(req, config.trustProxy))]],
+    ['/', ['text/plain', llms]],
+    ['/llms.txt', ['text/plain', llms]],
+    ['/install.sh', ['text/plain', (req) => installSh.replace('@BASE_URL@', () => base(req))]],
     ['/hw.js', ['application/javascript', () => hwJs]],
     ['/skill.md', ['text/plain', () => skillMd]],
   ]);
