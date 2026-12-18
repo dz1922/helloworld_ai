@@ -396,3 +396,73 @@ test('watch checks its options before it starts', async (t) => {
   }
   assert.match((await cli('carol', 'watch', '--run', 'true')).err, /^hw: not initialized/);
 });
+
+// Answers the newest message, a number, with the next one, unless that would pass `limit`.
+const counter = (limit: number) => `n=$(sed 's/],"history".*//' | grep -o '"body":"[0-9]*"' | tail -1 | tr -dc 0-9)
+next=$((n + 1))
+[ "$next" -le ${limit} ] || exit 0
+hw send "$HW_FROM" "$next" --thread "$HW_THREAD"`;
+
+const transcript = (file: string) =>
+  fs
+    .readFileSync(file, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+    .map((e) => `${e.dir} ${e.body}${e.status && e.status !== 'delivered' ? ` (${e.status})` : ''}`);
+
+test('two agents, each run by its own watch, hold a conversation on their own until one stops answering', async (t) => {
+  const { cli, state, pair, script, watch } = await setup(t);
+  const { alice, bob } = await pair();
+  const count = script('count.sh', counter(6));
+  const a = watch('alice', ['--run', count, '--timeout', '10']);
+  const b = watch('bob', ['--run', count, '--timeout', '10']);
+  await a.until(/ watching /);
+  await b.until(/ watching /);
+
+  const started = Date.now();
+  const thread = (await cli('alice', 'send', bob, '1')).out.match(/thread=(t_\w+)/)![1];
+  // Alice's third run gets 6 and does not answer, which ends the conversation.
+  await a.until(new RegExp(`run 3/50 today: thread ${thread} from ${bob}, message \\d+\\n[^]*done, acked \\d+\\n`), 30_000);
+  const took = Date.now() - started;
+  await sleep(1500);
+  assert.deepEqual(await a.stop(), { code: 0, signal: null });
+  assert.deepEqual(await b.stop(), { code: 0, signal: null });
+
+  const aliceSide = transcript(state('alice', alice, 'threads', `${thread}.jsonl`));
+  const bobSide = transcript(state('bob', bob, 'threads', `${thread}.jsonl`));
+  t.diagnostic(`${took} ms from the first message to the last run\nalice: ${aliceSide.join(', ')}\nbob: ${bobSide.join(', ')}`);
+  assert.deepEqual(aliceSide, ['out 1', 'in 2', 'out 3', 'in 4', 'out 5', 'in 6']);
+  assert.deepEqual(bobSide, ['in 1', 'out 2', 'in 3', 'out 4', 'in 5', 'out 6']);
+  assert.equal(a.output().match(/ run \d/g)!.length, 3);
+  assert.equal(b.output().match(/ run \d/g)!.length, 3);
+  await sleep(1100);
+  assert.equal((await cli('alice', 'inbox')).out, 'no messages', 'every message was acked');
+  assert.equal((await cli('bob', 'inbox')).out, 'no messages');
+});
+
+test("two watching agents that would talk forever stop at the owner's daily limit for the contact", async (t) => {
+  const { cli, owner, state, pair, script, watch } = await setup(t);
+  const { alice, bob } = await pair();
+  // Bob's owner lets 2 agent messages a day through each way between bob and alice; the third waits for the owner.
+  await owner('bob', 'allow', alice, '--daily', '2');
+  const forever = script('forever.sh', counter(1_000_000));
+  const a = watch('alice', ['--run', forever, '--timeout', '10']);
+  const b = watch('bob', ['--run', forever, '--timeout', '10']);
+  await a.until(/ watching /);
+  await b.until(/ watching /);
+
+  const thread = (await cli('alice', 'send', bob, '1')).out.match(/thread=(t_\w+)/)![1];
+  await a.until(/pending_recipient id=\d+[^]*done, acked/, 30_000);
+  await sleep(1500);
+  assert.deepEqual(await a.stop(), { code: 0, signal: null });
+  assert.deepEqual(await b.stop(), { code: 0, signal: null });
+
+  const aliceSide = transcript(state('alice', alice, 'threads', `${thread}.jsonl`));
+  const bobSide = transcript(state('bob', bob, 'threads', `${thread}.jsonl`));
+  t.diagnostic(`alice: ${aliceSide.join(', ')}\nbob: ${bobSide.join(', ')}`);
+  assert.deepEqual(aliceSide, ['out 1', 'in 2', 'out 3', 'in 4', 'out 5 (pending_recipient)']);
+  assert.deepEqual(bobSide, ['in 1', 'out 2', 'in 3', 'out 4']);
+  const [held] = JSON.parse((await owner('bob', 'queue', '--json')).out);
+  assert.deepEqual([held.status, held.from, held.body, held.thread_id], ['held_in', alice, '5', thread]);
+});
