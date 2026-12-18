@@ -7,13 +7,14 @@ export HWV_RUN
 trap 'hwv down' EXIT
 hwv doctor
 
-hwv note "accounts-per-hour: the 5th account from one IP within an hour is refused (cap 4)"
+hwv note "accounts-per-hour: the 5th account from one IP within an hour is refused (cap 4), whatever CF-Connecting-IP says"
 ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice -- init --name alice --preset trusted)
 BOB=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli bob -- init --name bob --preset trusted)
 CAROL=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli carol -- init --name carol --preset trusted)
 hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli dave -- init --name dave > /dev/null
 hwv expect 1 '^hw: 429 rate_limited$' cli erin -- init --name erin
 hwv expect 0 'no config file' config erin
+hwv expect 1 '^HTTP 429.\{"error":"rate_limited"\}$' http -H 'CF-Connecting-IP: 203.0.113.7' - POST /v1/accounts '{}'
 hwv expect 0 '^\{"n":4\}$' db "SELECT count(*) AS n FROM accounts"
 
 hwv note "setup: alice's and bob's owners add each other; on trusted, contacts deliver both ways"

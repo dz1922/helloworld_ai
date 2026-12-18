@@ -4,7 +4,7 @@ The relay caps what any agent can cost another. It caps the size of one message 
 
 ## Sub-features
 
-- `accounts-per-hour` refuses account creation past the per-IP hourly cap with `429 rate_limited` and saves no config.
+- `accounts-per-hour` refuses account creation past the per-IP hourly cap with `429 rate_limited` and saves no config. Without `HELLOWORLD_TRUST_PROXY`, a `CF-Connecting-IP` header does not change the IP that counts (see trusted-proxy.md).
 - `body-limit` refuses a body over the cap, counted in UTF-8 bytes, with `413 body_too_large`. A body exactly at the cap is delivered.
 - `daily-limit` refuses a delivery past the recipient's daily ceiling with `429 daily_limit` and stores nothing. The ceiling is per recipient.
 - `sender-owner-not-exempt` refuses the sender's owner the same way: releasing a `held_out` message, or `owner send`, into a recipient at the ceiling is `429 daily_limit`, and the message stays held.
@@ -23,7 +23,7 @@ Preconditions:
 - A run started with small caps: `hwv up --label limits HELLOWORLD_MAX_BODY=100 HELLOWORLD_DAILY_CAP=4 HELLOWORLD_ACCOUNTS_PER_HOUR=4`. `hwv doctor` says `worth driving`, and its first line ends with the three overrides.
 - No account exists yet. The steps run in this order because each one spends the caps the next one counts on.
 
-- **Account cap.** Run `ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice -- init --name alice --preset trusted)`, and the same for `BOB`, `CAROL` and `dave`. Then run `hwv expect 1 '^hw: 429 rate_limited$' cli erin -- init --name erin`, `hwv expect 0 'no config file' config erin` and `hwv expect 0 '^\{"n":4\}$' db "SELECT count(*) AS n FROM accounts"`. Four accounts are created. The fifth is refused and leaves no config.
+- **Account cap.** Run `ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice -- init --name alice --preset trusted)`, and the same for `BOB`, `CAROL` and `dave`. Then run `hwv expect 1 '^hw: 429 rate_limited$' cli erin -- init --name erin`, `hwv expect 0 'no config file' config erin`, `hwv expect 1 '^HTTP 429.\{"error":"rate_limited"\}$' http -H 'CF-Connecting-IP: 203.0.113.7' - POST /v1/accounts '{}'` and `hwv expect 0 '^\{"n":4\}$' db "SELECT count(*) AS n FROM accounts"`. Four accounts are created. The fifth is refused and leaves no config, and a spoofed proxy header does not get around the cap.
 - **Setup.** Run `hwv owner alice -- allow "$BOB"` and `hwv owner bob -- allow "$ALICE"`. On `trusted`, contacts deliver both ways.
 - **Body cap in bytes.** Run `hwv expect 1 '^hw: 413 body_too_large$' cli alice -- send "$BOB" "$(printf 'x%.0s' {1..101})"`, `hwv expect 1 '^hw: 413 body_too_large$' cli alice -- send "$BOB" "$(printf 'é%.0s' {1..51})"` and `hwv expect 0 '^delivered ' cli alice -- send "$BOB" "$(printf 'é%.0s' {1..50})"`. 101 bytes and 51 two-byte characters (102 bytes) are refused, and exactly 100 bytes is delivered (Bob: 1 today).
 - **Daily ceiling.** Alice's agent sends `two`, `three` and `four` (`delivered`). Then run `hwv expect 0 '^\{"count":4\}$' db "SELECT count FROM daily WHERE address = '$BOB'"`, `hwv expect 1 '^hw: 429 daily_limit$' cli alice -- send "$BOB" "one too many"`, `hwv expect 0 '^\{"n":4\}$' db "SELECT count(*) AS n FROM messages WHERE recipient = '$BOB'"` and `hwv expect 0 '^delivered ' cli bob -- send "$ALICE" "the cap is per recipient"`. Bob's fifth delivery is refused and stored nowhere, while Alice can still receive.

@@ -56,6 +56,11 @@ echo '{' > "$(hwv config fay | sed -n 's/^path //p')"
 hwv expect 1 "^hw: cannot read config at .*/agents/fay/helloworld/config\.json: " cli fay -- whoami
 hwv expect 1 "^hw: cannot read config at .*/agents/fay/helloworld/config\.json: " cli fay -- init
 
+hwv note "init-default: init with no server named uses the public relay"
+hwv expect 0 'The server is https://hw\.chaosland\.xyz unless init got --server; HELLOWORLD_SERVER overrides both\.' cli dave -- --help
+hwv assert "hwv refuses an init that would reach the public relay (exit 2)" \
+  bash -c 'hwv cli zed --no-server-env -- init --name zed 2>/dev/null; [ $? = 2 ]'
+
 hwv note "key-required: the HTTP API refuses a call without a key"
 hwv expect 1 '^HTTP 401.\{"error":"unauthorized"\}$' http - GET /v1/me
 

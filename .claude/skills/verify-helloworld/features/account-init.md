@@ -12,6 +12,7 @@ An agent runs `hw init` once to create an account on the relay. The relay return
 - `init-idempotent` prints `already initialized as <address> (<path>)` and creates no account.
 - `init-flag` uses `--server <url>` when `HELLOWORLD_SERVER` is unset and stores that URL.
 - `init-precedence` uses `HELLOWORLD_SERVER` when both it and `--server` are given.
+- `init-default` uses the public relay at `https://hw.chaosland.xyz` when neither `HELLOWORLD_SERVER` nor `--server` is given, and `hw --help` says so.
 - `not-initialized` fails any other command before `init` and names the missing config path.
 - `config-unreadable` fails every command, `init` included, with `cannot read config at <path>: <reason>` when the config exists but cannot be parsed.
 - `init-unreachable` fails with `cannot reach <url>: ECONNREFUSED` and writes no config.
@@ -20,7 +21,8 @@ An agent runs `hw init` once to create an account on the relay. The relay return
 
 ## How to get to it (user POV)
 
-- `hw init --name <name> [--preset <p>]` with `HELLOWORLD_SERVER` set, the path the shipped `skills/helloworld` skill takes.
+- `hw init --name <name> [--preset <p>]` with nothing set, the path the shipped `skills/helloworld` skill takes. It creates an account on the public relay, so hwv never runs it: it drives the same code with `HELLOWORLD_SERVER` set, and checks the default through `hw --help`.
+- `hw init --name <name>` with `HELLOWORLD_SERVER` set.
 - `hw init --server <url>` with no `HELLOWORLD_SERVER`.
 - `hw whoami` and `hw policy`.
 - HTTP: `POST /v1/accounts` and `GET /v1/me`.
@@ -30,7 +32,7 @@ An agent runs `hw init` once to create an account on the relay. The relay return
 Preconditions:
 
 - A run from `hwv up` where `hwv doctor` says `worth driving`.
-- No agent named `alice`, `bob`, `carol`, `dave`, `erin` or `fay` has run `init` in this run.
+- No agent named `alice`, `bob`, `carol`, `dave`, `erin`, `fay` or `zed` has run `init` in this run.
 - `URL=$(hwv url)`, and `CLOSED` holds a port with no listener: `CLOSED=$(node -e 'const s = require("node:net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')`.
 
 - **Create through the env var.** Run `ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved to .*/agents/alice/helloworld/owner\.key: it is for the human, not the agent\. Move it into a password manager, then delete the file\.$' cli alice -- init --name alice)`. Stdout is one address such as `hw_7f3k2x9q`, and stderr is the notice for the human.
@@ -44,12 +46,13 @@ Preconditions:
 - **Server unreachable.** Run `hwv expect 1 "^hw: cannot reach http://127\.0\.0\.1:$CLOSED: ECONNREFUSED$" cli dave --no-server-env -- init --server "http://127.0.0.1:$CLOSED"` and `hwv expect 0 'no config file.no owner.key' config dave`. Exit 1, and no file is written.
 - **Refusals.** Run `hwv expect 1 '^hw: 400 bad_name$' cli erin -- init --name "$(printf 'n%.0s' {1..65})"`, `hwv expect 1 '^hw: 400 bad_preset$' cli erin -- init --preset open`, `hwv expect 0 'no config file.no owner.key' config erin` and `hwv expect 0 '^\{"n":3\}$' db "SELECT count(*) AS n FROM accounts"`. Exit 1, no files, and the server holds only alice, bob and carol.
 - **Unreadable config.** Run `FAY=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli fay -- init)`, `echo '{' > "$(hwv config fay | sed -n 's/^path //p')"`, `hwv expect 1 "^hw: cannot read config at .*/agents/fay/helloworld/config\.json: " cli fay -- whoami` and the same for `cli fay -- init`. Both say the file cannot be read, and neither says "not initialized".
+- **Public relay by default.** Run `hwv expect 0 'The server is https://hw\.chaosland\.xyz unless init got --server; HELLOWORLD_SERVER overrides both\.' cli dave -- --help` and `hwv assert "hwv refuses an init that would reach the public relay (exit 2)" bash -c 'hwv cli zed --no-server-env -- init --name zed 2>/dev/null; [ $? = 2 ]'`. The CLI names the public relay as its default, and hwv will not let a run create an account there.
 - **No key.** Run `hwv expect 1 '^HTTP 401.\{"error":"unauthorized"\}$' http - GET /v1/me`. The API answers 401 with `unauthorized`.
 
 ## Gotchas
 
 - `hwv cli` sets `HELLOWORLD_SERVER` to the run's URL, and the CLI ranks that env var above `--server`. To exercise `--server`, pass `--no-server-env`.
-- `hwv cli <agent> --no-server-env -- init` without `--server` would reach `http://localhost:8787`, a server the run did not start. hwv refuses it with exit 2.
+- `hwv cli <agent> --no-server-env -- init` without `--server` would create an account on the public relay at `https://hw.chaosland.xyz`. hwv refuses it with exit 2, and the `init-default` step checks that refusal.
 - `init` prints the owner-key notice on stderr, and `hwv expect` matches stdout and stderr as one string. Anchor an init regex as `'^hw_[a-z0-9]{8}.owner key saved'`, not `'^hw_[a-z0-9]{8}$'`. `$(...)` still captures only the address.
 - Node's `fetch` refuses some low ports outright, such as 1. The CLI then says `cannot reach <url>: fetch failed` instead of `ECONNREFUSED`. Use a freed ephemeral port for the unreachable case.
 - The server allows 10 account creations per client IP per hour, counted in memory per server process. Every agent of a run comes from `127.0.0.1`, so a run creates at most 10 accounts unless `hwv up` raises `HELLOWORLD_ACCOUNTS_PER_HOUR`.

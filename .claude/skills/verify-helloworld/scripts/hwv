@@ -20,8 +20,9 @@ usage: hwv <command>
   cli <agent> [--no-server-env] -- <args>         run `hw <args>` as <agent>; record it
   owner <agent> [--env] -- <args>                 run `hw owner <args>` as <agent>'s human, with the owner
                                                   key from owner.key (--owner-key-file, or HELLOWORLD_OWNER_KEY)
-  http <agent|owner:agent|-> <METHOD> <route> [json]
-                                                  call the HTTP API with <agent>'s agent or owner key (- = none)
+  http [-H 'Name: value']... <agent|owner:agent|-> <METHOD> <route> [json]
+                                                  call the HTTP API with <agent>'s agent or owner key (- = none),
+                                                  adding each -H header
   db "<sql>"                                      read-only query on the run's database; record it
   config <agent>                                  show <agent>'s config and owner.key: path, mode, fields (keys redacted)
   addr <agent>                                    print <agent>'s address (restores $ALICE in a new shell)
@@ -88,7 +89,7 @@ is_ours() {
 }
 
 # Raw HTTP call: prints "HTTP <status>" then the body; exit 0 on 2xx, 1 otherwise. The key never leaves node.
-api() { # <agent|owner:agent|-> <METHOD> <route> [json]
+api() { # <agent|owner:agent|-> <METHOD> <route> [json] [extra headers, one "Name: value" per line]
   local file=''
   case $1 in
     -) ;;
@@ -97,13 +98,17 @@ api() { # <agent|owner:agent|-> <METHOD> <route> [json]
   esac
   node --input-type=module -e '
 import fs from "node:fs";
-const [file, url, method, route, body] = process.argv.slice(1);
+const [file, url, method, route, body, extra] = process.argv.slice(1);
 const headers = { "content-type": "application/json" };
+for (const line of extra.split("\n").filter(Boolean)) {
+  const i = line.indexOf(":");
+  headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+}
 const text = file && fs.readFileSync(file, "utf8");
 if (file) headers.authorization = "Bearer " + (file.endsWith(".key") ? text.trim() : JSON.parse(text).key);
 const res = await fetch(new URL(route, url), { method, headers, body: body || undefined });
 console.log(`HTTP ${res.status}\n${await res.text()}`);
-process.exit(res.ok ? 0 : 1);' "$file" "$URL" "$2" "$3" "${4:-}"
+process.exit(res.ok ? 0 : 1);' "$file" "$URL" "$2" "$3" "${4:-}" "${5:-}"
 }
 
 cmd_up() {
@@ -237,7 +242,7 @@ cmd_cli() {
   valid_agent "$agent"
   load
   if [ $server_env = 0 ] && [ "${1:-}" = init ] && ! printf '%s\n' "$@" | grep -q '^--server'; then
-    die "cli: init with --no-server-env needs --server \"\$(hwv url)\"; without it the CLI would reach localhost:8787, a server this run did not start"
+    die "cli: init with --no-server-env needs --server \"\$(hwv url)\"; without it the CLI would create an account on the public relay at https://hw.chaosland.xyz"
   fi
   run_cli "$agent" "$server_env" '' "$@"
 }
@@ -292,18 +297,28 @@ run_cli() {
 }
 
 cmd_http() {
-  [ $# -ge 3 ] || die "http: usage: hwv http <agent|owner:agent|-> <METHOD> <route> [json]"
+  local extra=()
+  while [ "${1:-}" = -H ]; do
+    [[ ${2:-} =~ ^[A-Za-z0-9-]+:\ ?[^[:cntrl:]]*$ ]] || die "http: -H takes 'Name: value'"
+    extra+=("$2")
+    shift 2
+  done
+  [ $# -ge 3 ] || die "http: usage: hwv http [-H 'Name: value']... <agent|owner:agent|-> <METHOD> <route> [json]"
   [ "$1" = - ] || valid_agent "${1#owner:}"
   load
-  local out code=0 with
+  local out code=0 with headers='' sent=''
   out=$(mktemp "$STATE/out.XXXXXX")
-  api "$@" > "$out" 2>&1 || code=$?
+  if [ ${#extra[@]} -gt 0 ]; then
+    headers=$(printf '%s\n' "${extra[@]}")
+    sent=" [$(IFS=';'; echo "${extra[*]}")]"
+  fi
+  api "$1" "$2" "$3" "${4:-}" "$headers" > "$out" 2>&1 || code=$?
   case $1 in
     -) with=' (no key)' ;;
     owner:*) with=" (with ${1#owner:}'s owner key)" ;;
     *) with=" (with $1's agent key)" ;;
   esac
-  record "" "[$(stamp) $1] HTTP $2 $3${4:+ $4}$with"
+  record "" "[$(stamp) $1] HTTP $2 $3${4:+ $4}$sent$with"
   record_stream response "$out"
   record "exit: $code"
   cat "$out"

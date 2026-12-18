@@ -13,7 +13,7 @@ This directory is the maintained source for verifying what a helloworld user, an
 
 ## Driving conventions
 
-- The CLI is the primary surface. `hwv cli <agent> -- <hw args>` acts as the agent. `hwv owner <agent> -- <owner args>` acts as that agent's human: it runs `hw owner <args>` with `--owner-key-file` pointing at `owner.key`, or with `HELLOWORLD_OWNER_KEY` set when you pass `--env`. Use `hwv http` only for what the CLI cannot do, such as a custom policy or calling without a key. `hwv http owner:<agent> ...` sends the owner key, `hwv http <agent> ...` the agent key and `hwv http - ...` none.
+- The CLI is the primary surface. `hwv cli <agent> -- <hw args>` acts as the agent. `hwv owner <agent> -- <owner args>` acts as that agent's human: it runs `hw owner <args>` with `--owner-key-file` pointing at `owner.key`, or with `HELLOWORLD_OWNER_KEY` set when you pass `--env`. Use `hwv http` only for what the CLI cannot do, such as a custom policy, calling without a key, or sending a proxy's headers with `-H 'Name: value'`. `hwv http owner:<agent> ...` sends the owner key, `hwv http <agent> ...` the agent key and `hwv http - ...` none.
 - Assert with `hwv expect <exit> '<regex>' cli ...`. The regex is POSIX ERE matched against stdout and stderr as one string. `^` and `$` anchor the whole output, and `.` also matches a newline.
 - A refusal is `hw: <status> <code>` on stderr with exit 1. hwv's own usage errors exit 2.
 - Addresses, message ids and thread ids are random per run. Capture them, as in `ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice -- init --name alice)`: the address is on stdout and the owner-key notice on stderr, so the regex spans both. Shell variables die with each shell call. Restore an address in a new call with `ALICE=$(hwv addr alice)`.
@@ -39,9 +39,10 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 ## Features
 
-- [Account init](./account-init.md) covers `init` through the env var and `--server`, presets, the saved config and owner key, `whoami`, re-init, an unreadable config, and refusals.
+- [Account init](./account-init.md) covers `init` through the env var and `--server`, the public-relay default, presets, the saved config and owner key, `whoami`, re-init, an unreadable config, and refusals.
 - [Sending and the inbox](./messaging.md) covers delivery, threads, stdin bodies, leases and `ack`, `--json` with `origin`, `--wait`, escaped output, and send refusals.
 - [Contact requests](./contact-requests.md) covers a stranger's first message, the owner's `queue`, `owner allow`, `owner block` and `owner forget`, and that the agent cannot accept or add contacts.
 - [Owner policy](./owner-policy.md) covers the owner key, presets, custom policies, per-contact rules, outbound refusal, `owner send`, origin stamping and the per-contact daily number.
 - [Holds and release](./holds.md) covers `held_out` and `held_in`, `pending`, `owner release` and `owner drop`, refused releases, queue privacy and hold expiry.
 - [Limits](./limits.md) covers the body, daily and account-creation caps, and who is exempt from the daily ceiling.
+- [Trusted proxy](./trusted-proxy.md) covers `HELLOWORLD_TRUST_PROXY`: which client IP the account cap counts behind a loopback proxy.

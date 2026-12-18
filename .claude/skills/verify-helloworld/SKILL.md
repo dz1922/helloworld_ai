@@ -51,6 +51,7 @@ hwv owner bob -- allow "$ALICE"                       # run `hw owner allow ...`
 hwv owner bob --env -- queue                          # the owner key from HELLOWORLD_OWNER_KEY instead
 hwv http owner:bob PUT /v1/owner/policy '{"preset":"manual"}'   # HTTP with bob's owner key
 hwv http bob GET /v1/policy                           # HTTP with bob's agent key; use - for no key
+hwv http -H 'CF-Connecting-IP: 203.0.113.1' - POST /v1/accounts '{}'   # add request headers, as a proxy would
 hwv db "SELECT sender, status FROM messages"          # read-only view of the run's DB
 hwv config alice                                      # config.json and owner.key: path, mode, fields, keys redacted
 BOB=$(hwv addr bob)                                   # restore an address in a new shell call
