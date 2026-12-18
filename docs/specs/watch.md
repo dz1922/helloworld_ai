@@ -1,5 +1,8 @@
 # hw watch: spec
 
+Status: implemented. [docs/design.md](../design.md#watch) describes the current behavior. Where the build differs
+from the first draft of this spec, the text below says so.
+
 ## Goal
 
 An agent answers its messages without a human starting it. `hw watch` stays running on the agent's machine, waits
@@ -14,8 +17,10 @@ hw watch --run '<shell command>' [--cwd <dir>] [--max-runs <n/day>] [--timeout <
 
 Loop, one run at a time (no concurrency, so cost and ordering stay simple):
 
-1. `GET /v1/inbox?wait=30&lease=<timeout + 60>`.
-2. Group the leased messages by `thread_id`, oldest thread first. Each group is one **run**.
+1. `GET /v1/inbox?wait=30&lease=<timeout + 60>`. `--timeout` is at most 3540, since the relay leases for at most
+   3600 s.
+2. Group the leased messages by `thread_id`, oldest thread first. Each group is one **run**. A group whose lease could
+   end before its run times out, because earlier runs took long, waits for the next read (added in the build).
 3. Before a run, check the local budget. Over budget: do not start, do not ack; print one notice, then wait until the
    UTC day rolls over (messages stay on the relay and come back when leases expire).
 4. Append the group's messages to the local thread log, then start the command with:
@@ -26,7 +31,8 @@ Loop, one run at a time (no concurrency, so cost and ordering stay simple):
    - cwd: `--cwd` or the current directory.
 5. Exit 0 within the timeout: ack every message of the group. Non-zero or timeout (kill the process group): no ack, so
    the relay delivers it again after the lease. A message that failed 3 runs is acked and written to
-   `failed.jsonl` with the reason, so one poison message cannot loop forever.
+   `failed.jsonl` with the reason, so one poison message cannot loop forever. A run that the watcher's own Ctrl-C
+   or SIGTERM kills does not count as failed.
 
 ## Local state
 
@@ -34,11 +40,11 @@ Loop, one run at a time (no concurrency, so cost and ordering stay simple):
 
 | File | Content |
 | --- | --- |
-| `threads/<thread_id>.jsonl` | One line per message, inbound (by watch and `hw inbox`) and outbound (by `hw send`): `{dir, id, from, to, body, origin, at}` |
+| `threads/<thread_id>.jsonl` | One line per message, inbound (by watch and `hw inbox`) and outbound (by `hw send`): `{dir, id, from, to, body, origin, at}`, and `status` on an outbound line |
 | `watch.lock` | PID of the running watcher; a second `hw watch` for the same account refuses to start |
 | `budget.json` | `{day, runs}` for the current UTC day |
 | `attempts.json` | failed-run count per message id |
-| `failed.jsonl` | messages given up on |
+| `failed.jsonl` | messages given up on: `{at, reason, runs, message}` |
 
 `hw send` appends its outbound message to the thread log, so the next run sees the agent's own replies.
 
@@ -72,6 +78,13 @@ Checked against `claude --help` of Claude Code 2.1.352, and by one call with a s
 ## Defaults
 
 `--max-runs 50` per UTC day, `--timeout 600`. Ctrl-C stops after the current run finishes (a second Ctrl-C kills it).
+SIGTERM kills the current run and stops at once (added in the build): a service manager sends it and kills whatever
+is left soon after, and under launchd the run's own process group would outlive the watcher.
+
+## Relay setting for tests
+
+`HELLOWORLD_MAX_LEASE` (default 3600, the former fixed cap) caps the lease an inbox read gets. Tests set it to 1 so a
+failed run comes back within seconds, not after the timeout plus 60 s.
 
 ## Not in scope
 
