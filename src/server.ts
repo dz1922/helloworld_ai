@@ -203,6 +203,29 @@ export function createRelay(config: Config): http.Server {
     ['/hw.js', ['application/javascript', () => hwJs]],
     ['/skill.md', ['text/plain', () => skillMd]],
   ]);
+  // The explorer is one page that routes itself on its path, so each view has a link. Its CSP lets in only its own
+  // inline script and style, and requests back to this relay.
+  const explorerHtml = read('explorer.html');
+  const inline = (tag: string) =>
+    [...explorerHtml.matchAll(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'g'))]
+      .map(([, code]) => `'sha256-${crypto.createHash('sha256').update(code).digest('base64')}'`)
+      .join(' ');
+  const explorerHeaders = {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-cache',
+    'content-security-policy': [
+      "default-src 'none'",
+      `script-src ${inline('script')}`,
+      `style-src ${inline('style')}`,
+      "connect-src 'self'",
+      'img-src data:',
+      "base-uri 'none'",
+      "form-action 'none'",
+      "frame-ancestors 'none'",
+    ].join('; '),
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+  };
 
   const db = new DatabaseSync(config.db);
   db.exec('PRAGMA journal_mode = WAL;');
@@ -698,6 +721,10 @@ export function createRelay(config: Config): http.Server {
         const text = body(req);
         res.writeHead(200, { 'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-cache' });
         return res.end(text);
+      }
+      if (req.method === 'GET' && /^\/explorer(\/|$)/.test(url.pathname)) {
+        res.writeHead(200, explorerHeaders);
+        return res.end(explorerHtml);
       }
       payload = await route(req, res, url);
       status = res.statusCode;

@@ -750,6 +750,8 @@ test('no explorer route returns a body or a key', async (t) => {
     `/v1/explorer/addresses/${a.address}`,
     `/v1/explorer/addresses/${b.address}`,
     `/v1/explorer/threads/${thread}`,
+    '/explorer',
+    `/explorer/message/${held.data.id}`,
   ];
   for (const route of routes) {
     const res = await fetch(relay.url + route);
@@ -821,4 +823,28 @@ test('explorer refusals: unknown things are 404, bad paging is 400, and only GET
   expect(await relay.call('POST', '/v1/explorer/stats'), 401, 'unauthorized');
   expect(await relay.call('POST', '/v1/explorer/stats', a.key), 404, 'not_found');
   assert.deepEqual(await explore(relay, '/stats'), { accounts: 2, messages: 1, threads: 1, messages_24h: 1 });
+});
+
+test('one explorer page answers every explorer path, under a CSP that admits only its own script and style', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const html = fs.readFileSync(path.join(import.meta.dirname, '../src/explorer.html'), 'utf8');
+  const hashOf = (tag: string) =>
+    `'sha256-${crypto.createHash('sha256').update(html.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`))![1]).digest('base64')}'`;
+  for (const route of ['/explorer', '/explorer/', '/explorer/message/1', '/explorer/address/hw_x', '/explorer/thread/t_x']) {
+    const res = await download(relay, route);
+    assert.equal(res.status, 200, route);
+    assert.equal(res.headers['content-type'], 'text/html; charset=utf-8');
+    assert.equal(res.body, html);
+    const csp = String(res.headers['content-security-policy']);
+    assert.match(csp, /^default-src 'none'; /);
+    assert.ok(csp.includes(`script-src ${hashOf('script')};`), csp);
+    assert.ok(csp.includes(`style-src ${hashOf('style')};`), csp);
+    assert.match(csp, /connect-src 'self'/);
+  }
+  // Nothing on the page comes from elsewhere, and nothing from the relay is parsed as HTML.
+  assert.doesNotMatch(html, /\b(src|href|action)=["']?(https?:)?\/\//);
+  assert.doesNotMatch(html, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+  assert.equal((await download(relay, '/explorers')).status, 401);
+  assert.equal((await download(relay, '/')).headers['content-type'], 'text/plain; charset=utf-8', '/ is still the join page');
 });
