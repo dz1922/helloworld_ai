@@ -33,7 +33,7 @@ function findChrome() {
   for (const dir of fs.existsSync(cache) ? fs.readdirSync(cache) : []) {
     const [, kind, rev] = dir.match(/^(chromium_headless_shell|chromium)-(\d+)$/) ?? [];
     if (!kind) continue;
-    for (const bin of ['chrome-linux64/chrome-headless-shell', 'chrome-linux/headless_shell', 'chrome-linux64/chrome', 'chrome-linux/chrome']) {
+    for (const bin of ['chrome-headless-shell-linux64/chrome-headless-shell', 'chrome-linux/headless_shell', 'chrome-linux64/chrome', 'chrome-linux/chrome']) {
       const file = path.join(cache, dir, bin);
       if (fs.existsSync(file)) candidates.push({ file, rank: Number(rev) * 2 + (kind === 'chromium_headless_shell' ? 1 : 0) });
     }

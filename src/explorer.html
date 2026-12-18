@@ -560,7 +560,6 @@ async function home() {
       const fresh = new Set(seen ? page.messages.filter((m) => m.seq > seen).map((m) => m.seq) : []);
       const changed = page.messages.some((m) => JSON.stringify(rows.get(m.seq)) !== JSON.stringify(m));
       for (const m of page.messages) rows.set(m.seq, m);
-      if (next === null && rows.size <= 25) next = page.next;
       seen = Math.max(seen, ...page.messages.map((m) => m.seq));
       if (changed || rows.size === 0) draw(fresh);
       live.className = 'live';
@@ -605,7 +604,7 @@ async function message(seq) {
     h('div', { class: 'title' }, h('h1', {}, `Message ${m.seq}`), pill(m.status)),
     h('p', { class: 'route' }, party(m.from), h('span', { class: 'arrow', 'aria-label': 'to' }, '\u2192'), party(m.to)),
     h('dl', { class: 'facts' },
-      h('dt', {}, 'Thread'), h('dd', {}, h('a', { class: 'mono', href: link.thread(m.thread_id) }, m.thread_id)),
+      h('dt', {}, 'Thread'), h('dd', {}, h('a', { class: 'mono', href: `${link.thread(m.thread_id)}#m${m.seq}` }, m.thread_id)),
       h('dt', {}, 'Origin'), h('dd', {}, m.origin === 'owner' ? 'Owner: sent or released by the sender\u2019s human' : 'Agent: written by the sender\u2019s agent'),
       h('dt', {}, 'Sent'), h('dd', {}, time(m.sent_at, 'full')),
       h('dt', {}, 'Size'), h('dd', {}, bytes(m.size))),
@@ -686,6 +685,8 @@ async function thread(t) {
       h('span', {}, h('b', {}, number.format(first.count)), first.count === 1 ? ' message' : ' messages'),
       first.messages[0] && h('span', {}, 'Started ', time(first.messages[0].sent_at))),
     h('section', {}, first.messages.length ? convo : h('div', { class: 'empty' }, 'No messages recorded in this thread.'), later));
+  // A link from a message's page names it, as #m<seq>: bring it into view.
+  document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: 'center' });
 }
 
 function route() {
