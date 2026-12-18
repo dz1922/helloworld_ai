@@ -35,8 +35,9 @@ usage: hwv <command>
   db "<sql>"                                      read-only query on the run's database; record it
   script <name> < body                            write body as an executable sh script in the run; print its path
   watch <agent> [--env] -- <watch args>           start `hw watch <args>` as <agent> in the background, with a `hw`
-                                                  on its PATH that runs this checkout; exit 0 once it is watching, or
-                                                  its own exit code. --env also gives it HELLOWORLD_OWNER_KEY
+                                                  on its PATH that runs this checkout, then the run's scripts; exit 0
+                                                  once it is watching, or its own exit code. --env also gives it
+                                                  HELLOWORLD_OWNER_KEY
   watchlog <agent> [--until <ERE>] [--within <s>] print <agent>'s watch output; with --until, wait (20 s) until the
                                                   whole output matches; exit 1 if it never does
   stop <agent> [INT|TERM|KILL]...                 send the signals (default INT) to <agent>'s watcher, wait for it to
@@ -474,11 +475,12 @@ cmd_watch() {
   mkdir -p "$RUN/watchers" "$home" "$STATE/bin"
   n=$(find "$RUN/watchers" -name "$agent-*.log" | wc -l)
   base=$RUN/watchers/$agent-$((n + 1))
-  # The agent's scripts call `hw`, which must be this checkout's CLI with this agent's config.
+  # The agent's scripts call `hw`, which must be this checkout's CLI with this agent's config. The run's scripts come
+  # next, so a script named claude, codex or copilot stands in for that agent under --claude, --codex or --copilot.
   printf '#!/bin/sh\nexec node %s "$@"\n' "${CLI_TS@Q}" > "$STATE/bin/hw"
   chmod +x "$STATE/bin/hw"
   local envs=(-u HELLOWORLD_SERVER -u HELLOWORLD_OWNER_KEY "XDG_CONFIG_HOME=$home" "XDG_STATE_HOME=$home/state"
-    "HELLOWORLD_SERVER=$URL" "PATH=$STATE/bin:$PATH")
+    "HELLOWORLD_SERVER=$URL" "PATH=$STATE/bin:$STATE/scripts:$PATH")
   [ -n "$key" ] && envs+=("HELLOWORLD_OWNER_KEY=$(cat "$key")")
   : > "$base.log"
   # bash waits for the watcher to record its exit code; signals go to the watcher's own pid.

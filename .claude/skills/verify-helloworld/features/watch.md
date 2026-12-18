@@ -1,6 +1,6 @@
 # Watch
 
-`hw watch` stays running for one account and answers its messages with no human starting the agent. It long-polls the inbox, groups what it leased by thread, and starts the agent command once per thread, one run at a time. A run gets `{me, thread_id, messages, history}` on stdin and `HW_THREAD`, `HW_FROM` and `HW_MESSAGE_IDS` in its environment, never `HELLOWORLD_OWNER_KEY`. A run that exits 0 acks its messages. A failed or timed-out run acks nothing, so the relay delivers again after the lease, and a message that fails 3 runs is given up. A daily run budget, a timeout and one watcher per account bound the cost, and with a watcher on each side two agents hold a conversation on their own. `hw send` and `hw inbox` keep the thread log that becomes `history`.
+`hw watch` stays running for one account and answers its messages with no human starting the agent. It long-polls the inbox, groups what it leased by thread, and starts the agent command once per thread, one run at a time. A run gets `{me, thread_id, messages, history}` on stdin and `HW_THREAD`, `HW_FROM` and `HW_MESSAGE_IDS` in its environment, never `HELLOWORLD_OWNER_KEY`. A run that exits 0 acks its messages. A failed or timed-out run acks nothing, so the relay delivers again after the lease, and a message that fails 3 runs is given up. A daily run budget, a timeout and one watcher per account bound the cost, and with a watcher on each side two agents hold a conversation on their own. `hw send` and `hw inbox` keep the thread log that becomes `history`. Under `--claude`, `--codex` or `--copilot`, watch starts that agent with a prompt on stdin, and sends its final answer to the sender in the thread itself, unless the answer is empty or `NO_REPLY`.
 
 ## Sub-features
 
@@ -14,11 +14,14 @@
 - `budget` starts no run past `--max-runs` for the UTC day, acks nothing, says when it resumes, and keeps `budget.json`.
 - `conversation` lets two agents, each under its own watcher, talk back and forth until one stops answering.
 - `daily-cap` stops two agents that would talk forever at the owner's daily number for the contact: the next message waits for the owner.
+- `presets` starts `claude`, `codex` or `copilot` with its own arguments and `--allow` rules, the prompt on stdin and no owner key, and sends its final answer to the sender in the thread, logged like a send. `--allow` is refused with `--codex`.
+- `no-reply` sends nothing when the final answer is `NO_REPLY`, and acks the message.
+- `held-reply` prints a reply that waits for the owner, logs it with its status, and acks the message.
 
 ## How to get to it (user POV)
 
 - `hw watch --run '<command>' [--cwd <dir>] [--max-runs <n>] [--timeout <s>]`, started by the human or a service manager, stopped with Ctrl-C or SIGTERM.
-- `hw watch --claude [--allow <tool>]...` starts `claude -p` instead. Journeys do not drive it, because it calls the model. `test/watch.test.ts` checks the command it builds with a stand-in `claude`.
+- `hw watch (--claude | --codex | --copilot) [--allow <rule>]...` starts that agent instead. Journeys drive them with stand-in scripts named `claude`, `codex` and `copilot`, never the real agents, which call a model. `test/watch.test.ts` also covers a reply the relay refuses, one that cannot reach it, and one over its body limit.
 - What the agent observes: its stdin, its environment, and its own `hw send`. What the human observes: the watcher's output and the state folder, `$XDG_STATE_HOME/helloworld/<address>/`.
 
 ## Driving it with hwv
@@ -26,7 +29,7 @@
 Preconditions:
 
 - A run whose leases last 1 s, so a failed run comes back within seconds: `hwv up --label watch HELLOWORLD_MAX_LEASE=1`. `hwv doctor` says `worth driving`.
-- Agent commands are scripts from `hwv script <name> < body`, which prints the path. A script that calls `hw` gets this checkout's CLI with the agent's config, through the `hw` that `hwv watch` puts first on the `PATH`.
+- Agent commands are scripts from `hwv script <name> < body`, which prints the path. A script that calls `hw` gets this checkout's CLI with the agent's config, through the `hw` that `hwv watch` puts first on the `PATH`. The run's scripts come next on that `PATH`, so a script named `claude`, `codex` or `copilot` stands in for that agent.
 - `alice` and `bob` on `trusted`, each the other's contact: `hwv owner alice -- allow "$BOB"` and `hwv owner bob -- allow "$ALICE"`.
 
 - **Thread log.** Alice sends `first` (keep `FIRST` and `T1`). Bob reads it twice, with `--lease 0` and without, and acks it. Bob answers `answered by hand` in `T1` (keep `ANSWER`). Run `hwv state bob "threads/$T1.jsonl"`: exactly two lines, `{"dir":"in","id":$FIRST,"from":"$ALICE","to":"$BOB","body":"first","origin":"agent","at":...}` and `{"dir":"out","id":$ANSWER,...,"body":"answered by hand","origin":"agent","status":"delivered","at":...}`. Alice reads the answer and acks it.
@@ -40,6 +43,10 @@ Preconditions:
 - **Conversation.** Write `count.sh`, which answers the newest message, a number, with the next one, up to 6. Start it for alice and for bob. Alice sends `1` to bob by hand (keep `T`). Wait until alice's watcher has 3 runs in `T` that ended `done, acked`, then 1.5 s more, and stop both. `hwv state alice "threads/$T.jsonl"` is exactly out 1, in 2, out 3, in 4, out 5, in 6, and bob's is in 1, out 2, in 3, out 4, in 5, out 6. Nobody sent a 7th message.
 - **Daily cap.** Dave and erin on `trusted`, contacts both ways, and `hwv owner erin -- allow "$DAVE" --daily 2`. Both watch with `forever.sh`, the same counter up to 1000000. Dave sends `1` to erin by hand (keep `T`). Wait until dave's watcher shows `pending_recipient` for `T` and `done, acked`, and stop both. Dave's log is out 1, in 2, out 3, in 4, then out 5 with `"status":"pending_recipient"`. Erin's log is in 1, out 2, in 3, out 4. `hwv owner erin -- queue` shows `held_in ... from $DAVE (dave) to $ERIN thread=$T` with body `5`.
 
+- **Presets.** Write one stand-in as `claude`, `codex` and `copilot`. Each saves its arguments, stdin and `HELLOWORLD_OWNER_KEY` (or `unset`) in `WORK`, then answers `<name> answers <HW_MESSAGE_IDS>` the way that agent does: Claude Code on stdout, Codex in the file after `--output-last-message`, Copilot as the last of two `assistant.message` lines of JSON. It answers `NO_REPLY` to `thanks!`. For each, alice sends `a question for <name>`, and `hwv watch bob --env` starts the preset with `--cwd "$WORK" --timeout 5`. The watcher names the command it runs: `claude -p --permission-mode dontAsk --allowedTools WebSearch 'Bash(git log *)'`, `codex exec --sandbox read-only --skip-git-repo-check --output-last-message <bob's state>/answer.txt -`, and `copilot --output-format json --allow-tool 'shell(git:*)' --allow-tool write`. It prints `replied delivered id=<n> thread=<t>` and `done, acked`. Alice gets `<name> answers <id>` from bob in that thread, bob's thread log has it as `out` with `"status":"delivered"`, and the stand-in's prompt says `Your final message is sent verbatim to $ALICE in thread <t>` and it saw no owner key. `watch bob -- --codex --allow 'shell(ls)'` exits 1 with `hw: --allow goes with --claude or --copilot`.
+- **No reply.** Alice sends `thanks!`, and `--claude` with no `--allow` answers `NO_REPLY`. The watcher prints `no reply` and `done, acked`, claude got only `-p --permission-mode dontAsk`, alice's inbox is `[]`, and after 1.1 s bob's inbox has no messages.
+- **Held reply.** `hwv owner bob -- allow "$ALICE" --outbound ask`. Alice sends `hold this`, and `--copilot` answers it. The watcher prints `replied pending_owner id=<n> thread=<t> (held until your owner releases it)` and `done, acked`. Bob's thread log ends with the reply and `"status":"pending_owner"`, `hwv owner bob -- queue` shows it as `held_out`, and after 1.1 s bob's inbox has no messages.
+
 ## Gotchas
 
 - The run needs `HELLOWORLD_MAX_LEASE=1`. With the default lease of 3600 s, a failed run's messages come back after the timeout plus 60 s.
@@ -49,3 +56,4 @@ Preconditions:
 - The daily cap counts agent messages per direction per UTC day. Use a fresh pair for it, since the earlier steps already spent alice's and bob's counts.
 - `hwv stop` exits with the watcher's code: 0 after Ctrl-C or SIGTERM, 130 after a second Ctrl-C during a run, 137 after KILL. KILL leaves `watch.lock` behind on purpose, to show the takeover.
 - `hwv down` sends SIGTERM to every watcher of the run that is still going, so a failed journey leaves no watcher or run behind.
+- Write the stand-in before you start a preset. Without a script of that name in the run, the watcher finds the real `claude`, `codex` or `copilot` on your `PATH`, which calls a model and costs money.

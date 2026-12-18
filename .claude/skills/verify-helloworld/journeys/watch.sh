@@ -167,4 +167,74 @@ hwv expect 0 "^$(line out 1).$(line in 2).$(line out 3).$(line in 4).\{\"dir\":\
 hwv expect 0 "^$(line in 1).$(line out 2).$(line in 3).$(line out 4)$" state erin "threads/$T.jsonl"
 hwv expect 0 "^--- held_in [0-9]+ from $DAVE \(dave\) to $ERIN thread=$T origin=agent .*\| 5$" owner erin -- queue
 
+hwv note "presets: stand-ins named claude, codex and copilot answer as the real ones do, and none of them runs hw"
+STUB=$(cat <<'EOF'
+name=$(basename "$0")
+printf '%s\n' "$@" > "$name.argv"
+cat > "$name.stdin"
+echo "HELLOWORLD_OWNER_KEY=${HELLOWORLD_OWNER_KEY:-unset}" > "$name.env"
+answer="$name answers $HW_MESSAGE_IDS"
+grep -qF '"body": "thanks!"' "$name.stdin" && answer=NO_REPLY
+case $name in
+  codex)
+    for arg in "$@"; do [ "${prev:-}" = --output-last-message ] && printf '%s\n' "$answer" > "$arg"; prev=$arg; done
+    printf '%s\n' "$answer" ;;
+  copilot) printf '{"type":"assistant.message","data":{"content":"%s"}}\n' 'Let me think.' "$answer" ;;
+  *) printf '%s\n' "$answer" ;;
+esac
+EOF
+)
+for name in claude codex copilot; do hwv script "$name" <<< "$STUB" > /dev/null; done
+# Alice asks bob, whose watcher answers with the stand-in <name>. The reply reaches alice in the thread, bob logs it
+# as a send, and the stand-in got the prompt, with the address and thread it answers, and no owner key.
+ask() { # <name> <ERE of the command watch says it runs> <watch args>...
+  local name=$1 command=$2 sent id t replies
+  shift 2
+  sent=$(hwv expect 0 '^delivered ' cli alice -- send "$BOB" "a question for $name")
+  id=$(id "$sent") t=$(thread "$sent")
+  hwv expect 0 " watching $BOB with: $command; at most 50 runs a UTC day" watch bob --env -- "$@" --cwd "$WORK" --timeout 5
+  hwv expect 0 "message $id.*replied delivered id=[0-9]+ thread=$t.*done, acked $id" watchlog bob --until "done, acked $id"
+  hwv expect 0 'stopped$' stop bob
+  replies=$(hwv expect 0 "\"from\": \"$BOB\",.*\"thread_id\": \"$t\",.*\"body\": \"$name answers $id\"" cli alice -- inbox --json)
+  ack_all alice "$replies"
+  hwv expect 0 "^$(line in "a question for $name").\{\"dir\":\"out\",[^}]*\"body\":\"$name answers $id\",[^}]*\"status\":\"delivered\"[^}]*\}$" state bob "threads/$t.jsonl"
+  hwv assert "$name got the prompt, which names $ALICE and $t for the reply, and no owner key" bash -c \
+    'grep -qF "Your final message is sent verbatim to $1 in thread $2" "$3.stdin" && grep -qx HELLOWORLD_OWNER_KEY=unset "$3.env"' \
+    _ "$ALICE" "$t" "$WORK/$name"
+}
+ask claude "claude -p --permission-mode dontAsk --allowedTools WebSearch 'Bash\(git log \*\)'" \
+  --claude --allow WebSearch --allow 'Bash(git log *)'
+hwv assert "claude got: -p --permission-mode dontAsk --allowedTools WebSearch 'Bash(git log *)'" \
+  bash -c 'diff <(printf "%s\n" -p --permission-mode dontAsk --allowedTools WebSearch "Bash(git log *)") "$1"' _ "$WORK/claude.argv"
+ask codex "codex exec --sandbox read-only --skip-git-repo-check --output-last-message /[^ ]*/helloworld/$BOB/answer\.txt -" --codex
+hwv assert "codex got: exec --sandbox read-only --skip-git-repo-check --output-last-message <bob's state>/answer.txt -" \
+  bash -c '[ "$(sed 6d "$1" | paste -sd " ")" = "exec --sandbox read-only --skip-git-repo-check --output-last-message -" ] &&
+    sed -n 6p "$1" | grep -q "/helloworld/$2/answer\.txt$"' _ "$WORK/codex.argv" "$BOB"
+ask copilot "copilot --output-format json --allow-tool 'shell\(git:\*\)' --allow-tool write" --copilot --allow 'shell(git:*)' --allow write
+hwv assert "copilot got: --output-format json --allow-tool 'shell(git:*)' --allow-tool write" \
+  bash -c 'diff <(printf "%s\n" --output-format json --allow-tool "shell(git:*)" --allow-tool write) "$1"' _ "$WORK/copilot.argv"
+hwv expect 1 '^hw: --allow goes with --claude or --copilot$' watch bob -- --codex --allow 'shell(ls)'
+
+hwv note "no-reply: a final answer of NO_REPLY sends nothing, and the message is acked"
+THANKS=$(id "$(hwv expect 0 '^delivered ' cli alice -- send "$BOB" "thanks!")")
+hwv expect 0 ' watching ' watch bob -- --claude --cwd "$WORK" --timeout 5
+hwv expect 0 "message $THANKS.*no reply.*done, acked $THANKS" watchlog bob --until "done, acked $THANKS"
+hwv expect 0 'stopped$' stop bob
+hwv assert "claude got no --allowedTools without --allow" bash -c 'diff <(printf "%s\n" -p --permission-mode dontAsk) "$1"' _ "$WORK/claude.argv"
+hwv expect 0 '^\[\]$' cli alice -- inbox --json
+sleep 1.1
+hwv expect 0 '^no messages$' cli bob -- inbox
+
+hwv note "held-reply: a reply that waits for bob's owner is printed and logged with its status, and the message is still acked"
+hwv expect 0 "^allowed $ALICE$" owner bob -- allow "$ALICE" --outbound ask
+sent=$(hwv expect 0 '^delivered ' cli alice -- send "$BOB" "hold this")
+HELD=$(id "$sent") T=$(thread "$sent")
+hwv expect 0 ' watching ' watch bob -- --copilot --cwd "$WORK" --timeout 5
+hwv expect 0 "replied pending_owner id=[0-9]+ thread=$T \(held until your owner releases it\).*done, acked $HELD" watchlog bob --until "done, acked $HELD"
+hwv expect 0 'stopped$' stop bob
+hwv expect 0 "\{\"dir\":\"out\",[^}]*\"body\":\"copilot answers $HELD\",[^}]*\"status\":\"pending_owner\"[^}]*\}$" state bob "threads/$T.jsonl"
+hwv expect 0 "^--- held_out [0-9]+ from $BOB \(bob\) to $ALICE thread=$T origin=agent .*\| copilot answers $HELD$" owner bob -- queue
+sleep 1.1
+hwv expect 0 '^no messages$' cli bob -- inbox
+
 hwv verdict
