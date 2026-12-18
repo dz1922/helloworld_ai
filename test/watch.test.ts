@@ -25,20 +25,31 @@ const alive = (pid: number) => {
 async function setup(t: TestContext, relayEnv: Record<string, string> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-watch-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const server = spawn(process.execPath, [path.join(root, 'src/server.ts')], {
-    env: {
-      ...process.env,
-      HELLOWORLD_PORT: '0',
-      HELLOWORLD_HOST: '127.0.0.1',
-      HELLOWORLD_DB: path.join(dir, 'relay.db'),
-      HELLOWORLD_MAX_LEASE: '1',
-      ...relayEnv,
-    },
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  t.after(() => server.kill());
-  const [line] = await once(server.stdout, 'data');
-  const url = String(line).match(/http:\/\/\S+/)![0];
+  const startRelay = async (port: string) => {
+    const relay = spawn(process.execPath, [path.join(root, 'src/server.ts')], {
+      env: {
+        ...process.env,
+        HELLOWORLD_PORT: port,
+        HELLOWORLD_HOST: '127.0.0.1',
+        HELLOWORLD_DB: path.join(dir, 'relay.db'),
+        HELLOWORLD_MAX_LEASE: '1',
+        ...relayEnv,
+      },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    t.after(() => relay.kill());
+    const [line] = await once(relay.stdout, 'data');
+    return { relay, url: String(line).match(/http:\/\/\S+/)![0] };
+  };
+  let { relay, url } = await startRelay('0');
+  // Stops the relay, and returns a function that starts it again on the same port and database.
+  const stopRelay = async () => {
+    relay.kill();
+    await once(relay, 'exit');
+    return async () => {
+      ({ relay } = await startRelay(new URL(url).port));
+    };
+  };
 
   // The scripts call `hw`, which runs this checkout's CLI.
   const bin = path.join(dir, 'bin');
@@ -112,7 +123,7 @@ async function setup(t: TestContext, relayEnv: Record<string, string> = {}) {
     };
   };
 
-  return { dir, url, cli, owner, state, pair, script, watch };
+  return { dir, url, cli, owner, state, pair, script, watch, stopRelay };
 }
 
 // The JSON a recording script saved from its stdin and env, one object per run.
@@ -268,6 +279,22 @@ test('a run past the timeout is killed with its whole process group, and its mes
   await w.exited;
   await sleep(1100);
   assert.equal(JSON.parse((await cli('bob', 'inbox', '--json')).out)[0].id, id);
+});
+
+test('a watcher waits out a relay that is down, and answers once it is back', async (t) => {
+  const { url, cli, pair, script, watch, stopRelay } = await setup(t);
+  const { bob } = await pair();
+  const reply = script('reply.sh', 'hw send "$HW_FROM" "still here" --thread "$HW_THREAD"');
+  const w = watch('bob', ['--run', reply, '--timeout', '5']);
+  await w.until(/ watching /);
+  const restart = await stopRelay();
+  await w.until(new RegExp(`cannot reach ${esc(url)}: \\S+; trying again in 1 s\\n`));
+  await w.until(/trying again in 2 s\n/);
+  await restart();
+  await cli('alice', 'send', bob, 'are you there?');
+  await w.until(/done, acked/, 15_000);
+  assert.deepEqual(await w.stop(), { code: 0, signal: null });
+  assert.deepEqual(JSON.parse((await cli('alice', 'inbox', '--json')).out).map((m: any) => m.body), ['still here']);
 });
 
 test('one watcher per account; a lock left by a watcher that died is taken over', async (t) => {
