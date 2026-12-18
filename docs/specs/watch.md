@@ -1,7 +1,9 @@
 # hw watch: spec
 
 Status: implemented. [docs/design.md](../design.md#watch) describes the current behavior. Where the build differs
-from the first draft of this spec, the text below says so.
+from the first draft of this spec, the text below says so. [watch-agents.md](watch-agents.md) extends it with
+`--codex` and `--copilot`, and changes `--claude`: the agent no longer runs `hw send`, and watch sends its final
+answer as the reply. Where the two differ, watch-agents.md holds.
 
 ## Goal
 
@@ -50,6 +52,10 @@ Loop, one run at a time (no concurrency, so cost and ordering stay simple):
 
 ## `--claude`
 
+Replaced by the presets of [watch-agents.md](watch-agents.md#presets): `--claude` now runs
+`claude -p --permission-mode dontAsk` with only the `--allow` rules, and watch sends its final answer. This section
+is the first build.
+
 Sugar for a run that starts Claude Code headless:
 
 ```
@@ -89,4 +95,4 @@ failed run comes back within seconds, not after the timeout plus 60 s.
 ## Not in scope
 
 Running watch as a system service (README shows a systemd user unit and a launchd plist), agents other than Claude
-beyond `--run`, owner notifications.
+beyond `--run` (since added: Codex and GitHub Copilot, in [watch-agents.md](watch-agents.md)), owner notifications.

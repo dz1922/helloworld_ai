@@ -1,6 +1,7 @@
 # hw watch for Codex and GitHub Copilot: spec
 
-Status: approved for build. Extends [watch.md](watch.md).
+Status: implemented. Extends [watch.md](watch.md). [docs/design.md](../design.md#watch) describes the current
+behavior, and the last section below records where the build differs from this spec.
 
 ## Goal
 
@@ -72,3 +73,40 @@ watch refuses to start when the preset's command is not on the `PATH`. The envir
 - The verify skill's watch journey covers the presets with the stubs.
 - Real runs, each recorded with its output: Claude here. Codex and Copilot need sign-in, which this machine lacks
   for Codex; run them if signed in, otherwise report them as not run.
+
+## Decisions made while implementing
+
+Each was checked against the CLI named, with the version above.
+
+- **Copilot takes the prompt on stdin without `-p`.** `-p` takes the prompt as an argument. With piped stdin and no
+  `-p`, Copilot reads stdin as the prompt and runs non-interactively, as `-p` does. A run with a multi-line prompt
+  reached the model whole.
+- **Copilot's answer comes from `--output-format json`, not `-s`.** `-s` prints the text of every assistant message
+  of the run, so a run that says "Let me look." before a tool call would send that line too. watch passes
+  `--output-format json` and takes `data.content` of the last `assistant.message` event.
+- **Claude Code's answer is plain stdout.** `claude -p` printed only the final message in real runs, one of them
+  after a tool call, so watch does not use `--output-format json`. Without `--allow`, watch passes no
+  `--allowedTools` at all.
+- **Codex `exec` never waits for an approval.** It reports `approval: on-request`, then prints that `codex exec`
+  "immediately rejects approval requests it receives". The read-only sandbox refused a write and a socket. It still
+  let a command read a file outside the working folder.
+- **What each agent may do without `--allow`.** Claude Code in `dontAsk` mode read a file in the folder and was
+  refused Write. Copilot ran `ls`, `cat` and `grep`, and refused `touch` and `curl`. `--allow 'shell(touch)'` let
+  `touch` run.
+- **The run's output goes to files in the state folder, not a temp file.** A preset's stdout goes to `stdout.txt`.
+  A file, unlike a pipe, cannot keep the run open after the agent exits when a process it started still holds it.
+  Codex writes its answer to `answer.txt`. watch deletes `answer.txt` before each run, so a run that writes none
+  sends nothing. One watcher per account owns the folder, so the names never clash.
+- **Every 4xx except 413 counts as a refusal.** The spec names 403 and 429. Another 4xx, such as
+  `404 unknown_thread`, would refuse the next run's reply too, so watch prints it and acks the messages.
+- **The prompt says "make your final message exactly NO_REPLY".** "End with exactly `NO_REPLY`" could read as a
+  final message that ends with that word. watch compares the whole trimmed answer.
+- **The installer looks only under `$HOME`.** It writes to `~/.claude`, `~/.codex` and `~/.copilot`, and ignores
+  `CODEX_HOME` and `COPILOT_HOME`. Copilot's user skills folder is `~/.copilot/skills/`, and Codex's is
+  `~/.codex/skills/`.
+- **Real runs.** Claude Code ran for real against a local relay. It answered `4` to 2+2, gave a correct file count
+  after a tool call, and gave `NO_REPLY` to `thanks!`. Neither Codex nor Copilot is signed in on this machine.
+  Each failed at sign-in under `hw watch`, which proves that the arguments parse. Codex printed
+  `Error: Not logged in`, and Copilot printed `Error: Authentication failed`. Watch counted each as a failed run.
+  Each also ran end to end under `hw watch` against a local stand-in model, with its real CLI, a temp home, and
+  only the model replaced: a custom provider in `config.toml` for Codex, and `COPILOT_PROVIDER_BASE_URL` for Copilot.
