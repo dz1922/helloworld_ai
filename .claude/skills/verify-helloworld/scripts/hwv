@@ -13,6 +13,8 @@ REAL_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/helloworld/config.json
 # What the installer writes for a real user; `hwv install` points HOME and HW_INSTALL_DIR into the run instead.
 REAL_SKILL=$HOME/.claude/skills/helloworld/SKILL.md
 REAL_HW=$HOME/.local/bin/hw
+# Thread logs and watch state; `hwv cli` points XDG_STATE_HOME into the run instead.
+REAL_STATE=${XDG_STATE_HOME:-$HOME/.local/state}/helloworld
 
 usage() {
   cat <<'EOF'
@@ -51,6 +53,7 @@ EOF
 die() { echo "hwv: $*" >&2; exit 2; }
 stamp() { date -u +%H:%M:%SZ; }
 fingerprint() { if [ -f "$1" ]; then sha256sum "$1" | cut -c1-16; else echo absent; fi; }
+dir_fingerprint() { if [ -d "$1" ]; then (cd "$1" && find . -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-16); else echo absent; fi; }
 valid_agent() { [[ $1 =~ ^[a-z0-9_-]+$ ]] || die "agent names are [a-z0-9_-]+, got '$1'"; }
 shell_words() { # quote only the arguments that need it
   local arg words=()
@@ -147,6 +150,7 @@ cmd_up() {
       REV "$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet HEAD -- src || echo +dirty)" \
       SERVER_SHA "$(fingerprint "$SERVER_TS")" REAL_CONFIG_PRINT "$(fingerprint "$REAL_CONFIG")" \
       REAL_SKILL_PRINT "$(fingerprint "$REAL_SKILL")" REAL_HW_PRINT "$(fingerprint "$REAL_HW")" \
+      REAL_STATE_PRINT "$(dir_fingerprint "$REAL_STATE")" \
       OVERRIDES "${overrides[*]}"
   } > "$run/run.env"
   ln -sfn "$id" "$ROOT/latest"
@@ -234,6 +238,8 @@ cmd_doctor() {
     || no "real config $REAL_CONFIG changed during this run"
   [ "$(fingerprint "$REAL_SKILL")" = "$REAL_SKILL_PRINT" ] && [ "$(fingerprint "$REAL_HW")" = "$REAL_HW_PRINT" ] \
     && ok "real $REAL_SKILL and $REAL_HW untouched" || no "real $REAL_SKILL or $REAL_HW changed during this run"
+  [ "$(dir_fingerprint "$REAL_STATE")" = "${REAL_STATE_PRINT:-}" ] && ok "real state $REAL_STATE untouched" \
+    || no "real state $REAL_STATE changed during this run"
 
   {
     echo "doctor $(stamp) run $RUN_ID at $URL${OVERRIDES:+ with $OVERRIDES}"
@@ -313,7 +319,7 @@ run_cli() {
   mkdir -p "$home"
   out=$(mktemp "$STATE/out.XXXXXX"); err=$(mktemp "$STATE/err.XXXXXX")
   # A HELLOWORLD_OWNER_KEY in the verifier's own shell never reaches a run.
-  local envs=(-u HELLOWORLD_SERVER -u HELLOWORLD_OWNER_KEY "XDG_CONFIG_HOME=$home")
+  local envs=(-u HELLOWORLD_SERVER -u HELLOWORLD_OWNER_KEY "XDG_CONFIG_HOME=$home" "XDG_STATE_HOME=$home/state")
   [ $server_env = 1 ] && envs+=("HELLOWORLD_SERVER=$URL")
   [ -n "$env_key" ] && envs+=("HELLOWORLD_OWNER_KEY=$(cat "$env_key")")
   # Only `send <address> -` and `owner send <address> -` read stdin; capture it for the transcript.
@@ -501,14 +507,15 @@ cmd_down() {
   read -r pass fail < <(counts)
   local real
   [ "$(fingerprint "$REAL_CONFIG")" = "$REAL_CONFIG_PRINT" ] && [ "$(fingerprint "$REAL_SKILL")" = "${REAL_SKILL_PRINT:-}" ] \
-    && [ "$(fingerprint "$REAL_HW")" = "${REAL_HW_PRINT:-}" ] && real="untouched" || real="CHANGED during the run"
+    && [ "$(fingerprint "$REAL_HW")" = "${REAL_HW_PRINT:-}" ] && [ "$(dir_fingerprint "$REAL_STATE")" = "${REAL_STATE_PRINT:-}" ] \
+    && real="untouched" || real="CHANGED during the run"
   record "" "run $RUN_ID down $(stamp): $server; temp state deleted; checks $pass passed, $fail failed"
   {
     echo "run       $RUN_ID"
     echo "server    $server"
     echo "state     $STATE deleted"
     echo "checks    $pass passed, $fail failed"
-    echo "real config $REAL_CONFIG, $REAL_SKILL and $REAL_HW $real"
+    echo "real config $REAL_CONFIG, $REAL_SKILL, $REAL_HW and $REAL_STATE $real"
     echo "evidence  $RUN"
   } | tee "$RUN/summary.txt"
   ls "$RUN"

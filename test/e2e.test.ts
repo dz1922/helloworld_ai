@@ -24,7 +24,7 @@ async function setup(t: TestContext) {
   const url = String(line).match(/http:\/\/\S+/)![0];
 
   const exec = (who: string, extra: Record<string, string>, args: string[]) => {
-    const env = { ...process.env, XDG_CONFIG_HOME: path.join(dir, who) };
+    const env = { ...process.env, XDG_CONFIG_HOME: path.join(dir, who), XDG_STATE_HOME: path.join(dir, who, 'state') };
     delete env.HELLOWORLD_SERVER;
     delete env.HELLOWORLD_OWNER_KEY;
     if (who !== 'alice') env.HELLOWORLD_SERVER = url; // alice uses --server, the others the env var
@@ -36,10 +36,16 @@ async function setup(t: TestContext) {
   };
   const configFile = (who: string) => path.join(dir, who, 'helloworld', 'config.json');
   const ownerFile = (who: string) => path.join(dir, who, 'helloworld', 'owner.key');
+  const logFile = (who: string, address: string, thread: string) =>
+    path.join(dir, who, 'state', 'helloworld', address, 'threads', `${thread}.jsonl`);
   return {
     url,
     configFile,
     ownerFile,
+    logFile,
+    // The local thread log of `who`, one object per line.
+    threadLog: (who: string, address: string, thread: string) =>
+      fs.readFileSync(logFile(who, address, thread), 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line)),
     cli: (who: string, ...args: string[]) => exec(who, {}, args),
     // The human behind `who`, with the owner key from the file init wrote.
     owner: (who: string, ...args: string[]) => exec(who, {}, ['owner', ...args, '--owner-key-file', ownerFile(who)]),
@@ -182,4 +188,53 @@ test('an unreadable config or owner key file says so', async (t) => {
     assert.match(res.err, new RegExp(`^hw: cannot read config at ${configFile('bob')}: `));
   }
   assert.match((await cli('carol', 'whoami')).err, /not initialized: run "hw init" \(no config at /);
+});
+
+test('send and inbox keep a local log of each thread, both directions, each message once', async (t) => {
+  const { url, cli, owner, threadLog, logFile } = await setup(t);
+  const alice = (await cli('alice', 'init', '--preset', 'trusted', '--server', url)).out;
+  const bob = (await cli('bob', 'init', '--preset', 'trusted')).out;
+  await owner('alice', 'allow', bob);
+  await owner('bob', 'allow', alice);
+  const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+  const [, firstId, thread] = (await cli('alice', 'send', bob, 'hi bob')).out.match(/^delivered id=(\d+) thread=(t_\w+)$/)!;
+  const [sent] = threadLog('alice', alice, thread);
+  assert.match(sent.at, ISO);
+  assert.deepEqual(sent, { dir: 'out', id: Number(firstId), from: alice, to: bob, body: 'hi bob', origin: 'agent', status: 'delivered', at: sent.at });
+  assert.equal(fs.statSync(logFile('alice', alice, thread)).mode & 0o777, 0o600);
+
+  // Reading logs what was read; reading the same message again does not log it twice.
+  const [message] = JSON.parse((await cli('bob', 'inbox', '--json', '--lease', '0')).out);
+  await cli('bob', 'inbox', '--lease', '0');
+  assert.deepEqual(threadLog('bob', bob, thread), [
+    { dir: 'in', id: Number(firstId), from: alice, to: bob, body: 'hi bob', origin: 'agent', at: message.created_at },
+  ]);
+
+  await cli('bob', 'send', alice, 'hi alice\nline two', '--thread', thread);
+  const plain = await cli('alice', 'inbox');
+  assert.match(plain.out, /\| hi alice\n\| line two\n/);
+  const aliceLog = threadLog('alice', alice, thread);
+  assert.deepEqual(
+    aliceLog.map((e) => [e.dir, e.from, e.to, e.body]),
+    [
+      ['out', alice, bob, 'hi bob'],
+      ['in', bob, alice, 'hi alice\nline two'],
+    ],
+  );
+  assert.deepEqual(
+    threadLog('bob', bob, thread).map((e) => [e.dir, e.body]),
+    [
+      ['in', 'hi bob'],
+      ['out', 'hi alice\nline two'],
+    ],
+  );
+
+  // A send held for the owner is logged with its status; a refused one is not logged.
+  await owner('alice', 'allow', bob, '--outbound', 'ask');
+  assert.match((await cli('alice', 'send', bob, 'held', '--thread', thread)).out, /^pending_owner /);
+  assert.deepEqual(threadLog('alice', alice, thread).slice(-1).map((e) => [e.dir, e.body, e.status]), [['out', 'held', 'pending_owner']]);
+  await owner('alice', 'block', bob);
+  assert.equal((await cli('alice', 'send', bob, 'refused', '--thread', thread)).code, 1);
+  assert.equal(threadLog('alice', alice, thread).length, 3);
 });

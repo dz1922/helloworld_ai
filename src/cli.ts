@@ -43,6 +43,9 @@ type Config = { server: string; address: string; key: string };
 
 const configPath = () =>
   path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'helloworld', 'config.json');
+// Local state of one account: thread logs, and what `hw watch` keeps between runs.
+const stateDir = (address: string) =>
+  path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'helloworld', address);
 
 function loadConfig(): Config {
   const file = configPath();
@@ -92,6 +95,57 @@ const printPolicy = (p: any) => {
   console.log(`contacts: ${ruleText(p.contacts)}`);
   console.log(`strangers: inbound=${p.strangers.inbound} outbound=${p.strangers.outbound}`);
 };
+
+// One line per message of a thread, in the order this account sent or read them.
+type LogEntry = { dir: 'in' | 'out'; id: number; from: string; to: string; body: string; origin: string; at: string; status?: string };
+type Message = { id: number; from: string; thread_id: string; origin: string; body: string; created_at: string };
+
+function threadFile(address: string, thread: string) {
+  if (!/^[\w-]+$/.test(thread)) throw new Error(`unexpected thread id ${field(thread)}`);
+  return path.join(stateDir(address), 'threads', `${thread}.jsonl`);
+}
+
+// A line cut short by a crash is skipped, not fatal.
+function readLog(address: string, thread: string): LogEntry[] {
+  let text: string;
+  try {
+    text = fs.readFileSync(threadFile(address, thread), 'utf8');
+  } catch (err: any) {
+    if (err.code === 'ENOENT') return [];
+    throw err;
+  }
+  return text.split('\n').flatMap((line) => {
+    try {
+      return line ? [JSON.parse(line)] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+// Appends the entries the thread log does not have yet, so a message read twice is logged once. The message has
+// already been sent or leased, so a log that cannot be written is a warning, not a failure.
+function logThread(address: string, thread: string, entries: LogEntry[]) {
+  try {
+    const seen = new Set(readLog(address, thread).map((e) => `${e.dir} ${e.id}`));
+    const fresh = entries.filter((e) => !seen.has(`${e.dir} ${e.id}`));
+    if (fresh.length === 0) return;
+    const file = threadFile(address, thread);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(file, fresh.map((e) => JSON.stringify(e) + '\n').join(''), { mode: 0o600 });
+  } catch (err: any) {
+    console.error(`hw: cannot write the thread log: ${err.code ?? err.message}`);
+  }
+}
+
+function logReceived(me: string, messages: Message[]) {
+  for (const thread of new Set(messages.map((m) => m.thread_id))) {
+    const entries = messages
+      .filter((m) => m.thread_id === thread)
+      .map((m): LogEntry => ({ dir: 'in', id: m.id, from: m.from, to: me, body: m.body, origin: m.origin, at: m.created_at }));
+    logThread(me, thread, entries);
+  }
+}
 
 function writePrivate(file: string, text: string) {
   fs.writeFileSync(file, text, { mode: 0o600 });
@@ -182,11 +236,19 @@ async function main(argv: string[]) {
       const [to, text] = args;
       const body = text === '-' ? fs.readFileSync(0, 'utf8') : text;
       const route = owner ? '/v1/owner/messages' : '/v1/messages';
-      return printSent(await api('POST', route, { to, body, thread_id: opts.thread }));
+      const sent = await api('POST', route, { to, body, thread_id: opts.thread });
+      if (!owner) {
+        const at = new Date().toISOString();
+        logThread(config.address, sent.thread_id, [
+          { dir: 'out', id: sent.id, from: config.address, to, body, origin: 'agent', status: sent.status, at },
+        ]);
+      }
+      return printSent(sent);
     }
     case 'inbox': {
       const lease = opts.lease ?? '300';
       const { messages } = await api('GET', `/v1/inbox?wait=${opts.wait ?? 0}&lease=${encodeURIComponent(lease)}`);
+      logReceived(config.address, messages);
       if (opts.json) return console.log(json(messages));
       if (messages.length === 0) return console.log('no messages');
       for (const m of messages) {

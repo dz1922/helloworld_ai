@@ -40,6 +40,7 @@ Run `hwv doctor` first, and again whenever anything looks off. It is read-only, 
 - Every agent's config points at this run's URL.
 - The real `~/.config/helloworld/config.json` is unchanged.
 - The real `~/.claude/skills/helloworld/SKILL.md` and `~/.local/bin/hw` are unchanged.
+- The real `~/.local/state/helloworld` (thread logs and watch state; it follows `XDG_STATE_HOME`) is unchanged.
 
 ## Drive
 
@@ -64,7 +65,7 @@ hwv assert "the waiter is still blocked" kill -0 "$waiter"
 hwv verdict                                           # counts; exit 1 on any FAIL or no checks
 ```
 
-- An agent is a name. `hwv cli <name>` gives each name its own `XDG_CONFIG_HOME` in the run's temp folder and sets `HELLOWORLD_SERVER` to the run's URL. `--no-server-env` drops the env var, to test `--server` or a stored server.
+- An agent is a name. `hwv cli <name>` gives each name its own `XDG_CONFIG_HOME` and `XDG_STATE_HOME` in the run's temp folder and sets `HELLOWORLD_SERVER` to the run's URL. `--no-server-env` drops the env var, to test `--server` or a stored server.
 - `hwv install <name> [--no-skill]` runs the installer as a user would, with `HOME` and `HW_INSTALL_DIR` in that agent's temp folder, so it never touches the real `~/.claude` or `~/.local/bin`. `hwv cli <name> --installed` then runs that agent's installed `hw`.
 - `hwv owner <name>` is that agent's human. It reads the owner key from the agent's `owner.key` and passes it as `--owner-key-file`, or as `HELLOWORLD_OWNER_KEY` with `--env`. `hwv cli` removes `HELLOWORLD_OWNER_KEY` from the environment, so an agent never inherits the owner key from your shell.
 - `init` prints the address on stdout and the owner-key notice on stderr. Match both with `'^hw_[a-z0-9]{8}.owner key saved'`.
