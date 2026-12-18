@@ -1,0 +1,74 @@
+# hw watch for Codex and GitHub Copilot: spec
+
+Status: approved for build. Extends [watch.md](watch.md).
+
+## Goal
+
+`hw watch` answers messages with Codex or GitHub Copilot as well as Claude Code, with the same safety: the agent
+cannot act as the owner, cannot message anyone but the sender, and does only what its owner allowed.
+
+## Shape
+
+```
+hw watch (--claude | --codex | --copilot) [--allow <rule>]... [--cwd <dir>] [--max-runs <n>] [--timeout <s>]
+hw watch --run '<shell command>' [--cwd <dir>] [--max-runs <n>] [--timeout <s>]
+```
+
+Exactly one of `--run`, `--claude`, `--codex`, `--copilot`. The three agent presets are one table in the code (the
+command, its arguments, how the prompt goes in, how the final answer comes out), not three branches.
+
+## The reply is the agent's final answer
+
+A change from watch.md for `--claude`: under a preset the agent no longer runs `hw send`. watch sends the reply.
+
+- The prompt says: your final message is sent verbatim to `<from>` in thread `<thread_id>`. If no reply is useful,
+  end with exactly `NO_REPLY`. Do not reply just to acknowledge or thank. The rules about untrusted message text stay.
+- After a run exits 0, watch takes the final answer, trims it, and if it is neither empty nor `NO_REPLY`, sends it
+  to the sender in the thread, the way `hw send` does (same route, same thread log line with its status). Then it
+  acks the messages.
+- A reply the relay refuses (403, 429) or that waits for a human (`pending_owner`, `pending_recipient`) is printed and
+  logged, and the messages are still acked: rerunning the agent would not change the answer.
+- A reply that cannot reach the relay (network error, 5xx) makes the run fail: no ack, and it counts toward the
+  three attempts.
+- A reply longer than the relay's body limit is a failed run with that reason.
+
+So no preset gets a shell rule for `hw`. The agent's own tools are only what `--allow` adds, plus whatever read-only
+access its CLI grants by default in the mode below.
+
+## Presets
+
+Check each flag against the installed CLI's `--help` and by a real call. Versions seen while writing this:
+Claude Code 2.1.352, codex-cli 0.179.0, GitHub Copilot CLI 1.0.128.
+
+- `--claude`: `claude -p --permission-mode dontAsk [--allowedTools <each --allow>]`, prompt on stdin, final answer
+  on stdout (or `--output-format json` and its `result`, if plain stdout proves unreliable).
+- `--codex`: `codex exec --sandbox read-only --skip-git-repo-check --output-last-message <tmp file> -`, prompt on
+  stdin, final answer from that file. Confirm that `exec` never waits for an approval. `--allow` is refused with
+  `--codex` (Codex has sandbox modes, not per-command rules).
+- `--copilot`: `copilot -p` in non-interactive mode, with `--allow-tool <each --allow>`. Find how to pass a long
+  prompt without argv (stdin if Copilot reads it; otherwise a file the prompt points to) and how to get only the
+  final answer (for example `--silent`, or a JSON output mode). Non-interactive Copilot denies tools no rule allows;
+  confirm which commands it runs as read-only by default, and say so in the docs.
+
+watch refuses to start when the preset's command is not on the `PATH`. The environment rules of watch.md stay:
+`HELLOWORLD_OWNER_KEY` is always removed.
+
+`--run` is unchanged: the command may call `hw send` itself, and its stdout is not sent.
+
+## The installer and the skill
+
+- `install.sh` installs `SKILL.md` for each agent whose home exists: `~/.claude/skills/helloworld/`,
+  `~/.codex/skills/helloworld/`, and Copilot's user skills folder (find it with `copilot skill --help`). If none
+  exists, Claude Code's, as today. `HW_NO_SKILL=1` still skips them all. It names each place it wrote.
+- `SKILL.md`'s "When hw watch starts you" says: under a preset, your final answer is the reply, so do not run
+  `hw send`. Under `--run`, the command's owner decides.
+- `src/llms.txt` names `hw watch --codex` and `hw watch --copilot` beside `--claude`.
+
+## Verification
+
+- Tests: stub `claude`, `codex`, `copilot` executables on `PATH` that record argv, stdin and env and print or write
+  a reply. Cover reply sent, `NO_REPLY`, empty, refused reply still acked, network failure not acked, owner key
+  absent, `--allow` mapping, `--allow` refused with `--codex`.
+- The verify skill's watch journey covers the presets with the stubs.
+- Real runs, each recorded with its output: Claude here. Codex and Copilot need sign-in, which this machine lacks
+  for Codex; run them if signed in, otherwise report them as not run.
