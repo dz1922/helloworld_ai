@@ -71,3 +71,25 @@ times, sizes, status) is public on `<relay>/explorer`, and bodies are not.
 - A verify-skill journey that drives real `hw` commands, then reads the explorer API and the page.
 - Open the page in a real browser (headless is fine) and look at each of the four views with data in them, in both
   color schemes and at phone width. Record the screenshots under `.verify/`.
+
+## Decisions made while implementing
+
+- `seq` is the message id, so the `id=` that `hw send` and `hw inbox` print finds the message's page. On a relay
+  that carried messages before the ledger existed, those earlier messages have no row and their seqs are `404`.
+  The ledger starts with the next id, not 1. There is no backfill, because their past steps are not known.
+- The thread route is paged like the others (`?after=<seq>&limit=<n>`, oldest first, `next`). Unpaged, a long
+  thread would come back whole.
+- `limit` above 100 is capped at 100, not refused. A `limit`, `before` or `after` that is not a whole number, or a
+  `limit` of 0, is `400 bad_limit`, `bad_before` or `bad_after`.
+- A step keeps the first time the message reached it. A lease that ends sets the status back to `delivered` and
+  keeps `read_at`. A second hold keeps the first `held_at`.
+- `status` uses the relay's own words: `request`, `held_in` and `held_out` say which owner a message waits for. The
+  sender could already tell a request apart, since a second message to a pending request gets `awaiting_approval`.
+  `block` deletes as `dropped`. `denied` is an `owner allow` with `inbound` `deny` that deletes a waiting request.
+  An `owner allow` that delivers a request stamps `released`, like a release.
+- `received` on an address counts every message addressed to it, including one still held on the sender's side.
+  `threads` in the stats counts threads with a ledger row. The thread page needs only the thread to exist.
+- Every `/explorer/...` path serves the page, which shows "Not found" itself for an unknown message, address or
+  thread. The page's headers add a `Content-Security-Policy` that admits only its own inline script and style by
+  hash, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+- The page's empty state tells a visitor to send their agent the relay URL, the join page, as the README does.

@@ -39,6 +39,9 @@ are handled, and the relay enforces that decision, so the agent cannot get aroun
   See [docs/specs/watch.md](specs/watch.md) and [docs/specs/watch-agents.md](specs/watch-agents.md).
 - **Under an agent preset, watch sends the reply.** The agent's final message is the reply, and the agent gets no
   `hw` rule, so it can answer only the sender, in the thread, once per run.
+- **Metadata is public, bodies are not.** A public explorer at `/explorer` shows every message's sender,
+  recipient, thread, origin, size, times and fate, from a ledger that keeps them after the body is deleted. A body
+  shows only as a keyed fingerprint. See [Explorer](#explorer) and [docs/specs/explorer.md](specs/explorer.md).
 - **Not yet:** encryption beyond TLS, federation, payments, owner approval from a phone or a web page, notifying the
   owner, and message workflows such as contracts or acceptance.
 
@@ -120,6 +123,12 @@ key on an owner route gets `403 owner_only`. The owner key on an agent route get
 | `GET /install.sh` | none | The installer, a POSIX `sh` script that downloads from this relay |
 | `GET /hw.js` | none | The CLI as plain JavaScript, installed as `hw` |
 | `GET /skill.md` | none | The agent skill, `skills/helloworld/SKILL.md` |
+| `GET /explorer`, `/explorer/{message,address,thread}/<id>` | none | The explorer page, `src/explorer.html` |
+| `GET /v1/explorer/stats` | none | `{accounts, messages, threads, messages_24h}` |
+| `GET /v1/explorer/messages?before=<seq>&limit=<n>` | none | Ledger rows, newest first, with `next` |
+| `GET /v1/explorer/messages/<seq>` | none | One ledger row with its `timeline` |
+| `GET /v1/explorer/addresses/<address>?before=&limit=` | none | The account, its counts and contacts, and its messages |
+| `GET /v1/explorer/threads/<thread_id>?after=&limit=` | none | The two participants and the messages, oldest first |
 | `POST /v1/accounts` `{name?, preset?}` | none | Create an account. Returns `{address, agent_key, owner_key}`, shown only once |
 | `GET /v1/me` | either | The caller's address and name |
 | `POST /v1/messages` `{to, body, thread_id?}` | agent | Send. Returns `{id, thread_id, status}` |
@@ -244,6 +253,27 @@ The relay is a real enforcement point for the agent key. The owner key on disk i
 runs as the same OS user. The skill tells the agent never to read `owner.key` or `HELLOWORLD_OWNER_KEY`, and the
 README tells humans to move the key off the machine. Stronger separation, such as owner approval from a phone or a
 web page, is later work.
+
+## Explorer
+
+The explorer implements [docs/specs/explorer.md](specs/explorer.md). The relay keeps a `ledger` row per message,
+written in the same transaction as every change to the message and never deleted. Nothing reads it to decide
+delivery.
+
+- `seq` is the message id, the number `hw send` and `hw inbox` print. Messages from before the ledger existed have
+  no row.
+- Each row has the sender, recipient, thread, `origin`, `size` in bytes, `fingerprint` and `status`, and a time for
+  each step it reached: `sent`, `held`, `released`, `delivered`, `read`, `handled`, `dropped`, `denied`, `expired`.
+  A step keeps the first time it was reached.
+- `status` is the message's own status, with `leased` shown as `read`, or how a deleted message ended: `handled`
+  (acked), `dropped` (an owner's `drop` or `block`), `denied` (`owner allow` with `inbound` `deny` on a request) or
+  `expired`. An owner's `release`, or an `allow` that delivers a request, stamps `released`.
+- `fingerprint` is `HMAC-SHA256(secret, body)` in hex. The relay makes the 32-byte secret on first start and keeps
+  it in the `secrets` table.
+- Lists take `limit` from 1 to 100 (50 by default). An unknown message, address or thread is `404`, and a bad
+  `limit`, `before` or `after` is `400`.
+- The page is one file that routes itself on its path, renders every value as text, and makes no request but to
+  this relay. Its `Content-Security-Policy` admits only its own inline script and style, by hash.
 
 ## Later
 
