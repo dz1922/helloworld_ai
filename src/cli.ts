@@ -480,10 +480,21 @@ async function watch(config: Config, opts: Record<string, any>) {
 
   // Sends a preset's final answer to the sender in the thread, and returns why the run failed when the relay could not
   // take it. A reply the relay refuses or holds for a human counts as handled: another run would give the same answer.
+  // The keys a reply must never carry. An agent that can read files can read them, and a message may ask it to.
+  const secrets = [config.key, process.env.HELLOWORLD_OWNER_KEY];
+  try {
+    secrets.push(fs.readFileSync(path.join(path.dirname(configPath()), 'owner.key'), 'utf8'));
+  } catch {}
+  const keys = secrets.map((key) => key?.trim()).filter((key): key is string => Boolean(key));
+
   async function reply(run: Run, answer: string): Promise<string | undefined> {
     const body = answer.trim();
     if (body === '' || body === NO_REPLY) {
       say('no reply');
+      return;
+    }
+    if (keys.some((key) => body.includes(key))) {
+      say('withheld the reply: it contains a helloworld key');
       return;
     }
     try {

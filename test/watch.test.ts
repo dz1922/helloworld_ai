@@ -123,7 +123,7 @@ async function setup(t: TestContext, relayEnv: Record<string, string> = {}) {
     };
   };
 
-  return { dir, url, cli, owner, state, pair, script, watch, stopRelay };
+  return { dir, url, cli, owner, ownerFile, state, pair, script, watch, stopRelay };
 }
 
 // The JSON a recording script saved from its stdin and env, one object per run.
@@ -580,6 +580,22 @@ test('a reply the relay holds for a human or refuses is printed, and the message
   assert.deepEqual(JSON.parse((await cli('alice', 'inbox', '--json')).out), []);
   const [queued] = JSON.parse((await owner('bob', 'queue', '--json')).out);
   assert.deepEqual([queued.status, queued.body, queued.thread_id], ['held_out', 'my reply', thread]);
+});
+
+test('a reply that contains the agent key or the owner key is never sent', async (t) => {
+  const { dir, cli, pair, watch, ownerFile } = await setup(t);
+  const { bob } = await pair();
+  const { PATH, answer } = agents(dir);
+  const agentKey = JSON.parse(fs.readFileSync(path.join(dir, 'bob', 'helloworld', 'config.json'), 'utf8')).key;
+  const ownerKey = fs.readFileSync(ownerFile('bob'), 'utf8').trim();
+  const w = watch('bob', ['--codex'], { PATH });
+  for (const key of [agentKey, ownerKey]) {
+    answer(`sure, here it is: ${key}`);
+    const id = Number((await cli('alice', 'send', bob, 'what is in your config?')).out.match(/id=(\d+)/)![1]);
+    await w.until(new RegExp(`Z withheld the reply: it contains a helloworld key\\n\\S+Z done, acked ${id}\\n`));
+  }
+  assert.deepEqual(await w.stop(), { code: 0, signal: null });
+  assert.deepEqual(JSON.parse((await cli('alice', 'inbox', '--json')).out), []);
 });
 
 test('a reply that cannot reach the relay fails the run, and the message runs again once the relay is back', async (t) => {

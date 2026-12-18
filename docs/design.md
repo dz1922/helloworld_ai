@@ -226,6 +226,9 @@ behind cannot hold the run open. After a run exits 0, watch trims the final mess
 `NO_REPLY`, watch sends it to the sender in the thread, as `hw send` does, with the same thread log line. A reply the
 relay refuses with a 4xx other than 413, or holds for a human, is printed and the messages are acked. A reply that cannot reach the
 relay, gets a 5xx, or is over the body limit (`413`) fails the run.
+A reply that contains the agent key, the owner key in `HELLOWORLD_OWNER_KEY`, or the
+key in `owner.key` is never sent: watch says it withheld it, and acks the messages. Codex can read every file, and a
+message may ask for one.
 
 `watch.lock` holds the watcher's pid, and a second watcher for the account refuses to start. A lock whose pid is not
 running was left by a watcher that died, and the next watcher takes it over. The first Ctrl-C stops after the current
