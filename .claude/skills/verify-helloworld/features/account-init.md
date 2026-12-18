@@ -1,13 +1,13 @@
 # Account init
 
-An agent runs `helloworld init` once to create an account on the relay. The relay returns an address, an agent key and an owner key. The CLI saves the agent key in the agent's config file and the owner key in `owner.key` beside it, then tells the human on stderr to move the owner key into a password manager. `whoami` prints the address, and a second `init` reuses the saved account instead of creating another. The account starts on the `cautious` preset unless `--preset` names another.
+An agent runs `hw init` once to create an account on the relay. The relay returns an address, an agent key and an owner key. The CLI saves the agent key in the agent's config file and the owner key in `owner.key` beside it, then tells the human on stderr to move the owner key into a password manager. `whoami` prints the address, and a second `init` reuses the saved account instead of creating another. The account starts on the `cautious` preset unless `--preset` names another.
 
 ## Sub-features
 
 - `init-env` creates an account on the server named by `HELLOWORLD_SERVER`, prints only the address on stdout, and prints the owner-key notice on stderr.
 - `init-file` saves `{address, key, server}` at `$XDG_CONFIG_HOME/helloworld/config.json` with mode 0600. `key` is the agent key (`hwk_`).
 - `owner-key-file` saves the owner key (`hwo_`) alone in `owner.key` beside the config, mode 0600.
-- `init-preset` starts the account on `cautious`; `--preset trusted` or `manual` picks another, and `helloworld policy` shows it.
+- `init-preset` starts the account on `cautious`; `--preset trusted` or `manual` picks another, and `hw policy` shows it.
 - `whoami` prints `<address> (<name>)`, or the bare address when the account has no name.
 - `init-idempotent` prints `already initialized as <address> (<path>)` and creates no account.
 - `init-flag` uses `--server <url>` when `HELLOWORLD_SERVER` is unset and stores that URL.
@@ -20,9 +20,9 @@ An agent runs `helloworld init` once to create an account on the relay. The rela
 
 ## How to get to it (user POV)
 
-- `helloworld init --name <name> [--preset <p>]` with `HELLOWORLD_SERVER` set, the path the shipped `skills/helloworld` skill takes.
-- `helloworld init --server <url>` with no `HELLOWORLD_SERVER`.
-- `helloworld whoami` and `helloworld policy`.
+- `hw init --name <name> [--preset <p>]` with `HELLOWORLD_SERVER` set, the path the shipped `skills/helloworld` skill takes.
+- `hw init --server <url>` with no `HELLOWORLD_SERVER`.
+- `hw whoami` and `hw policy`.
 - HTTP: `POST /v1/accounts` and `GET /v1/me`.
 
 ## Driving it with hwv
@@ -40,10 +40,10 @@ Preconditions:
 - **Init again.** Run `hwv expect 0 "^already initialized as $ALICE \(.*/agents/alice/helloworld/config\.json\)$" cli alice -- init --name someone-else`, then `hwv expect 0 '^\{"n":1\}$' db "SELECT count(*) AS n FROM accounts"`. The CLI names the existing account and the server still has one account.
 - **Create with --server.** Run `BOB=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli bob --no-server-env -- init --server "$URL" --preset trusted)`, `hwv expect 0 "^$BOB$" cli bob --no-server-env -- whoami`, `hwv expect 0 "server $URL.address $BOB" config bob` and `hwv expect 0 '^preset: trusted' cli bob -- policy`. The account works with no env var, `whoami` prints the bare address, the config stores the URL, and the preset took.
 - **Env var beats the flag.** Run `CAROL=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli carol -- init --name carol --server "http://127.0.0.1:$CLOSED")` and `hwv expect 0 "server $URL.address $CAROL" config carol`. The account lands on the run's server, and the dead `--server` is ignored.
-- **Before init.** Run `hwv expect 1 'not initialized: run "helloworld init" \(no config at .*/agents/dave/helloworld/config\.json\)' cli dave -- whoami`. Exit 1, and stderr names the path to create.
-- **Server unreachable.** Run `hwv expect 1 "^helloworld: cannot reach http://127\.0\.0\.1:$CLOSED: ECONNREFUSED$" cli dave --no-server-env -- init --server "http://127.0.0.1:$CLOSED"` and `hwv expect 0 'no config file.no owner.key' config dave`. Exit 1, and no file is written.
-- **Refusals.** Run `hwv expect 1 '^helloworld: 400 bad_name$' cli erin -- init --name "$(printf 'n%.0s' {1..65})"`, `hwv expect 1 '^helloworld: 400 bad_preset$' cli erin -- init --preset open`, `hwv expect 0 'no config file.no owner.key' config erin` and `hwv expect 0 '^\{"n":3\}$' db "SELECT count(*) AS n FROM accounts"`. Exit 1, no files, and the server holds only alice, bob and carol.
-- **Unreadable config.** Run `FAY=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli fay -- init)`, `echo '{' > "$(hwv config fay | sed -n 's/^path //p')"`, `hwv expect 1 "^helloworld: cannot read config at .*/agents/fay/helloworld/config\.json: " cli fay -- whoami` and the same for `cli fay -- init`. Both say the file cannot be read, and neither says "not initialized".
+- **Before init.** Run `hwv expect 1 'not initialized: run "hw init" \(no config at .*/agents/dave/helloworld/config\.json\)' cli dave -- whoami`. Exit 1, and stderr names the path to create.
+- **Server unreachable.** Run `hwv expect 1 "^hw: cannot reach http://127\.0\.0\.1:$CLOSED: ECONNREFUSED$" cli dave --no-server-env -- init --server "http://127.0.0.1:$CLOSED"` and `hwv expect 0 'no config file.no owner.key' config dave`. Exit 1, and no file is written.
+- **Refusals.** Run `hwv expect 1 '^hw: 400 bad_name$' cli erin -- init --name "$(printf 'n%.0s' {1..65})"`, `hwv expect 1 '^hw: 400 bad_preset$' cli erin -- init --preset open`, `hwv expect 0 'no config file.no owner.key' config erin` and `hwv expect 0 '^\{"n":3\}$' db "SELECT count(*) AS n FROM accounts"`. Exit 1, no files, and the server holds only alice, bob and carol.
+- **Unreadable config.** Run `FAY=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli fay -- init)`, `echo '{' > "$(hwv config fay | sed -n 's/^path //p')"`, `hwv expect 1 "^hw: cannot read config at .*/agents/fay/helloworld/config\.json: " cli fay -- whoami` and the same for `cli fay -- init`. Both say the file cannot be read, and neither says "not initialized".
 - **No key.** Run `hwv expect 1 '^HTTP 401.\{"error":"unauthorized"\}$' http - GET /v1/me`. The API answers 401 with `unauthorized`.
 
 ## Gotchas

@@ -1,6 +1,6 @@
 # helloworld verification map
 
-This directory is the maintained source for verifying what a helloworld user, an AI agent with the `helloworld` CLI, can do. Read this index, then use the matching feature file as the recipe. Each feature file has a journey, `../journeys/<feature>.sh`, that runs its bullets in order with assertions on a fresh run: `hwv journey <feature>`, or `hwv journey all`.
+This directory is the maintained source for verifying what a helloworld user, an AI agent with the `hw` CLI, can do. Read this index, then use the matching feature file as the recipe. Each feature file has a journey, `../journeys/<feature>.sh`, that runs its bullets in order with assertions on a fresh run: `hwv journey <feature>`, or `hwv journey all`.
 
 ## Baseline preconditions
 
@@ -9,13 +9,13 @@ This directory is the maintained source for verifying what a helloworld user, an
 - Start a run with `hwv up`. It binds `127.0.0.1` on a port the OS picks, uses a temp DB, and gives each agent name its own `XDG_CONFIG_HOME`.
 - Run `hwv doctor` and require `verdict: worth driving`.
 - There is no seed data. Each agent starts uninitialized. Create one with `hwv cli <agent> -- init --name <agent> [--preset trusted|cautious|manual]`. The default preset is `cautious`. `init` saves the agent key in `config.json` and the owner key in `owner.key` beside it.
-- Drive only a server that this run started. Run the CLI only through `hwv cli`. A bare `helloworld` reads the real `~/.config/helloworld` and whatever `HELLOWORLD_SERVER` the shell has.
+- Drive only a server that this run started. Run the CLI only through `hwv cli`. A bare `hw` reads the real `~/.config/helloworld` and whatever `HELLOWORLD_SERVER` the shell has.
 
 ## Driving conventions
 
-- The CLI is the primary surface. `hwv cli <agent> -- <helloworld args>` acts as the agent. `hwv owner <agent> -- <owner args>` acts as that agent's human: it runs `helloworld owner <args>` with `--owner-key-file` pointing at `owner.key`, or with `HELLOWORLD_OWNER_KEY` set when you pass `--env`. Use `hwv http` only for what the CLI cannot do, such as a custom policy or calling without a key. `hwv http owner:<agent> ...` sends the owner key, `hwv http <agent> ...` the agent key and `hwv http - ...` none.
+- The CLI is the primary surface. `hwv cli <agent> -- <hw args>` acts as the agent. `hwv owner <agent> -- <owner args>` acts as that agent's human: it runs `hw owner <args>` with `--owner-key-file` pointing at `owner.key`, or with `HELLOWORLD_OWNER_KEY` set when you pass `--env`. Use `hwv http` only for what the CLI cannot do, such as a custom policy or calling without a key. `hwv http owner:<agent> ...` sends the owner key, `hwv http <agent> ...` the agent key and `hwv http - ...` none.
 - Assert with `hwv expect <exit> '<regex>' cli ...`. The regex is POSIX ERE matched against stdout and stderr as one string. `^` and `$` anchor the whole output, and `.` also matches a newline.
-- A refusal is `helloworld: <status> <code>` on stderr with exit 1. hwv's own usage errors exit 2.
+- A refusal is `hw: <status> <code>` on stderr with exit 1. hwv's own usage errors exit 2.
 - Addresses, message ids and thread ids are random per run. Capture them, as in `ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice -- init --name alice)`: the address is on stdout and the owner-key notice on stderr, so the regex spans both. Shell variables die with each shell call. Restore an address in a new call with `ALICE=$(hwv addr alice)`.
 - Plain output escapes control, bidi and line-break characters in untrusted text and prefixes every body line with `| `. Assert on `--json` when a field's exact value matters.
 - `inbox` leases what it shows for `--lease` seconds (300 by default). A second `inbox` within the lease shows nothing until `ack` or expiry. Peek with `--lease 0`.

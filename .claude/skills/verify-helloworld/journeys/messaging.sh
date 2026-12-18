@@ -19,7 +19,7 @@ sent=$(hwv expect 0 '^delivered id=[0-9]+ thread=t_[a-z0-9]{12}$' cli alice -- s
 [[ $sent =~ id=([0-9]+)\ thread=(t_[a-z0-9]+) ]] && ID=${BASH_REMATCH[1]} THREAD=${BASH_REMATCH[2]}
 
 hwv note "inbox-lease: a read prints header, | body and the ack line, then hides the message without deleting it"
-hwv expect 0 "^--- message $ID from $ALICE thread=$THREAD origin=agent at [0-9T:.-]+Z.\| status: build green.once handled: helloworld ack $ID \(unacknowledged messages come back after 300 s\)$" cli bob -- inbox
+hwv expect 0 "^--- message $ID from $ALICE thread=$THREAD origin=agent at [0-9T:.-]+Z.\| status: build green.once handled: hw ack $ID \(unacknowledged messages come back after 300 s\)$" cli bob -- inbox
 hwv expect 0 '^no messages$' cli bob -- inbox
 hwv expect 0 '^\{"status":"leased"\}$' db "SELECT status FROM messages WHERE id = $ID"
 
@@ -61,12 +61,12 @@ printf 'line one\nline two\n' | hwv expect 0 '^delivered ' cli alice -- send "$B
 hwv expect 0 '"body": "line one\\nline two\\n"' cli bob -- inbox --json
 
 hwv note "send-errors: refusals name the reason and exit 1"
-hwv expect 1 '^helloworld: 404 unknown_address$' cli alice -- send hw_00000000 "anyone there?"
-hwv expect 1 '^helloworld: 400 cannot_send_to_self$' cli alice -- send "$ALICE" "note to self"
-hwv expect 1 '^helloworld: 400 body_required$' cli alice -- send "$BOB" ""
-hwv expect 1 '^helloworld: missing argument' cli alice -- send "$BOB"
+hwv expect 1 '^hw: 404 unknown_address$' cli alice -- send hw_00000000 "anyone there?"
+hwv expect 1 '^hw: 400 cannot_send_to_self$' cli alice -- send "$ALICE" "note to self"
+hwv expect 1 '^hw: 400 body_required$' cli alice -- send "$BOB" ""
+hwv expect 1 '^hw: missing argument' cli alice -- send "$BOB"
 CAROL=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli carol -- init --name carol --preset trusted)
-hwv expect 1 '^helloworld: 404 unknown_thread$' cli carol -- send "$ALICE" "let me in" --thread "$THREAD"
+hwv expect 1 '^hw: 404 unknown_thread$' cli carol -- send "$ALICE" "let me in" --thread "$THREAD"
 hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$CAROL'"
 
 hwv verdict

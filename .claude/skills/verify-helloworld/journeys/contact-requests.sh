@@ -20,7 +20,7 @@ hwv expect 0 "^pending_recipient id=[0-9]+ thread=t_[a-z0-9]{12} \(held on the r
 hwv expect 0 '^no messages$' cli bob -- inbox
 
 hwv note "request-single: while one request is pending, the sender cannot add more"
-hwv expect 1 '^helloworld: 403 awaiting_approval$' cli alice -- send "$BOB" "are you there?"
+hwv expect 1 '^hw: 403 awaiting_approval$' cli alice -- send "$BOB" "are you there?"
 hwv expect 0 '^\{"n":1\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$ALICE' AND recipient = '$BOB'"
 
 hwv note "queue-lists: the owner sees each request in full, oldest first"
@@ -41,7 +41,7 @@ hwv expect 0 "^$ALICE inbound=allow outbound=ask daily=20$" cli bob -- contacts
 hwv note "block-drops: block deletes the held message and refuses the sender from then on"
 hwv expect 0 "^blocked $CAROL$" owner bob -- block "$CAROL"
 hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$CAROL'"
-hwv expect 1 '^helloworld: 403 blocked$' cli carol -- send "$BOB" "please?"
+hwv expect 1 '^hw: 403 blocked$' cli carol -- send "$BOB" "please?"
 hwv expect 0 "(^|.)$CAROL inbound=deny outbound=deny daily=20(.|$)" cli bob -- contacts
 
 hwv note "no-auto-allow: writing to dave does not let dave in"
@@ -51,7 +51,7 @@ hwv expect 0 "\"status\": \"request\",.*\"from\": \"$DAVE\"" owner bob -- queue 
 hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM contacts WHERE owner = '$BOB' AND address = '$DAVE'"
 
 hwv note "agent-cannot-allow: no CLI command, no agent route, and owner routes refuse the agent key"
-hwv expect 1 '^helloworld: unknown command "allow"' cli bob -- allow "$DAVE"
+hwv expect 1 '^hw: unknown command "allow"' cli bob -- allow "$DAVE"
 hwv expect 1 '^HTTP 404.\{"error":"not_found"\}$' http bob POST /v1/contacts/allow "{\"address\":\"$DAVE\"}"
 hwv expect 1 '^HTTP 403.\{"error":"owner_only"\}$' http bob POST /v1/owner/contacts "{\"address\":\"$DAVE\"}"
 hwv expect 1 '^HTTP 403.\{"error":"owner_only"\}$' http bob GET /v1/owner/queue
@@ -62,7 +62,7 @@ hwv expect 0 "^$CAROL was not a contact$" owner bob -- forget "$CAROL"
 hwv expect 0 '^pending_recipient ' cli carol -- send "$BOB" "second try"
 
 hwv note "contact-errors: allow and block refuse unknown addresses and yourself"
-hwv expect 1 '^helloworld: 404 unknown_address$' owner bob -- allow hw_00000000
-hwv expect 1 '^helloworld: 400 cannot_contact_self$' owner bob -- block "$BOB"
+hwv expect 1 '^hw: 404 unknown_address$' owner bob -- allow hw_00000000
+hwv expect 1 '^hw: 400 cannot_contact_self$' owner bob -- block "$BOB"
 
 hwv verdict

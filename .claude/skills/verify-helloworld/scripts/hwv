@@ -17,8 +17,8 @@ usage: hwv <command>
 
   up [--label <name>] [HELLOWORLD_VAR=value ...]   start a run; prints its id on stdout
   doctor                                          read-only: is this run's server ours, current, healthy, isolated?
-  cli <agent> [--no-server-env] -- <args>         run `helloworld <args>` as <agent>; record it
-  owner <agent> [--env] -- <args>                 run `helloworld owner <args>` as <agent>'s human, with the owner
+  cli <agent> [--no-server-env] -- <args>         run `hw <args>` as <agent>; record it
+  owner <agent> [--env] -- <args>                 run `hw owner <args>` as <agent>'s human, with the owner
                                                   key from owner.key (--owner-key-file, or HELLOWORLD_OWNER_KEY)
   http <agent|owner:agent|-> <METHOD> <route> [json]
                                                   call the HTTP API with <agent>'s agent or owner key (- = none)
@@ -228,11 +228,11 @@ cmd_doctor() {
 }
 
 cmd_cli() {
-  [ $# -ge 1 ] || die "cli: usage: hwv cli <agent> [--no-server-env] -- <helloworld args>"
+  [ $# -ge 1 ] || die "cli: usage: hwv cli <agent> [--no-server-env] -- <hw args>"
   local agent=$1 server_env=1
   shift
   if [ "${1:-}" = --no-server-env ]; then server_env=0; shift; fi
-  [ "${1:-}" = -- ] || die "cli: put -- before the helloworld arguments"
+  [ "${1:-}" = -- ] || die "cli: put -- before the hw arguments"
   shift
   valid_agent "$agent"
   load
@@ -260,7 +260,7 @@ cmd_owner() {
   fi
 }
 
-# run_cli <agent> <server_env 0|1> <owner key file for HELLOWORLD_OWNER_KEY, or ''> <helloworld args...>
+# run_cli <agent> <server_env 0|1> <owner key file for HELLOWORLD_OWNER_KEY, or ''> <hw args...>
 run_cli() {
   local agent=$1 server_env=$2 env_key=$3
   shift 3
@@ -281,7 +281,7 @@ run_cli() {
   [ "${1:-}" = owner ] && who="$agent's owner"
   env "${envs[@]}" "$CLI_TS" "$@" < "$in" > "$out" 2> "$err" || code=$?
 
-  record "" "[$started $who] \$ $([ $server_env = 0 ] && echo '(no HELLOWORLD_SERVER) ')$([ -n "$env_key" ] && echo '(HELLOWORLD_OWNER_KEY from owner.key) ')helloworld $(shell_words "$@")"
+  record "" "[$started $who] \$ $([ $server_env = 0 ] && echo '(no HELLOWORLD_SERVER) ')$([ -n "$env_key" ] && echo '(HELLOWORLD_OWNER_KEY from owner.key) ')hw $(shell_words "$@")"
   [ "$in" = /dev/null ] || record_stream stdin "$in"
   record_stream stdout "$out"
   record_stream stderr "$err"

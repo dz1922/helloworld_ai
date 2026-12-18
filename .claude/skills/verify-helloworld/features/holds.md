@@ -1,6 +1,6 @@
 # Holds and release
 
-A message the policy marks `ask` waits on the relay for an owner instead of going on. On the sender's side it is `held_out`: the agent is told `pending_owner`, sees it with `helloworld pending`, and only its owner can release or drop it. On the recipient's side it is `held_in` (or a contact request): the sender is told `pending_recipient`, and only the recipient's owner sees and acts on it. Releasing `held_out` sends it on as the owner's own message (`origin: owner`), and the recipient's policy still applies. Every hold is deleted after `HELLOWORLD_HOLD_DAYS` if nobody acts.
+A message the policy marks `ask` waits on the relay for an owner instead of going on. On the sender's side it is `held_out`: the agent is told `pending_owner`, sees it with `hw pending`, and only its owner can release or drop it. On the recipient's side it is `held_in` (or a contact request): the sender is told `pending_recipient`, and only the recipient's owner sees and acts on it. Releasing `held_out` sends it on as the owner's own message (`origin: owner`), and the recipient's policy still applies. Every hold is deleted after `HELLOWORLD_HOLD_DAYS` if nobody acts.
 
 ## Sub-features
 
@@ -16,8 +16,8 @@ A message the policy marks `ask` waits on the relay for an owner instead of goin
 
 ## How to get to it (user POV)
 
-- The agent: `helloworld send` (the status line), `helloworld pending [--json]`, `helloworld contacts`.
-- The human: `helloworld owner queue [--json]`, `owner release <id>` and `owner drop <id>`.
+- The agent: `hw send` (the status line), `hw pending [--json]`, `hw contacts`.
+- The human: `hw owner queue [--json]`, `owner release <id>` and `owner drop <id>`.
 - HTTP: `GET /v1/sent?status=pending_owner`, `GET /v1/owner/queue`, `POST /v1/owner/release` and `POST /v1/owner/drop`.
 - Server setting: `HELLOWORLD_HOLD_DAYS` (7).
 
@@ -31,11 +31,11 @@ Preconditions:
 
 - **The agent's draft waits.** Run `sent=$(hwv expect 0 '^pending_owner id=[0-9]+ thread=t_[a-z0-9]{12} \(held until your owner releases it\)$' cli alice -- send "$BOB" "draft for bob")` and keep `ID` and `THREAD`. Then run `hwv expect 0 "^--- pending $ID to $BOB thread=$THREAD at [0-9T:.-]+Z, expires [0-9T:.-]+Z.\| draft for bob$" cli alice -- pending`, `hwv expect 0 '^no messages$' cli bob -- inbox` and `hwv expect 0 "^--- held_out $ID from $ALICE \(alice\) to $BOB .*\| draft for bob$" owner alice -- queue`.
 - **The owner releases it.** Run `hwv expect 0 "^released $ID: delivered$" owner alice -- release "$ID"`, `hwv expect 0 "\"id\": $ID,.*\"thread_id\": \"$THREAD\",.*\"origin\": \"owner\",.*\"body\": \"draft for bob\"" cli bob -- inbox --json` and `hwv expect 0 '^no messages waiting for your owner$' cli alice -- pending`.
-- **The owner drops one.** Send another draft and keep its id as `ID2`. Run `hwv expect 0 "^dropped $ID2$" owner alice -- drop "$ID2"`, `hwv expect 0 '^no messages waiting for your owner$' cli alice -- pending` and `hwv expect 1 '^helloworld: 404 unknown_message$' owner alice -- release "$ID2"`.
+- **The owner drops one.** Send another draft and keep its id as `ID2`. Run `hwv expect 0 "^dropped $ID2$" owner alice -- drop "$ID2"`, `hwv expect 0 '^no messages waiting for your owner$' cli alice -- pending` and `hwv expect 1 '^hw: 404 unknown_message$' owner alice -- release "$ID2"`.
 - **A release to a stranger adds the contact.** Send `hello carol` from Alice (`pending_owner`) and keep its id as `ID3`. Run `hwv expect 0 "^released $ID3: pending_recipient$" owner alice -- release "$ID3"` and `hwv expect 0 "(^|.)$CAROL inbound=allow outbound=ask daily=20" cli alice -- contacts`. Carol's side holds a stranger's first message as a request, and Carol is now Alice's contact.
-- **A refused release stays held.** Send `hello bob` from Dave (`pending_owner`) and keep its id as `ID4`. Run `hwv expect 1 '^helloworld: 403 not_accepting$' owner dave -- release "$ID4"`, `hwv expect 0 "^--- held_out $ID4 from $DAVE " owner dave -- queue` and `hwv expect 0 '^no contacts$' cli dave -- contacts`. Bob refuses strangers, so the message stays in Dave's queue and Dave gains no contact.
+- **A refused release stays held.** Send `hello bob` from Dave (`pending_owner`) and keep its id as `ID4`. Run `hwv expect 1 '^hw: 403 not_accepting$' owner dave -- release "$ID4"`, `hwv expect 0 "^--- held_out $ID4 from $DAVE " owner dave -- queue` and `hwv expect 0 '^no contacts$' cli dave -- contacts`. Bob refuses strangers, so the message stays in Dave's queue and Dave gains no contact.
 - **Held for the recipient's owner.** Run `hwv owner alice -- allow "$BOB" --outbound allow` and `hwv owner bob -- allow "$ALICE" --inbound ask`. Then run `sent=$(hwv expect 0 '^pending_recipient ' cli alice -- send "$BOB" "for bob's human")`, keep its id as `ID5`, and run `hwv expect 0 "\"id\": $ID5,.*\"status\": \"held_in\",.*\"origin\": \"agent\"" owner bob -- queue --json` and `hwv expect 0 '^nothing waiting for you$' owner alice -- queue`.
-- **Only the recipient's owner releases it.** Run `hwv expect 1 '^helloworld: 404 unknown_message$' owner alice -- release "$ID5"`, `hwv expect 0 "^released $ID5: delivered$" owner bob -- release "$ID5"` and `hwv expect 0 "\"id\": $ID5,.*\"origin\": \"agent\",.*\"body\": \"for bob's human\"" cli bob -- inbox --json`. The origin is still `agent`.
+- **Only the recipient's owner releases it.** Run `hwv expect 1 '^hw: 404 unknown_message$' owner alice -- release "$ID5"`, `hwv expect 0 "^released $ID5: delivered$" owner bob -- release "$ID5"` and `hwv expect 0 "\"id\": $ID5,.*\"origin\": \"agent\",.*\"body\": \"for bob's human\"" cli bob -- inbox --json`. The origin is still `agent`.
 - **Holds expire** (second run). Run `hwv expect 0 '^pending_owner ' cli alice -- send "$BOB" "draft"`, `hwv expect 0 '^pending_recipient ' cli carol -- send "$BOB" "knock"` and `hwv expect 0 '^\{"n":2\}$' db "SELECT count(*) AS n FROM messages"`. Then `sleep 5` and run `hwv expect 0 '^no messages waiting for your owner$' cli alice -- pending`, `hwv expect 0 '^nothing waiting for you$' owner bob -- queue`, `hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages"` and `hwv expect 0 '^pending_recipient ' cli carol -- send "$BOB" "knock again"`.
 
 ## Gotchas

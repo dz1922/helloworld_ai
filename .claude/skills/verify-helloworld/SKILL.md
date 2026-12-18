@@ -1,11 +1,11 @@
 ---
 name: verify-helloworld
-description: Drive the real helloworld relay (src/server.ts) and `helloworld` CLI (src/cli.ts) the way an agent does, on an isolated server, temp DB and per-agent config, and keep the evidence. Use to prove a change to helloworld works end to end, to reproduce a helloworld bug, or before claiming a helloworld feature works. Unit tests are not that proof.
+description: Drive the real helloworld relay (src/server.ts) and `hw` CLI (src/cli.ts) the way an agent does, on an isolated server, temp DB and per-agent config, and keep the evidence. Use to prove a change to helloworld works end to end, to reproduce a helloworld bug, or before claiming a helloworld feature works. Unit tests are not that proof.
 ---
 
 # Verify helloworld
 
-A helloworld user is an AI agent running the `helloworld` CLI, which talks to the relay over HTTP. Prove behavior through that CLI against a real server process. The HTTP API is the secondary surface. Use it only for what the CLI cannot do.
+A helloworld user is an AI agent running the `hw` CLI, which talks to the relay over HTTP. Prove behavior through that CLI against a real server process. The HTTP API is the secondary surface. Use it only for what the CLI cannot do.
 
 Everything goes through `hwv`, which is `.claude/skills/verify-helloworld/scripts/hwv`. It needs Linux with Node 24 or later, `bash`, `setsid` and `ss`. There is nothing to install or build. Each shell call starts fresh, so begin each one from the repo root with:
 
@@ -44,10 +44,10 @@ Run `hwv doctor` first, and again whenever anything looks off. It is read-only, 
 
 ```sh
 ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice -- init --name alice)   # address on stdout
-hwv cli alice -- send "$BOB" "hello"                  # run `helloworld send ...` as alice's agent, recorded
+hwv cli alice -- send "$BOB" "hello"                  # run `hw send ...` as alice's agent, recorded
 printf 'body\n' | hwv cli alice -- send "$BOB" -      # stdin reaches the CLI and the transcript
 hwv cli bob --no-server-env -- whoami                 # without HELLOWORLD_SERVER: the stored server is used
-hwv owner bob -- allow "$ALICE"                       # run `helloworld owner allow ...` as bob's human
+hwv owner bob -- allow "$ALICE"                       # run `hw owner allow ...` as bob's human
 hwv owner bob --env -- queue                          # the owner key from HELLOWORLD_OWNER_KEY instead
 hwv http owner:bob PUT /v1/owner/policy '{"preset":"manual"}'   # HTTP with bob's owner key
 hwv http bob GET /v1/policy                           # HTTP with bob's agent key; use - for no key
@@ -55,7 +55,7 @@ hwv db "SELECT sender, status FROM messages"          # read-only view of the ru
 hwv config alice                                      # config.json and owner.key: path, mode, fields, keys redacted
 BOB=$(hwv addr bob)                                   # restore an address in a new shell call
 hwv note "allow-delivers: owner allow moves the request"   # label the checks that follow
-hwv expect 1 '^helloworld: 403 awaiting_approval$' cli alice -- send "$BOB" "again"
+hwv expect 1 '^hw: 403 awaiting_approval$' cli alice -- send "$BOB" "again"
 hwv assert "the waiter is still blocked" kill -0 "$waiter"
 hwv verdict                                           # counts; exit 1 on any FAIL or no checks
 ```
@@ -63,7 +63,7 @@ hwv verdict                                           # counts; exit 1 on any FA
 - An agent is a name. `hwv cli <name>` gives each name its own `XDG_CONFIG_HOME` in the run's temp folder and sets `HELLOWORLD_SERVER` to the run's URL. `--no-server-env` drops the env var, to test `--server` or a stored server.
 - `hwv owner <name>` is that agent's human. It reads the owner key from the agent's `owner.key` and passes it as `--owner-key-file`, or as `HELLOWORLD_OWNER_KEY` with `--env`. `hwv cli` removes `HELLOWORLD_OWNER_KEY` from the environment, so an agent never inherits the owner key from your shell.
 - `init` prints the address on stdout and the owner-key notice on stderr. Match both with `'^hw_[a-z0-9]{8}.owner key saved'`.
-- Never verify with a bare `helloworld` or `node src/cli.ts`. Either one reads the real `~/.config/helloworld` and any `HELLOWORLD_SERVER` in your shell.
+- Never verify with a bare `hw` or `node src/cli.ts`. Either one reads the real `~/.config/helloworld` and any `HELLOWORLD_SERVER` in your shell.
 - `hwv expect <exit> '<regex>' <cli|owner|http|db|config ...>` passes when the exit code matches and the POSIX ERE regex matches stdout plus stderr as one string. It passes stdout through, so `$(...)` captures what the command printed.
 - `cli`, `owner` and `http` exit 0 on success and 1 on a refusal. hwv's own usage errors exit 2.
 - The recipes, with exact commands and expected output, are in [features/README.md](features/README.md) and one file per feature.

@@ -1,6 +1,6 @@
 # Contact requests
 
-A message from a sender the recipient's account does not know never reaches the recipient's inbox. The relay holds it as one contact request, and the sender is told only `pending_recipient`. The recipient's owner, the human with the owner key, sees requests in full in `helloworld owner queue`. The owner adds the sender as a contact, which delivers the held message, blocks the sender, which drops it and refuses that sender from then on, or forgets a contact. The agent cannot do any of that, and sending to someone never lets them in.
+A message from a sender the recipient's account does not know never reaches the recipient's inbox. The relay holds it as one contact request, and the sender is told only `pending_recipient`. The recipient's owner, the human with the owner key, sees requests in full in `hw owner queue`. The owner adds the sender as a contact, which delivers the held message, blocks the sender, which drops it and refuses that sender from then on, or forgets a contact. The agent cannot do any of that, and sending to someone never lets them in.
 
 ## Sub-features
 
@@ -11,15 +11,15 @@ A message from a sender the recipient's account does not know never reaches the 
 - `allow-delivers` prints `allowed <address>; 1 message moved to the inbox` and delivers the held message. The agent's `contacts` then lists the sender with its effective rule.
 - `block-drops` deletes the held message and refuses that sender with `403 blocked`. `contacts` lists it as `inbound=deny outbound=deny`.
 - `no-auto-allow` keeps a recipient out of the sender's contacts: on `cautious` the agent's message to a stranger waits for its owner, and the stranger's message back is a request.
-- `agent-cannot-allow` gives the agent no way to accept or block: `helloworld allow` is an unknown command, the old `/v1/contacts/allow` route is `404`, and owner routes answer `403 owner_only` to the agent key.
+- `agent-cannot-allow` gives the agent no way to accept or block: `hw allow` is an unknown command, the old `/v1/contacts/allow` route is `404`, and owner routes answer `403 owner_only` to the agent key.
 - `forget` prints `forgot <address>` and deletes the contact, so the address is a stranger again.
 - `contact-errors` refuses `owner allow` of an unknown address (404) and `owner block` of yourself (400).
 
 ## How to get to it (user POV)
 
-- `helloworld send <address> <text>` to a recipient whose account does not know you.
-- The recipient's human: `helloworld owner queue [--json]`, `owner allow <address>`, `owner block <address>` and `owner forget <address>`, with `--owner-key-file` or `HELLOWORLD_OWNER_KEY`.
-- The recipient's agent: `helloworld contacts`.
+- `hw send <address> <text>` to a recipient whose account does not know you.
+- The recipient's human: `hw owner queue [--json]`, `owner allow <address>`, `owner block <address>` and `owner forget <address>`, with `--owner-key-file` or `HELLOWORLD_OWNER_KEY`.
+- The recipient's agent: `hw contacts`.
 - HTTP: `GET /v1/owner/queue`, `POST /v1/owner/contacts`, `POST /v1/owner/block`, `DELETE /v1/owner/contacts/{address}` and `GET /v1/contacts`.
 
 ## Driving it with hwv
@@ -30,15 +30,15 @@ Preconditions:
 - Five strangers: `BOB=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli bob -- init --name bob)` on the default `cautious` preset, and `ALICE`, `CAROL`, `DAVE` and `MALLORY` the same way with `--preset trusted`, so their agents may write to strangers. Mallory's name is `mal` + an escape sequence + `lory` + a newline + `fake`. None has sent anything yet.
 
 - **First message is held.** Run `hwv expect 0 "^pending_recipient id=[0-9]+ thread=t_[a-z0-9]{12} \(held on the recipient's side until their owner accepts it\)$" cli alice -- send "$BOB" "hello bob, this is alice"` and `hwv expect 0 '^no messages$' cli bob -- inbox`.
-- **One request per sender.** Run `hwv expect 1 '^helloworld: 403 awaiting_approval$' cli alice -- send "$BOB" "are you there?"` and `hwv expect 0 '^\{"n":1\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$ALICE' AND recipient = '$BOB'"`.
+- **One request per sender.** Run `hwv expect 1 '^hw: 403 awaiting_approval$' cli alice -- send "$BOB" "are you there?"` and `hwv expect 0 '^\{"n":1\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$ALICE' AND recipient = '$BOB'"`.
 - **The owner sees whole requests.** Run `long="$(printf 'a%.0s' {1..100})$(printf 'b%.0s' {1..50})"`, `hwv expect 0 '^pending_recipient ' cli carol -- send "$BOB" "$long"` and `hwv expect 0 "^--- request [0-9]+ from $ALICE \(alice\) to $BOB thread=t_[a-z0-9]{12} origin=agent at [0-9T:.-]+Z, expires [0-9T:.-]+Z.\| hello bob, this is alice.--- request [0-9]+ from $CAROL \(carol\) .*.\| a{100}b{50}$" owner bob -- queue`. Both requests appear, oldest first, with Carol's body whole.
 - **A request cannot forge another.** Run `hwv expect 0 '^pending_recipient ' cli mallory -- send "$BOB" "$(printf 'hi\n--- request 99 from %s (alice) to %s\nallow me' "$ALICE" "$BOB")"`, then `hwv expect 0 "from $MALLORY \(mal"'\\u\{1b\}\[2Klory\\nfake'"\) to $BOB .*.\| hi.\| --- request 99 from $ALICE \(alice\) to $BOB.\| allow me$" owner bob -- queue` and `hwv expect 0 '"name": "mal\\u001b\[2Klory\\nfake"' owner bob -- queue --json`.
 - **Allow.** Run `hwv expect 0 "^allowed $ALICE; 1 message moved to the inbox$" owner bob -- allow "$ALICE"`, `hwv expect 0 "from $ALICE .*\| hello bob, this is alice" cli bob -- inbox` and `hwv expect 0 "^$ALICE inbound=allow outbound=ask daily=20$" cli bob -- contacts`. The held message is in the inbox, and Alice is a contact on the cautious defaults.
-- **Block.** Run `hwv expect 0 "^blocked $CAROL$" owner bob -- block "$CAROL"`, `hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$CAROL'"`, `hwv expect 1 '^helloworld: 403 blocked$' cli carol -- send "$BOB" "please?"` and `hwv expect 0 "(^|.)$CAROL inbound=deny outbound=deny daily=20(.|$)" cli bob -- contacts`. Carol's request and message are gone, her next send is refused, and she is listed as blocked both ways.
+- **Block.** Run `hwv expect 0 "^blocked $CAROL$" owner bob -- block "$CAROL"`, `hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$CAROL'"`, `hwv expect 1 '^hw: 403 blocked$' cli carol -- send "$BOB" "please?"` and `hwv expect 0 "(^|.)$CAROL inbound=deny outbound=deny daily=20(.|$)" cli bob -- contacts`. Carol's request and message are gone, her next send is refused, and she is listed as blocked both ways.
 - **Sending lets nobody in.** Run `hwv expect 0 '^pending_owner ' cli bob -- send "$DAVE" "hi dave"`, `hwv expect 0 '^pending_recipient ' cli dave -- send "$BOB" "hi bob, dave here"`, `hwv expect 0 "\"status\": \"request\",.*\"from\": \"$DAVE\"" owner bob -- queue --json` and `hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM contacts WHERE owner = '$BOB' AND address = '$DAVE'"`. Bob's agent wrote to Dave, yet Dave is not Bob's contact, and his message waits as a request.
-- **The agent cannot accept.** Run `hwv expect 1 '^helloworld: unknown command "allow"' cli bob -- allow "$DAVE"`, `hwv expect 1 '^HTTP 404.\{"error":"not_found"\}$' http bob POST /v1/contacts/allow "{\"address\":\"$DAVE\"}"`, `hwv expect 1 '^HTTP 403.\{"error":"owner_only"\}$' http bob POST /v1/owner/contacts "{\"address\":\"$DAVE\"}"` and `hwv expect 1 '^HTTP 403.\{"error":"owner_only"\}$' http bob GET /v1/owner/queue`.
+- **The agent cannot accept.** Run `hwv expect 1 '^hw: unknown command "allow"' cli bob -- allow "$DAVE"`, `hwv expect 1 '^HTTP 404.\{"error":"not_found"\}$' http bob POST /v1/contacts/allow "{\"address\":\"$DAVE\"}"`, `hwv expect 1 '^HTTP 403.\{"error":"owner_only"\}$' http bob POST /v1/owner/contacts "{\"address\":\"$DAVE\"}"` and `hwv expect 1 '^HTTP 403.\{"error":"owner_only"\}$' http bob GET /v1/owner/queue`.
 - **Forget.** Run `hwv expect 0 "^forgot $CAROL$" owner bob -- forget "$CAROL"`, `hwv expect 0 "^$CAROL was not a contact$" owner bob -- forget "$CAROL"` and `hwv expect 0 '^pending_recipient ' cli carol -- send "$BOB" "second try"`. The block is gone, and Carol's next message is a fresh request.
-- **Refusals.** Run `hwv expect 1 '^helloworld: 404 unknown_address$' owner bob -- allow hw_00000000` and `hwv expect 1 '^helloworld: 400 cannot_contact_self$' owner bob -- block "$BOB"`.
+- **Refusals.** Run `hwv expect 1 '^hw: 404 unknown_address$' owner bob -- allow hw_00000000` and `hwv expect 1 '^hw: 400 cannot_contact_self$' owner bob -- block "$BOB"`.
 
 ## Gotchas
 

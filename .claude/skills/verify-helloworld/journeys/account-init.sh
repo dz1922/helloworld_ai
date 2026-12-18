@@ -38,23 +38,23 @@ CAROL=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli carol -- init --name 
 hwv expect 0 "server $URL.address $CAROL" config carol
 
 hwv note "not-initialized: commands before init fail and name the missing config"
-hwv expect 1 'not initialized: run "helloworld init" \(no config at .*/agents/dave/helloworld/config\.json\)' cli dave -- whoami
+hwv expect 1 'not initialized: run "hw init" \(no config at .*/agents/dave/helloworld/config\.json\)' cli dave -- whoami
 
 hwv note "init-unreachable: no server, no account, no files"
-hwv expect 1 "^helloworld: cannot reach http://127\.0\.0\.1:$CLOSED: ECONNREFUSED$" cli dave --no-server-env -- init --server "http://127.0.0.1:$CLOSED"
+hwv expect 1 "^hw: cannot reach http://127\.0\.0\.1:$CLOSED: ECONNREFUSED$" cli dave --no-server-env -- init --server "http://127.0.0.1:$CLOSED"
 hwv expect 0 'no config file.no owner.key' config dave
 
 hwv note "init-refusals: a long name and an unknown preset are refused and nothing is saved"
-hwv expect 1 '^helloworld: 400 bad_name$' cli erin -- init --name "$(printf 'n%.0s' {1..65})"
-hwv expect 1 '^helloworld: 400 bad_preset$' cli erin -- init --preset open
+hwv expect 1 '^hw: 400 bad_name$' cli erin -- init --name "$(printf 'n%.0s' {1..65})"
+hwv expect 1 '^hw: 400 bad_preset$' cli erin -- init --preset open
 hwv expect 0 'no config file.no owner.key' config erin
 hwv expect 0 '^\{"n":3\}$' db "SELECT count(*) AS n FROM accounts"
 
 hwv note "config-unreadable: a config that does not parse says so, for init too"
 hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli fay -- init > /dev/null
 echo '{' > "$(hwv config fay | sed -n 's/^path //p')"
-hwv expect 1 "^helloworld: cannot read config at .*/agents/fay/helloworld/config\.json: " cli fay -- whoami
-hwv expect 1 "^helloworld: cannot read config at .*/agents/fay/helloworld/config\.json: " cli fay -- init
+hwv expect 1 "^hw: cannot read config at .*/agents/fay/helloworld/config\.json: " cli fay -- whoami
+hwv expect 1 "^hw: cannot read config at .*/agents/fay/helloworld/config\.json: " cli fay -- init
 
 hwv note "key-required: the HTTP API refuses a call without a key"
 hwv expect 1 '^HTTP 401.\{"error":"unauthorized"\}$' http - GET /v1/me

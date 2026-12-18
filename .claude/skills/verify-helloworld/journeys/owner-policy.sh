@@ -16,8 +16,8 @@ hwv expect 0 "^allowed $BOB$" owner alice -- allow "$BOB"
 hwv expect 0 "^allowed $ALICE$" owner bob -- allow "$ALICE"
 
 hwv note "owner-key-required: no key, an unreadable key file, the env var, and each key on the other's routes"
-hwv expect 1 '^helloworld: owner commands need the owner key: set HELLOWORLD_OWNER_KEY or pass --owner-key-file <path>$' cli alice -- owner queue
-hwv expect 1 '^helloworld: cannot read owner key file /nonexistent/owner\.key: ENOENT$' cli alice -- owner queue --owner-key-file /nonexistent/owner.key
+hwv expect 1 '^hw: owner commands need the owner key: set HELLOWORLD_OWNER_KEY or pass --owner-key-file <path>$' cli alice -- owner queue
+hwv expect 1 '^hw: cannot read owner key file /nonexistent/owner\.key: ENOENT$' cli alice -- owner queue --owner-key-file /nonexistent/owner.key
 hwv expect 0 '^nothing waiting for you$' owner alice --env -- queue
 hwv expect 1 '^HTTP 403.\{"error":"owner_only"\}$' http alice PUT /v1/owner/policy '{"preset":"trusted"}'
 hwv expect 1 '^HTTP 403.\{"error":"agent_only"\}$' http owner:alice POST /v1/messages "{\"to\":\"$BOB\",\"body\":\"x\"}"
@@ -26,23 +26,23 @@ hwv expect 0 '^preset: cautious' cli alice -- policy
 hwv note "presets: the owner switches presets and the agent sees each"
 hwv expect 0 '^preset: manual.contacts: inbound=ask outbound=ask daily=20.strangers: inbound=ask outbound=ask$' owner alice -- policy manual
 hwv expect 0 '^preset: manual' cli alice -- policy
-hwv expect 1 '^helloworld: 400 bad_policy$' owner alice -- policy open
+hwv expect 1 '^hw: 400 bad_policy$' owner alice -- policy open
 hwv expect 0 '^preset: cautious' owner alice -- policy cautious
 
 hwv note "custom-policy + strangers-deny (HTTP only): a custom policy that refuses strangers"
 hwv expect 0 '^HTTP 200.\{"preset":null,' http owner:bob PUT /v1/owner/policy '{"contacts":{"inbound":"allow","outbound":"allow","daily":100},"strangers":{"inbound":"deny","outbound":"allow"}}'
 hwv expect 0 '^preset: \(custom\).contacts: inbound=allow outbound=allow daily=100.strangers: inbound=deny outbound=allow$' cli bob -- policy
-hwv expect 1 '^helloworld: 403 not_accepting$' cli carol -- send "$BOB" "hi bob"
+hwv expect 1 '^hw: 403 not_accepting$' cli carol -- send "$BOB" "hi bob"
 hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$CAROL'"
 
 hwv note "contact-rule: per-contact overrides, and their validation"
-hwv expect 1 '^helloworld: --daily takes a whole number$' owner alice -- allow "$BOB" --daily x
-hwv expect 1 '^helloworld: 400 bad_contact$' owner alice -- allow "$BOB" --inbound maybe
+hwv expect 1 '^hw: --daily takes a whole number$' owner alice -- allow "$BOB" --daily x
+hwv expect 1 '^hw: 400 bad_contact$' owner alice -- allow "$BOB" --inbound maybe
 hwv expect 0 "^allowed $BOB$" owner alice -- allow "$BOB" --outbound deny
 hwv expect 0 "^$BOB inbound=allow outbound=deny daily=20$" cli alice -- contacts
 
 hwv note "outbound-deny: the agent cannot write to a contact its owner denied, and nothing is stored"
-hwv expect 1 '^helloworld: 403 outbound_denied$' cli alice -- send "$BOB" "hi"
+hwv expect 1 '^hw: 403 outbound_denied$' cli alice -- send "$BOB" "hi"
 hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$ALICE'"
 
 hwv note "owner-send: the owner's message skips its own side's ask and arrives as origin owner"

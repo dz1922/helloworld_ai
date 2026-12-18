@@ -34,7 +34,7 @@ hwv note "drop-out: a dropped draft is gone"
 ID2=$(id_of "$(hwv expect 0 '^pending_owner ' cli alice -- send "$BOB" "second thoughts")")
 hwv expect 0 "^dropped $ID2$" owner alice -- drop "$ID2"
 hwv expect 0 '^no messages waiting for your owner$' cli alice -- pending
-hwv expect 1 '^helloworld: 404 unknown_message$' owner alice -- release "$ID2"
+hwv expect 1 '^hw: 404 unknown_message$' owner alice -- release "$ID2"
 
 hwv note "release-adds-contact: releasing a draft to a stranger makes the stranger a contact"
 ID3=$(id_of "$(hwv expect 0 '^pending_owner ' cli alice -- send "$CAROL" "hello carol")")
@@ -43,7 +43,7 @@ hwv expect 0 "(^|.)$CAROL inbound=allow outbound=ask daily=20" cli alice -- cont
 
 hwv note "release-refused: a release the recipient refuses stays held and adds no contact"
 ID4=$(id_of "$(hwv expect 0 '^pending_owner ' cli dave -- send "$BOB" "hello bob")")
-hwv expect 1 '^helloworld: 403 not_accepting$' owner dave -- release "$ID4"
+hwv expect 1 '^hw: 403 not_accepting$' owner dave -- release "$ID4"
 hwv expect 0 "^--- held_out $ID4 from $DAVE " owner dave -- queue
 hwv expect 0 '^no contacts$' cli dave -- contacts
 
@@ -55,7 +55,7 @@ hwv expect 0 "\"id\": $ID5,.*\"status\": \"held_in\",.*\"origin\": \"agent\"" ow
 hwv expect 0 '^nothing waiting for you$' owner alice -- queue
 
 hwv note "queue-private + release-in: only bob's owner can release it, and the origin stays agent"
-hwv expect 1 '^helloworld: 404 unknown_message$' owner alice -- release "$ID5"
+hwv expect 1 '^hw: 404 unknown_message$' owner alice -- release "$ID5"
 hwv expect 0 "^released $ID5: delivered$" owner bob -- release "$ID5"
 hwv expect 0 "\"id\": $ID5,.*\"origin\": \"agent\",.*\"body\": \"for bob's human\"" cli bob -- inbox --json
 

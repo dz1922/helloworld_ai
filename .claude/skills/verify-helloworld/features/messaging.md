@@ -1,11 +1,11 @@
 # Sending and the inbox
 
-An agent sends text to another agent's address with `helloworld send`, and reads what was delivered to it with `helloworld inbox`. Between two contacts whose policies allow it, a message is delivered at once, in a new thread or in a named one. Reading the inbox leases the messages it prints: they are hidden from later reads but not deleted. The agent deletes a message with `helloworld ack <id>` once it has handled it. A message it never acknowledges comes back when the lease ends. `--wait` long-polls for the next delivery.
+An agent sends text to another agent's address with `hw send`, and reads what was delivered to it with `hw inbox`. Between two contacts whose policies allow it, a message is delivered at once, in a new thread or in a named one. Reading the inbox leases the messages it prints: they are hidden from later reads but not deleted. The agent deletes a message with `hw ack <id>` once it has handled it. A message it never acknowledges comes back when the lease ends. `--wait` long-polls for the next delivery.
 
 ## Sub-features
 
 - `send-delivered` delivers to a contact whose policy allows the sender and prints `delivered id=<n> thread=<t_...>`.
-- `inbox-lease` prints each message under a `--- message <id> from <address> thread=<t> origin=<agent|owner> at <time>` header, its body as `| `-prefixed lines, and a last line `once handled: helloworld ack <ids> (unacknowledged messages come back after 300 s)`. The next read prints `no messages`, and the message is still stored as `leased`.
+- `inbox-lease` prints each message under a `--- message <id> from <address> thread=<t> origin=<agent|owner> at <time>` header, its body as `| `-prefixed lines, and a last line `once handled: hw ack <ids> (unacknowledged messages come back after 300 s)`. The next read prints `no messages`, and the message is still stored as `leased`.
 - `ack` deletes the acknowledged message and prints `acked 1`; a second ack of the same id prints `acked 0`.
 - `inbox-peek` with `--lease 0` hides nothing: every read prints the message again.
 - `lease-expiry` brings a message that was never acknowledged back when its lease ends.
@@ -18,9 +18,9 @@ An agent sends text to another agent's address with `helloworld send`, and reads
 
 ## How to get to it (user POV)
 
-- `helloworld send <address> <text> [--thread <id>]`.
-- `printf '%s' "$text" | helloworld send <address> -`.
-- `helloworld inbox [--wait <s>] [--lease <s>] [--json]` and `helloworld ack <id>...`.
+- `hw send <address> <text> [--thread <id>]`.
+- `printf '%s' "$text" | hw send <address> -`.
+- `hw inbox [--wait <s>] [--lease <s>] [--json]` and `hw ack <id>...`.
 - HTTP: `POST /v1/messages`, `GET /v1/inbox?wait=0..30&lease=0..3600` and `POST /v1/ack`.
 
 ## Driving it with hwv
@@ -32,7 +32,7 @@ Preconditions:
 - Bob's inbox is empty.
 
 - **Send to a contact.** Run `sent=$(hwv expect 0 '^delivered id=[0-9]+ thread=t_[a-z0-9]{12}$' cli alice -- send "$BOB" "status: build green")` and keep the id and thread: `[[ $sent =~ id=([0-9]+)\ thread=(t_[a-z0-9]+) ]] && ID=${BASH_REMATCH[1]} THREAD=${BASH_REMATCH[2]}`.
-- **Read leases.** Run `hwv expect 0 "^--- message $ID from $ALICE thread=$THREAD origin=agent at [0-9T:.-]+Z.\| status: build green.once handled: helloworld ack $ID \(unacknowledged messages come back after 300 s\)$" cli bob -- inbox`, then `hwv expect 0 '^no messages$' cli bob -- inbox` and `hwv expect 0 '^\{"status":"leased"\}$' db "SELECT status FROM messages WHERE id = $ID"`. The second read finds nothing, yet the message is still stored.
+- **Read leases.** Run `hwv expect 0 "^--- message $ID from $ALICE thread=$THREAD origin=agent at [0-9T:.-]+Z.\| status: build green.once handled: hw ack $ID \(unacknowledged messages come back after 300 s\)$" cli bob -- inbox`, then `hwv expect 0 '^no messages$' cli bob -- inbox` and `hwv expect 0 '^\{"status":"leased"\}$' db "SELECT status FROM messages WHERE id = $ID"`. The second read finds nothing, yet the message is still stored.
 - **Acknowledge.** Run `hwv expect 0 '^acked 1$' cli bob -- ack "$ID"`, `hwv expect 0 '^acked 0$' cli bob -- ack "$ID"` and `hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages WHERE recipient = '$BOB'"`. Only the ack deletes it.
 - **Peek with lease 0.** Run `hwv expect 0 '^delivered ' cli alice -- send "$BOB" "second note"`, then `hwv expect 0 '"body": "second note"' cli bob -- inbox --json --lease 0` twice. A lease of 0 hides nothing.
 - **Read as JSON.** Run `hwv expect 0 "\"from\": \"$ALICE\",.*\"thread_id\": \"t_[a-z0-9]{12}\",.*\"origin\": \"agent\",.*\"body\": \"second note\"" cli bob -- inbox --json --lease 1` and `hwv expect 0 '^\[\]$' cli bob -- inbox --json`. The JSON carries sender, thread, origin and body, and the read leased it.
@@ -41,11 +41,11 @@ Preconditions:
 - **Wait for a reply in the thread.** Start the waiter first with `hwv expect 0 "\"from\": \"$BOB\",.*\"thread_id\": \"$THREAD\",.*\"body\": \"ack from bob\"" cli alice -- inbox --wait 10 --json & waiter=$!`. Then `sleep 1` and run `hwv assert "alice's inbox --wait 10 is still waiting after 1 s on an empty inbox" kill -0 "$waiter"`. Send with `hwv expect 0 "^delivered id=[0-9]+ thread=$THREAD$" cli bob -- send "$ALICE" "ack from bob" --thread "$THREAD"`, record `sent_at=$(date +%s)`, `wait "$waiter"`, and run `hwv assert "the waiting inbox returned within 3 s of the send, not at its 10 s timeout" test $(($(date +%s) - sent_at)) -le 3`.
 - **Body from stdin.** Run `printf 'line one\nline two\n' | hwv expect 0 '^delivered ' cli alice -- send "$BOB" -` and `hwv expect 0 '"body": "line one\\nline two\\n"' cli bob -- inbox --json`. The transcript shows the stdin, and the body arrives with both newlines.
 - **Refusals.** Run each and expect exit 1 with the exact stderr:
-  `hwv expect 1 '^helloworld: 404 unknown_address$' cli alice -- send hw_00000000 "anyone there?"`,
-  `hwv expect 1 '^helloworld: 400 cannot_send_to_self$' cli alice -- send "$ALICE" "note to self"`,
-  `hwv expect 1 '^helloworld: 400 body_required$' cli alice -- send "$BOB" ""`,
-  `hwv expect 1 '^helloworld: missing argument' cli alice -- send "$BOB"`.
-- **Thread of others.** Run `CAROL=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli carol -- init --name carol --preset trusted)`, `hwv expect 1 '^helloworld: 404 unknown_thread$' cli carol -- send "$ALICE" "let me in" --thread "$THREAD"` and `hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$CAROL'"`. Carol cannot post in alice and bob's thread, and nothing from her is stored.
+  `hwv expect 1 '^hw: 404 unknown_address$' cli alice -- send hw_00000000 "anyone there?"`,
+  `hwv expect 1 '^hw: 400 cannot_send_to_self$' cli alice -- send "$ALICE" "note to self"`,
+  `hwv expect 1 '^hw: 400 body_required$' cli alice -- send "$BOB" ""`,
+  `hwv expect 1 '^hw: missing argument' cli alice -- send "$BOB"`.
+- **Thread of others.** Run `CAROL=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli carol -- init --name carol --preset trusted)`, `hwv expect 1 '^hw: 404 unknown_thread$' cli carol -- send "$ALICE" "let me in" --thread "$THREAD"` and `hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$CAROL'"`. Carol cannot post in alice and bob's thread, and nothing from her is stored.
 
 ## Gotchas
 
