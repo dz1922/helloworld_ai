@@ -232,8 +232,8 @@ cmd_doctor() {
 
   if api - GET /health 2>/dev/null | grep -qx '{"ok":true}'; then ok "GET $URL/health -> {\"ok\":true}"; else no "GET $URL/health failed"; fi
 
-  if [ -f "$DB" ] && [ "$(query "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('accounts','keys','contacts','threads','messages','daily','sent_daily')" 2>/dev/null)" = '{"n":7}' ]; then
-    ok "database $DB has its 7 tables"
+  if [ -f "$DB" ] && [ "$(query "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('accounts','keys','contacts','threads','messages','daily','sent_daily','secrets','ledger')" 2>/dev/null)" = '{"n":9}' ]; then
+    ok "database $DB has its 9 tables"
   else
     no "database $DB is missing or has no schema"
   fi

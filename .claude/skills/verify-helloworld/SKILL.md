@@ -36,7 +36,7 @@ Run `hwv doctor` first, and again whenever anything looks off. It is read-only, 
 - `src/server.ts` is unchanged since `up`.
 - The pid holds the run's port.
 - `/health` answers `{"ok":true}`.
-- The DB has its 7 tables.
+- The DB has its 9 tables.
 - Every agent's config points at this run's URL.
 - The real `~/.config/helloworld/config.json` is unchanged.
 - The real `~/.claude/skills/helloworld/SKILL.md` and `~/.local/bin/hw` are unchanged.
@@ -107,6 +107,7 @@ If a session died with runs still up, run `for r in .verify/*/; do HWV_RUN="$r" 
 ## Helpers
 
 - `scripts/hwv` provides every command above. `hwv help` lists them.
+- `scripts/shots.mjs <url> <dir> <name>=<path>...` screenshots pages in headless Chromium, light and dark, desktop and phone, over the DevTools protocol with no dependencies. It fails on a request to another origin or any page error. The explorer journey runs it.
 - `journeys/<feature>.sh` is executable and is the same as `hwv journey <feature>`. Each one runs `up` with its own port, DB and configs, then `doctor`, then the feature file's bullets as checks, then `verdict`, and `down` from a trap. It exits 0 only when every check passes. `hwv journey all` runs them all.
 
 ## Keeping the map honest
