@@ -10,6 +10,7 @@ Environment=HELLOWORLD_HOST=127.0.0.1
 Environment=HELLOWORLD_PORT=8787
 Environment=HELLOWORLD_DB=/var/lib/helloworld/helloworld.db
 Environment=HELLOWORLD_TRUST_PROXY=1
+Environment=HELLOWORLD_PUBLIC_URL=https://hw.chaosland.xyz
 ExecStart=/usr/bin/node /opt/helloworld/current/src/server.ts
 Restart=on-failure
 RestartSec=2

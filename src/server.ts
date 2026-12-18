@@ -2,6 +2,8 @@
 // messages held for an owner, and inboxes, over plain HTTP + SQLite.
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import {
   PRESETS,
@@ -26,6 +28,7 @@ export type Config = {
   holdDays: number; // days a request or held message waits for an owner before it is deleted
   accountsPerHour: number; // account creations per client IP per hour
   trustProxy: boolean; // a loopback peer is a proxy, and its CF-Connecting-IP or X-Forwarded-For names the client
+  publicUrl?: string; // the URL install.sh downloads from; by default the one it was fetched at
 };
 
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
@@ -39,6 +42,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
     holdDays: num('HELLOWORLD_HOLD_DAYS', 7),
     accountsPerHour: num('HELLOWORLD_ACCOUNTS_PER_HOUR', 10),
     trustProxy: ['1', 'true'].includes(env.HELLOWORLD_TRUST_PROXY ?? ''),
+    publicUrl: env.HELLOWORLD_PUBLIC_URL || undefined,
   };
 }
 
@@ -102,15 +106,66 @@ const randomId = (prefix: string, length: number) => {
 
 const LOOPBACK = /^(127\.|::1$|::ffff:127\.)/;
 
+const viaProxy = (req: http.IncomingMessage, trustProxy: boolean) =>
+  trustProxy && LOOPBACK.test(req.socket.remoteAddress ?? '');
+const firstHeader = (req: http.IncomingMessage, name: string) => String(req.headers[name] ?? '').split(',')[0].trim();
+
 // The client's IP: the socket peer, unless that is a trusted proxy on this host.
 function clientIp(req: http.IncomingMessage, trustProxy: boolean): string {
   const peer = req.socket.remoteAddress ?? '';
-  if (!trustProxy || !LOOPBACK.test(peer)) return peer;
-  const first = (name: string) => String(req.headers[name] ?? '').split(',')[0].trim();
-  return first('cf-connecting-ip') || first('x-forwarded-for') || peer;
+  if (!viaProxy(req, trustProxy)) return peer;
+  return firstHeader(req, 'cf-connecting-ip') || firstHeader(req, 'x-forwarded-for') || peer;
+}
+
+// Both go into install.sh between single quotes, so neither may hold a quote, a space or a `$`.
+const HOST = /^([a-z0-9-]+(\.[a-z0-9-]+)*|\[[0-9a-f:.]+\])(:\d{1,5})?$/i;
+const PUBLIC_URL = /^https?:\/\/[\w.~:\[\]\/%-]+$/;
+
+// The URL this request reached the relay at: http, or the scheme a trusted proxy names, and the Host header.
+function requestUrl(req: http.IncomingMessage, trustProxy: boolean): string {
+  const host = req.headers.host ?? '';
+  if (!HOST.test(host)) throw new HttpError(400, 'bad_host');
+  const https = viaProxy(req, trustProxy) && firstHeader(req, 'x-forwarded-proto') === 'https';
+  return `${https ? 'https' : 'http'}://${host}`;
+}
+
+// src/cli.ts as plain JavaScript in CommonJS: Node 20 runs an extensionless file without a package.json as CommonJS,
+// and only from 20.19 and 22.12 would it detect ES module syntax instead.
+function cliScript(): string {
+  const ts = fs.readFileSync(new URL('cli.ts', import.meta.url), 'utf8');
+  const emitWarning = process.emitWarning;
+  process.emitWarning = ((warning: string | Error, ...rest: any[]) => {
+    if (!String(warning).startsWith('stripTypeScriptTypes is an experimental feature')) {
+      emitWarning.call(process, warning, ...rest);
+    }
+  }) as typeof process.emitWarning;
+  let js: string;
+  try {
+    js = stripTypeScriptTypes(ts);
+  } finally {
+    process.emitWarning = emitWarning;
+  }
+  js = js.replace(/^import (\w+|\{[\w\s,]+\}) from ('node:\w+');$/gm, 'const $1 = require($2);');
+  if (/^\s*(import|export)\b/m.test(js)) throw new Error('src/cli.ts may only import node: built-ins, and export nothing');
+  return js;
 }
 
 export function createRelay(config: Config): http.Server {
+  if (config.publicUrl !== undefined && !PUBLIC_URL.test(config.publicUrl)) {
+    throw new Error(`HELLOWORLD_PUBLIC_URL must be an http(s) URL with no quotes, spaces or $: ${config.publicUrl}`);
+  }
+  // What `curl <relay>/install.sh | sh` fetches: the script, which names where it came from, the CLI and the skill.
+  const read = (file: string) => fs.readFileSync(new URL(file, import.meta.url), 'utf8');
+  const installSh = read('install.sh');
+  const hwJs = cliScript();
+  const skillMd = read('../skills/helloworld/SKILL.md');
+  const pinned = config.publicUrl?.replace(/\/+$/, '');
+  const downloads = new Map<string, [type: string, body: (req: http.IncomingMessage) => string]>([
+    ['/install.sh', ['text/plain', (req) => installSh.replace('@BASE_URL@', () => pinned ?? requestUrl(req, config.trustProxy))]],
+    ['/hw.js', ['application/javascript', () => hwJs]],
+    ['/skill.md', ['text/plain', () => skillMd]],
+  ]);
+
   const db = new DatabaseSync(config.db);
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec(SCHEMA);
@@ -468,7 +523,15 @@ export function createRelay(config: Config): http.Server {
     let status = 200;
     let payload: unknown;
     try {
-      payload = await route(req, res, new URL(req.url ?? '/', 'http://relay'));
+      const url = new URL(req.url ?? '/', 'http://relay');
+      const download = req.method === 'GET' ? downloads.get(url.pathname) : undefined;
+      if (download) {
+        const [type, body] = download;
+        const text = body(req);
+        res.writeHead(200, { 'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-cache' });
+        return res.end(text);
+      }
+      payload = await route(req, res, url);
       status = res.statusCode;
     } catch (err) {
       if (err instanceof HttpError) {

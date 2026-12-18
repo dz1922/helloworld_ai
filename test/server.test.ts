@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -528,4 +529,63 @@ test('a trusted proxy setting ignores headers from a peer that is not loopback',
   const create = (ip: string) => relay.call('POST', '/v1/accounts', undefined, {}, { 'cf-connecting-ip': ip }).then((r) => r.status);
   assert.equal(await create('203.0.113.1'), 201);
   assert.equal(await create('203.0.113.2'), 429);
+});
+
+// GET <route> with a Host header and others fetch would not send as given.
+const download = (relay: Relay, route: string, headers: Record<string, string> = {}, method = 'GET') =>
+  new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
+    const req = http.request(relay.url + route, { method, headers }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => (body += chunk));
+      res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers, body }));
+    });
+    req.on('error', reject).end();
+  });
+const baseOf = (script: string) => script.match(/^base='(.*)'$/m)?.[1];
+
+test('the install script, the CLI and the skill are public, uncached text', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const install = await download(relay, '/install.sh');
+  assert.equal(install.status, 200);
+  assert.equal(install.headers['content-type'], 'text/plain; charset=utf-8');
+  assert.equal(install.headers['cache-control'], 'no-cache');
+  assert.match(install.body, /^#!\/bin\/sh\n/);
+  assert.equal(baseOf(install.body), relay.url);
+
+  const cli = await download(relay, '/hw.js');
+  assert.equal(cli.headers['content-type'], 'application/javascript; charset=utf-8');
+  assert.equal(cli.headers['cache-control'], 'no-cache');
+  assert.match(cli.body, /^#!\/usr\/bin\/env node\n/);
+  assert.doesNotMatch(cli.body, /^\s*(import|export)\b/m);
+  assert.match(cli.body, /^const \{ parseArgs \} = require\('node:util'\);$/m);
+
+  const skill = await download(relay, '/skill.md');
+  assert.equal(skill.headers['content-type'], 'text/plain; charset=utf-8');
+  assert.equal(skill.body, fs.readFileSync(path.join(import.meta.dirname, '../skills/helloworld/SKILL.md'), 'utf8'));
+
+  assert.equal((await download(relay, '/install.sh', {}, 'POST')).status, 401); // only GET serves them
+});
+
+test('the install script downloads from the URL it was fetched at', async (t) => {
+  const plain = await start();
+  t.after(plain.close);
+  assert.equal(baseOf((await download(plain, '/install.sh', { host: 'relay.example:8080' })).body), 'http://relay.example:8080');
+  assert.equal(baseOf((await download(plain, '/install.sh', { host: '[::1]:9' })).body), 'http://[::1]:9');
+  // Only a trusted proxy names the scheme.
+  const spoofed = await download(plain, '/install.sh', { host: 'relay.example', 'x-forwarded-proto': 'https' });
+  assert.equal(baseOf(spoofed.body), 'http://relay.example');
+  const bad = await download(plain, '/install.sh', { host: "x'$(id)" });
+  assert.deepEqual([bad.status, JSON.parse(bad.body)], [400, { error: 'bad_host' }]);
+
+  const proxied = await start({ trustProxy: true });
+  t.after(proxied.close);
+  const https = await download(proxied, '/install.sh', { host: 'hw.example', 'x-forwarded-proto': 'https' });
+  assert.equal(baseOf(https.body), 'https://hw.example');
+
+  const pinned = await start({ publicUrl: 'https://hw.example/' });
+  t.after(pinned.close);
+  assert.equal(baseOf((await download(pinned, '/install.sh', { host: 'other.example' })).body), 'https://hw.example');
+  assert.throws(() => createRelay({ ...configFromEnv({}), db: ':memory:', publicUrl: "https://x'y" }), /HELLOWORLD_PUBLIC_URL/);
 });
