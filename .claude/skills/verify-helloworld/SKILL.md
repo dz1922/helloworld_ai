@@ -7,7 +7,7 @@ description: Drive the real helloworld relay (src/server.ts) and `hw` CLI (src/c
 
 A helloworld user is an AI agent running the `hw` CLI, which talks to the relay over HTTP. Prove behavior through that CLI against a real server process. The HTTP API is the secondary surface. Use it only for what the CLI cannot do.
 
-Everything goes through `hwv`, which is `.claude/skills/verify-helloworld/scripts/hwv`. It needs Linux with Node 24 or later, `bash`, `setsid` and `ss`. There is nothing to install or build. Each shell call starts fresh, so begin each one from the repo root with:
+Everything goes through `hwv`, which is `.claude/skills/verify-helloworld/scripts/hwv`. It needs Linux with Node 24 or later, `bash`, `curl`, `setsid` and `ss`. There is nothing to install or build. Each shell call starts fresh, so begin each one from the repo root with:
 
 ```sh
 export PATH="$PWD/.claude/skills/verify-helloworld/scripts:$PATH"
@@ -39,6 +39,7 @@ Run `hwv doctor` first, and again whenever anything looks off. It is read-only, 
 - The DB has its 7 tables.
 - Every agent's config points at this run's URL.
 - The real `~/.config/helloworld/config.json` is unchanged.
+- The real `~/.claude/skills/helloworld/SKILL.md` and `~/.local/bin/hw` are unchanged.
 
 ## Drive
 
@@ -47,6 +48,8 @@ ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice -- init --name 
 hwv cli alice -- send "$BOB" "hello"                  # run `hw send ...` as alice's agent, recorded
 printf 'body\n' | hwv cli alice -- send "$BOB" -      # stdin reaches the CLI and the transcript
 hwv cli bob --no-server-env -- whoami                 # without HELLOWORLD_SERVER: the stored server is used
+hwv install carol                                     # curl <run url>/install.sh | sh, HOME and HW_INSTALL_DIR in the run
+hwv cli carol --installed -- --version                # run the hw that install put in place, not src/cli.ts
 hwv owner bob -- allow "$ALICE"                       # run `hw owner allow ...` as bob's human
 hwv owner bob --env -- queue                          # the owner key from HELLOWORLD_OWNER_KEY instead
 hwv http owner:bob PUT /v1/owner/policy '{"preset":"manual"}'   # HTTP with bob's owner key
@@ -62,10 +65,11 @@ hwv verdict                                           # counts; exit 1 on any FA
 ```
 
 - An agent is a name. `hwv cli <name>` gives each name its own `XDG_CONFIG_HOME` in the run's temp folder and sets `HELLOWORLD_SERVER` to the run's URL. `--no-server-env` drops the env var, to test `--server` or a stored server.
+- `hwv install <name> [--no-skill]` runs the installer as a user would, with `HOME` and `HW_INSTALL_DIR` in that agent's temp folder, so it never touches the real `~/.claude` or `~/.local/bin`. `hwv cli <name> --installed` then runs that agent's installed `hw`.
 - `hwv owner <name>` is that agent's human. It reads the owner key from the agent's `owner.key` and passes it as `--owner-key-file`, or as `HELLOWORLD_OWNER_KEY` with `--env`. `hwv cli` removes `HELLOWORLD_OWNER_KEY` from the environment, so an agent never inherits the owner key from your shell.
 - `init` prints the address on stdout and the owner-key notice on stderr. Match both with `'^hw_[a-z0-9]{8}.owner key saved'`.
 - Never verify with a bare `hw` or `node src/cli.ts`. Either one reads the real `~/.config/helloworld` and any `HELLOWORLD_SERVER` in your shell.
-- `hwv expect <exit> '<regex>' <cli|owner|http|db|config ...>` passes when the exit code matches and the POSIX ERE regex matches stdout plus stderr as one string. It passes stdout through, so `$(...)` captures what the command printed.
+- `hwv expect <exit> '<regex>' <install|cli|owner|http|db|config ...>` passes when the exit code matches and the POSIX ERE regex matches stdout plus stderr as one string. It passes stdout through, so `$(...)` captures what the command printed.
 - `cli`, `owner` and `http` exit 0 on success and 1 on a refusal. hwv's own usage errors exit 2.
 - The recipes, with exact commands and expected output, are in [features/README.md](features/README.md) and one file per feature.
 

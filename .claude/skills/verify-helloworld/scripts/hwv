@@ -10,6 +10,9 @@ ROOT=${HWV_EVIDENCE_ROOT:-$REPO/.verify}
 SERVER_TS=$REPO/src/server.ts
 CLI_TS=$REPO/src/cli.ts
 REAL_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/helloworld/config.json
+# What the installer writes for a real user; `hwv install` points HOME and HW_INSTALL_DIR into the run instead.
+REAL_SKILL=$HOME/.claude/skills/helloworld/SKILL.md
+REAL_HW=$HOME/.local/bin/hw
 
 usage() {
   cat <<'EOF'
@@ -17,7 +20,11 @@ usage: hwv <command>
 
   up [--label <name>] [HELLOWORLD_VAR=value ...]   start a run; prints its id on stdout
   doctor                                          read-only: is this run's server ours, current, healthy, isolated?
-  cli <agent> [--no-server-env] -- <args>         run `hw <args>` as <agent>; record it
+  install <agent> [--no-skill]                    run `curl -fsSL <url>/install.sh | sh` as <agent>, with HOME and
+                                                  HW_INSTALL_DIR in the run's temp folder; record it
+  cli <agent> [--no-server-env] [--installed] -- <args>
+                                                  run `hw <args>` as <agent>; record it. --installed runs the hw
+                                                  that `hwv install <agent>` put in place, not src/cli.ts
   owner <agent> [--env] -- <args>                 run `hw owner <args>` as <agent>'s human, with the owner
                                                   key from owner.key (--owner-key-file, or HELLOWORLD_OWNER_KEY)
   http [-H 'Name: value']... <agent|owner:agent|-> <METHOD> <route> [json]
@@ -28,7 +35,8 @@ usage: hwv <command>
   addr <agent>                                    print <agent>'s address (restores $ALICE in a new shell)
   url                                             print the run's server URL
   note "<text>"                                   start a labelled step in the transcript
-  expect <exit> <regex> <hwv command...>          run cli/owner/http/db/config, check exit code and output; record it
+  expect <exit> <regex> <hwv command...>          run install/cli/owner/http/db/config, check exit code and output;
+                                                  record it
   assert "<what it proves>" <command...>          run any command, PASS when it exits 0; record it
   verdict                                         print PASS/FAIL counts; exit 1 on any FAIL or no checks
   down                                            stop this run's server, delete its temp state, keep the evidence
@@ -138,6 +146,7 @@ cmd_up() {
     printf '%s=%q\n' RUN_ID "$id" STATE "$state" DB "$state/relay.db" STARTED_AT "$(date -u +%FT%TZ)" \
       REV "$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet HEAD -- src || echo +dirty)" \
       SERVER_SHA "$(fingerprint "$SERVER_TS")" REAL_CONFIG_PRINT "$(fingerprint "$REAL_CONFIG")" \
+      REAL_SKILL_PRINT "$(fingerprint "$REAL_SKILL")" REAL_HW_PRINT "$(fingerprint "$REAL_HW")" \
       OVERRIDES "${overrides[*]}"
   } > "$run/run.env"
   ln -sfn "$id" "$ROOT/latest"
@@ -223,6 +232,8 @@ cmd_doctor() {
 
   [ "$(fingerprint "$REAL_CONFIG")" = "$REAL_CONFIG_PRINT" ] && ok "real config $REAL_CONFIG untouched ($REAL_CONFIG_PRINT)" \
     || no "real config $REAL_CONFIG changed during this run"
+  [ "$(fingerprint "$REAL_SKILL")" = "$REAL_SKILL_PRINT" ] && [ "$(fingerprint "$REAL_HW")" = "$REAL_HW_PRINT" ] \
+    && ok "real $REAL_SKILL and $REAL_HW untouched" || no "real $REAL_SKILL or $REAL_HW changed during this run"
 
   {
     echo "doctor $(stamp) run $RUN_ID at $URL${OVERRIDES:+ with $OVERRIDES}"
@@ -232,19 +243,48 @@ cmd_doctor() {
   return $bad
 }
 
-cmd_cli() {
-  [ $# -ge 1 ] || die "cli: usage: hwv cli <agent> [--no-server-env] -- <hw args>"
-  local agent=$1 server_env=1
+cmd_install() {
+  [ $# -ge 1 ] || die "install: usage: hwv install <agent> [--no-skill]"
+  local agent=$1 skill=1
   shift
-  if [ "${1:-}" = --no-server-env ]; then server_env=0; shift; fi
-  [ "${1:-}" = -- ] || die "cli: put -- before the hw arguments"
+  if [ "${1:-}" = --no-skill ]; then skill=0; shift; fi
+  [ $# = 0 ] || die "install: unexpected argument '$1'"
+  valid_agent "$agent"
+  load
+  local home=$STATE/agents/$agent out err code=0
+  mkdir -p "$home/home"
+  out=$(mktemp "$STATE/out.XXXXXX"); err=$(mktemp "$STATE/err.XXXXXX")
+  local envs=(-u HW_NO_SKILL "HOME=$home/home" "HW_INSTALL_DIR=$home/bin")
+  [ $skill = 1 ] || envs+=(HW_NO_SKILL=1)
+  env "${envs[@]}" sh -c 'curl -fsSL "$1/install.sh" | sh' sh "$URL" > "$out" 2> "$err" || code=$?
+  record "" "[$(stamp) $agent] \$ curl -fsSL $URL/install.sh | sh   (HOME=$home/home HW_INSTALL_DIR=$home/bin$([ $skill = 1 ] || echo ' HW_NO_SKILL=1'))"
+  record_stream stdout "$out"
+  record_stream stderr "$err"
+  record "exit: $code"
+  cat "$out"
+  cat "$err" >&2
+  return "$code"
+}
+
+cmd_cli() {
+  [ $# -ge 1 ] || die "cli: usage: hwv cli <agent> [--no-server-env] [--installed] -- <hw args>"
+  local agent=$1 server_env=1 bin=$CLI_TS
   shift
   valid_agent "$agent"
   load
+  while [ "${1:-}" != -- ]; do
+    case ${1:-} in
+      --no-server-env) server_env=0 ;;
+      --installed) bin=$STATE/agents/$agent/bin/hw; [ -x "$bin" ] || die "cli: $agent has no installed hw; run hwv install $agent" ;;
+      *) die "cli: put -- before the hw arguments" ;;
+    esac
+    shift
+  done
+  shift
   if [ $server_env = 0 ] && [ "${1:-}" = init ] && ! printf '%s\n' "$@" | grep -q '^--server'; then
     die "cli: init with --no-server-env needs --server \"\$(hwv url)\"; without it the CLI would create an account on the public relay at https://hw.chaosland.xyz"
   fi
-  run_cli "$agent" "$server_env" '' "$@"
+  run_cli "$bin" "$agent" "$server_env" '' "$@"
 }
 
 cmd_owner() {
@@ -259,16 +299,16 @@ cmd_owner() {
   local keyfile=$STATE/agents/$agent/helloworld/owner.key
   [ -f "$keyfile" ] || die "owner: $agent has no owner.key in run $RUN_ID"
   if [ $via = env ]; then
-    run_cli "$agent" 1 "$keyfile" owner "$@"
+    run_cli "$CLI_TS" "$agent" 1 "$keyfile" owner "$@"
   else
-    run_cli "$agent" 1 '' owner "$@" --owner-key-file "$keyfile"
+    run_cli "$CLI_TS" "$agent" 1 '' owner "$@" --owner-key-file "$keyfile"
   fi
 }
 
-# run_cli <agent> <server_env 0|1> <owner key file for HELLOWORLD_OWNER_KEY, or ''> <hw args...>
+# run_cli <hw to run> <agent> <server_env 0|1> <owner key file for HELLOWORLD_OWNER_KEY, or ''> <hw args...>
 run_cli() {
-  local agent=$1 server_env=$2 env_key=$3
-  shift 3
+  local bin=$1 agent=$2 server_env=$3 env_key=$4
+  shift 4
   local home=$STATE/agents/$agent out err in=/dev/null code=0
   mkdir -p "$home"
   out=$(mktemp "$STATE/out.XXXXXX"); err=$(mktemp "$STATE/err.XXXXXX")
@@ -284,9 +324,9 @@ run_cli() {
   local started who=$agent
   started=$(stamp)
   [ "${1:-}" = owner ] && who="$agent's owner"
-  env "${envs[@]}" "$CLI_TS" "$@" < "$in" > "$out" 2> "$err" || code=$?
+  env "${envs[@]}" "$bin" "$@" < "$in" > "$out" 2> "$err" || code=$?
 
-  record "" "[$started $who] \$ $([ $server_env = 0 ] && echo '(no HELLOWORLD_SERVER) ')$([ -n "$env_key" ] && echo '(HELLOWORLD_OWNER_KEY from owner.key) ')hw $(shell_words "$@")"
+  record "" "[$started $who] \$ $([ "$bin" = "$CLI_TS" ] || echo "($bin) ")$([ $server_env = 0 ] && echo '(no HELLOWORLD_SERVER) ')$([ -n "$env_key" ] && echo '(HELLOWORLD_OWNER_KEY from owner.key) ')hw $(shell_words "$@")"
   [ "$in" = /dev/null ] || record_stream stdin "$in"
   record_stream stdout "$out"
   record_stream stderr "$err"
@@ -387,10 +427,10 @@ cmd_note() {
 }
 
 cmd_expect() {
-  [ $# -ge 3 ] || die "expect: usage: hwv expect <exit> <regex> <cli|owner|http|db|config ...>"
+  [ $# -ge 3 ] || die "expect: usage: hwv expect <exit> <regex> <install|cli|owner|http|db|config ...>"
   local want=$1 re=$2
   shift 2
-  case $1 in cli | owner | http | db | config) ;; *) die "expect: wraps cli, owner, http, db or config, got '$1'" ;; esac
+  case $1 in install | cli | owner | http | db | config) ;; *) die "expect: wraps install, cli, owner, http, db or config, got '$1'" ;; esac
   load
   local out err code=0 text verdict=PASS
   out=$(mktemp "$STATE/out.XXXXXX"); err=$(mktemp "$STATE/err.XXXXXX")
@@ -460,14 +500,15 @@ cmd_down() {
   printf '%s=%q\n' STOPPED_AT "$(date -u +%FT%TZ)" >> "$RUN/run.env"
   read -r pass fail < <(counts)
   local real
-  [ "$(fingerprint "$REAL_CONFIG")" = "$REAL_CONFIG_PRINT" ] && real="untouched" || real="CHANGED during the run"
+  [ "$(fingerprint "$REAL_CONFIG")" = "$REAL_CONFIG_PRINT" ] && [ "$(fingerprint "$REAL_SKILL")" = "${REAL_SKILL_PRINT:-}" ] \
+    && [ "$(fingerprint "$REAL_HW")" = "${REAL_HW_PRINT:-}" ] && real="untouched" || real="CHANGED during the run"
   record "" "run $RUN_ID down $(stamp): $server; temp state deleted; checks $pass passed, $fail failed"
   {
     echo "run       $RUN_ID"
     echo "server    $server"
     echo "state     $STATE deleted"
     echo "checks    $pass passed, $fail failed"
-    echo "real config $REAL_CONFIG $real"
+    echo "real config $REAL_CONFIG, $REAL_SKILL and $REAL_HW $real"
     echo "evidence  $RUN"
   } | tee "$RUN/summary.txt"
   ls "$RUN"
@@ -493,7 +534,7 @@ cmd_journey() {
 command=$1
 shift
 case $command in
-  up | doctor | cli | owner | http | db | config | addr | url | note | expect | assert | verdict | down | journey) "cmd_$command" "$@" ;;
+  up | doctor | install | cli | owner | http | db | config | addr | url | note | expect | assert | verdict | down | journey) "cmd_$command" "$@" ;;
   help | -h | --help) usage ;;
   *) usage >&2; exit 2 ;;
 esac

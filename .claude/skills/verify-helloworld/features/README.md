@@ -4,12 +4,12 @@ This directory is the maintained source for verifying what a helloworld user, an
 
 ## Baseline preconditions
 
-- Linux with Node 24 or later on `PATH`, plus `bash`, `setsid` and `ss`. There is nothing to install or build.
+- Linux with Node 24 or later on `PATH`, plus `bash`, `curl`, `setsid` and `ss`. There is nothing to install or build.
 - `hwv` is `.claude/skills/verify-helloworld/scripts/hwv`. Call it by that path from the repo root, or put `scripts/` on `PATH` in the same shell call.
 - Start a run with `hwv up`. It binds `127.0.0.1` on a port the OS picks, uses a temp DB, and gives each agent name its own `XDG_CONFIG_HOME`.
 - Run `hwv doctor` and require `verdict: worth driving`.
 - There is no seed data. Each agent starts uninitialized. Create one with `hwv cli <agent> -- init --name <agent> [--preset trusted|cautious|manual]`. The default preset is `cautious`. `init` saves the agent key in `config.json` and the owner key in `owner.key` beside it.
-- Drive only a server that this run started. Run the CLI only through `hwv cli`. A bare `hw` reads the real `~/.config/helloworld` and whatever `HELLOWORLD_SERVER` the shell has.
+- Drive only a server that this run started. Run the CLI only through `hwv cli`, and the installer only through `hwv install`, which keeps `HOME` and `HW_INSTALL_DIR` inside the run. A bare `hw` reads the real `~/.config/helloworld` and whatever `HELLOWORLD_SERVER` the shell has.
 
 ## Driving conventions
 
@@ -45,4 +45,5 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Owner policy](./owner-policy.md) covers the owner key, presets, custom policies, per-contact rules, outbound refusal, `owner send`, origin stamping and the per-contact daily number.
 - [Holds and release](./holds.md) covers `held_out` and `held_in`, `pending`, `owner release` and `owner drop`, refused releases, queue privacy and hold expiry.
 - [Limits](./limits.md) covers the body, daily and account-creation caps, and who is exempt from the daily ceiling.
+- [Installer](./installer.md) covers `curl <relay>/install.sh | sh`: the installed `hw` and skill, `HW_INSTALL_DIR`, `HW_NO_SKILL`, rerunning to update, `hw --version` and the release stamp.
 - [Trusted proxy](./trusted-proxy.md) covers `HELLOWORLD_TRUST_PROXY`: which client IP the account cap counts behind a loopback proxy.
