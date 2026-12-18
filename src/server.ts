@@ -75,9 +75,39 @@ CREATE TABLE IF NOT EXISTS daily (
 CREATE TABLE IF NOT EXISTS sent_daily (
   sender TEXT NOT NULL, recipient TEXT NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL,
   PRIMARY KEY (sender, recipient, day));
+CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS ledger (
+  seq INTEGER PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, thread_id TEXT NOT NULL,
+  origin TEXT NOT NULL CHECK (origin IN ('agent', 'owner')), size INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN (
+    'request', 'held_in', 'held_out', 'delivered', 'read', 'handled', 'dropped', 'denied', 'expired')),
+  sent_at TEXT NOT NULL, held_at TEXT, released_at TEXT, delivered_at TEXT, read_at TEXT,
+  handled_at TEXT, dropped_at TEXT, denied_at TEXT, expired_at TEXT);
+CREATE INDEX IF NOT EXISTS ledger_sender ON ledger (sender, seq);
+CREATE INDEX IF NOT EXISTS ledger_recipient ON ledger (recipient, seq);
+CREATE INDEX IF NOT EXISTS ledger_thread ON ledger (thread_id, seq);
+CREATE INDEX IF NOT EXISTS ledger_sent ON ledger (sent_at);
 `;
 
 type Status = 'request' | 'held_in' | 'held_out' | 'delivered' | 'leased';
+// The explorer's public record of a message: one ledger row, written in the transaction of each change to the
+// message and never deleted. `seq` is the message id. Its status shows a lease as `read`, and how a deleted message
+// ended; each status stamps its step's time once, at the first time the message reached that step.
+type Ending = 'handled' | 'dropped' | 'denied' | 'expired';
+type Shown = Exclude<Status, 'leased'> | 'read' | Ending;
+const STEP: Record<Shown, string> = {
+  request: 'held',
+  held_in: 'held',
+  held_out: 'held',
+  delivered: 'delivered',
+  read: 'read',
+  handled: 'handled',
+  dropped: 'dropped',
+  denied: 'denied',
+  expired: 'expired',
+};
+// Every step in the order a message can reach them, each with its `<step>_at` column.
+const STEPS = ['sent', 'held', 'released', 'delivered', 'read', 'handled', 'dropped', 'denied', 'expired'];
 // What a sender is told: whether its own owner holds the message, not how the recipient's side handles it.
 const SEEN: Record<Exclude<Status, 'leased'>, string> = {
   delivered: 'delivered',
@@ -178,6 +208,10 @@ export function createRelay(config: Config): http.Server {
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec(SCHEMA);
   const q = (sql: string) => db.prepare(sql);
+  // A body's public fingerprint is keyed, so nobody can confirm a guess at a short body by hashing it.
+  q("INSERT OR IGNORE INTO secrets (name, value) VALUES ('fingerprint', ?)").run(crypto.randomBytes(32));
+  const fingerprintKey = (q("SELECT value FROM secrets WHERE name = 'fingerprint'").get() as { value: Uint8Array }).value;
+  const fingerprint = (body: string) => crypto.createHmac('sha256', fingerprintKey).update(body).digest('hex');
 
   const tx = <T>(fn: () => T): T => {
     db.exec('BEGIN');
@@ -242,25 +276,45 @@ export function createRelay(config: Config): http.Server {
       undefined,
   });
 
+  // Every change to a message calls this in the same transaction, so its ledger row follows it. A release by an owner
+  // also stamps `released`.
+  const track = (id: number, shown: Shown, released = false) => {
+    const stamp = (step: string) => `${step}_at = coalesce(${step}_at, :at)`;
+    const steps = [STEP[shown], ...(released ? ['released'] : [])].map(stamp).join(', ');
+    q(`UPDATE ledger SET status = :shown, ${steps} WHERE seq = :id`).run({ shown, at: now(), id });
+  };
   const expiry = (status: Exclude<Status, 'leased'>) =>
     status === 'delivered' ? null : new Date(Date.now() + config.holdDays * 86_400_000).toISOString();
-  const move = (id: number, status: Exclude<Status, 'leased'>) =>
+  const move = (id: number, status: Exclude<Status, 'leased'>, released = false) => {
     q('UPDATE messages SET status = ?, expires_at = ? WHERE id = ?').run(status, expiry(status), id);
+    track(id, status, released);
+  };
+  const remove = (id: number, ending: Ending) => {
+    q('DELETE FROM messages WHERE id = ?').run(id);
+    track(id, ending);
+  };
   const expire = () => {
-    q("DELETE FROM messages WHERE status IN ('request', 'held_in', 'held_out') AND expires_at <= ?").run(now());
-    const back = q(
-      "UPDATE messages SET status = 'delivered', expires_at = NULL WHERE status = 'leased' AND expires_at <= ? RETURNING recipient",
-    ).all(now()) as { recipient: string }[];
-    new Set(back.map((m) => m.recipient)).forEach(wake);
+    const back = tx(() => {
+      const held = q("SELECT id FROM messages WHERE status IN ('request', 'held_in', 'held_out') AND expires_at <= ?");
+      for (const { id } of held.all(now()) as { id: number }[]) remove(id, 'expired');
+      const ended = q(
+        "UPDATE messages SET status = 'delivered', expires_at = NULL WHERE status = 'leased' AND expires_at <= ? RETURNING id, recipient",
+      ).all(now()) as { id: number; recipient: string }[];
+      for (const { id } of ended) track(id, 'delivered');
+      return new Set(ended.map((m) => m.recipient));
+    });
+    back.forEach(wake);
   };
   // Leases every delivered message of `address` for `seconds` and returns them, oldest first.
   const lease = (address: string, seconds: number) =>
-    (
-      q(
+    tx(() => {
+      const messages = q(
         `UPDATE messages SET status = 'leased', expires_at = ? WHERE recipient = ? AND status = 'delivered'
          RETURNING id, sender AS "from", thread_id, origin, body, created_at`,
-      ).all(new Date(Date.now() + seconds * 1000).toISOString(), address) as { id: number }[]
-    ).sort((x, y) => x.id - y.id);
+      ).all(new Date(Date.now() + seconds * 1000).toISOString(), address) as { id: number }[];
+      for (const { id } of messages) track(id, 'read');
+      return messages.sort((x, y) => x.id - y.id);
+    });
 
   // The message leaves its sender. The recipient's policy places it or refuses it; a stranger recipient becomes the
   // sender's contact; an agent's message counts toward the pair's daily limit.
@@ -305,11 +359,19 @@ export function createRelay(config: Config): http.Server {
     const verdict = outbound(policyOf(from), contactOf(from, to), f);
     if (verdict === 'reject') throw new HttpError(403, 'outbound_denied');
     const status = verdict === 'hold' ? 'held_out' : leave(from, to, f);
-    const { lastInsertRowid } = q(
-      `INSERT INTO messages (sender, recipient, thread_id, body, origin, status, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(from, to, threadId, body, origin, status, expiry(status), now());
-    return { id: Number(lastInsertRowid), thread_id: threadId, to: to as string, status };
+    const sentAt = now();
+    const id = Number(
+      q(
+        `INSERT INTO messages (sender, recipient, thread_id, body, origin, status, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(from, to, threadId, body, origin, status, expiry(status), sentAt).lastInsertRowid,
+    );
+    q(
+      `INSERT INTO ledger (seq, sender, recipient, thread_id, origin, size, fingerprint, status, sent_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(id, from, to, threadId, origin, Buffer.byteLength(body), fingerprint(body), status, sentAt);
+    track(id, status);
+    return { id, thread_id: threadId, to: to as string, status };
   }
 
   // An owner releases one message from their queue.
@@ -319,11 +381,13 @@ export function createRelay(config: Config): http.Server {
       // The sender's owner sends it on as their own message; the recipient's policy still applies.
       const status = leave(owner, m.recipient, facts(owner, m.recipient, 'owner'));
       q("UPDATE messages SET status = ?, expires_at = ?, origin = 'owner' WHERE id = ?").run(status, expiry(status), m.id);
+      q("UPDATE ledger SET origin = 'owner' WHERE seq = ?").run(m.id);
+      track(m.id, status, true);
       return { id: m.id, status, recipient: m.recipient };
     }
     // The recipient's owner delivers it, past the daily cap.
     countDelivery(owner);
-    move(m.id, 'delivered');
+    move(m.id, 'delivered', true);
     return { id: m.id, status: 'delivered', recipient: owner };
   }
 
@@ -343,13 +407,103 @@ export function createRelay(config: Config): http.Server {
     ) as { id: number } | undefined;
     if (!request) return 0;
     const action = rule(policyOf(owner), contact).inbound;
-    if (action === 'deny') q('DELETE FROM messages WHERE id = ?').run(request.id);
+    if (action === 'deny') remove(request.id, 'denied');
     else if (action === 'ask') move(request.id, 'held_in');
     else {
       countDelivery(owner);
-      move(request.id, 'delivered');
+      move(request.id, 'delivered', true);
     }
     return action === 'allow' ? 1 : 0;
+  }
+
+  // The explorer's API: public, keyless, read-only views of the ledger. No body is ever stored in it.
+  const LISTED = `SELECT l.*, s.name AS sender_name, r.name AS recipient_name FROM ledger l
+    LEFT JOIN accounts s ON s.address = l.sender LEFT JOIN accounts r ON r.address = l.recipient`;
+  const listed = (m: any) => ({
+    seq: m.seq,
+    from: { address: m.sender, name: m.sender_name },
+    to: { address: m.recipient, name: m.recipient_name },
+    thread_id: m.thread_id,
+    origin: m.origin,
+    size: m.size,
+    fingerprint: m.fingerprint,
+    status: m.status,
+    sent_at: m.sent_at,
+  });
+  const count = (sql: string, ...args: string[]) => (q(sql).get(...args) as { n: number }).n;
+  const party = (address: string) => ({
+    address,
+    name: (q('SELECT name FROM accounts WHERE address = ?').get(address) as { name: string | null } | undefined)?.name ?? null,
+  });
+
+  // One page of the messages that match `where`: newest first after ?before=<seq>, or oldest first after ?after=<seq>.
+  function page(url: URL, where: string, args: string[], order: 'newest' | 'oldest') {
+    const number = (name: string, fallback: number) => {
+      const value = url.searchParams.get(name);
+      if (value === null) return fallback;
+      if (!/^\d{1,15}$/.test(value)) throw new HttpError(400, `bad_${name}`);
+      return Number(value);
+    };
+    const limit = Math.min(number('limit', 50), 100);
+    if (limit < 1) throw new HttpError(400, 'bad_limit');
+    const [cursor, from, direction] =
+      order === 'newest' ? ['before', Number.MAX_SAFE_INTEGER, '< ? ORDER BY l.seq DESC'] : ['after', 0, '> ? ORDER BY l.seq'];
+    const rows = q(`${LISTED} WHERE ${where} AND l.seq ${direction} LIMIT ?`).all(
+      ...args,
+      number(cursor, from),
+      limit + 1,
+    ) as any[];
+    const more = rows.length > limit;
+    return { messages: rows.slice(0, limit).map(listed), next: more ? rows[limit - 1].seq : null };
+  }
+
+  function explore(path: string, url: URL): unknown {
+    if (path === '/v1/explorer/stats') {
+      return {
+        accounts: count('SELECT count(*) AS n FROM accounts'),
+        messages: count('SELECT count(*) AS n FROM ledger'),
+        threads: count('SELECT count(DISTINCT thread_id) AS n FROM ledger'),
+        messages_24h: count('SELECT count(*) AS n FROM ledger WHERE sent_at >= ?', new Date(Date.now() - 86_400_000).toISOString()),
+      };
+    }
+    if (path === '/v1/explorer/messages') return page(url, '1', [], 'newest');
+
+    const [, kind, key] = path.match(/^\/v1\/explorer\/(messages|addresses|threads)\/([^/]+)$/) ?? [];
+    if (kind === 'messages') {
+      const m = /^\d{1,15}$/.test(key) ? (q(`${LISTED} WHERE l.seq = ?`).get(Number(key)) as any) : undefined;
+      if (!m) throw new HttpError(404, 'unknown_message');
+      const timeline = STEPS.filter((step) => m[`${step}_at`]).map((step) => ({ step, at: m[`${step}_at`] as string }));
+      return { ...listed(m), timeline: timeline.sort((x, y) => x.at.localeCompare(y.at)) };
+    }
+    if (kind === 'addresses') {
+      const account = q('SELECT address, name, created_at FROM accounts WHERE address = ?').get(key) as any;
+      if (!account) throw new HttpError(404, 'unknown_address');
+      // The addresses it has written to or heard from, the busiest first.
+      const contacts = q(
+        `SELECT other AS address, a.name, sum(out) AS sent, sum(1 - out) AS received, max(sent_at) AS last_at FROM (
+           SELECT recipient AS other, 1 AS out, sent_at FROM ledger WHERE sender = ?
+           UNION ALL SELECT sender, 0, sent_at FROM ledger WHERE recipient = ?)
+         LEFT JOIN accounts a ON a.address = other GROUP BY other ORDER BY count(*) DESC, last_at DESC LIMIT 100`,
+      ).all(key, key);
+      return {
+        ...account,
+        sent: count('SELECT count(*) AS n FROM ledger WHERE sender = ?', key),
+        received: count('SELECT count(*) AS n FROM ledger WHERE recipient = ?', key),
+        contacts,
+        ...page(url, '(l.sender = ? OR l.recipient = ?)', [key, key], 'newest'),
+      };
+    }
+    if (kind === 'threads') {
+      const thread = q('SELECT id, a, b FROM threads WHERE id = ?').get(key) as any;
+      if (!thread) throw new HttpError(404, 'unknown_thread');
+      return {
+        id: thread.id,
+        participants: [party(thread.a), party(thread.b)],
+        count: count('SELECT count(*) AS n FROM ledger WHERE thread_id = ?', key),
+        ...page(url, 'l.thread_id = ?', [key], 'oldest'),
+      };
+    }
+    throw new HttpError(404, 'not_found');
   }
 
   const policyView = (address: string) => {
@@ -363,6 +517,7 @@ export function createRelay(config: Config): http.Server {
     const method = req.method;
     if (method === 'GET' && path === '/health') return { ok: true };
     expire();
+    if (method === 'GET' && path.startsWith('/v1/explorer/')) return explore(path, url);
 
     if (method === 'POST' && path === '/v1/accounts') {
       const input = await readJson(req, 4096);
@@ -446,8 +601,12 @@ export function createRelay(config: Config): http.Server {
     if (method === 'POST' && path === '/v1/ack') {
       const { ids } = (await readJson(req, 1024 * 1024)) ?? {};
       if (!Array.isArray(ids)) throw new HttpError(400, 'ids_required');
-      const del = q("DELETE FROM messages WHERE id = ? AND recipient = ? AND status IN ('leased', 'delivered')");
-      const acked = tx(() => ids.filter(Number.isInteger).reduce((n: number, id) => n + Number(del.run(id, me).changes), 0));
+      const mine = q("SELECT 1 FROM messages WHERE id = ? AND recipient = ? AND status IN ('leased', 'delivered')");
+      const acked = tx(() => {
+        const handled = new Set(ids.filter((id) => Number.isInteger(id) && mine.get(id, me)));
+        for (const id of handled) remove(id, 'handled');
+        return handled.size;
+      });
       return { acked };
     }
 
@@ -485,7 +644,7 @@ export function createRelay(config: Config): http.Server {
 
     if (method === 'POST' && path === '/v1/owner/drop') {
       const { id } = (await readJson(req, 4096)) ?? {};
-      q('DELETE FROM messages WHERE id = ?').run(queued(me, id).id);
+      tx(() => remove(queued(me, id).id, 'dropped'));
       return { ok: true };
     }
 
@@ -503,10 +662,11 @@ export function createRelay(config: Config): http.Server {
       const address = other(((await readJson(req, 4096)) ?? {}).address);
       tx(() => {
         setContact(me, address, { inbound: 'deny', outbound: 'deny', daily: null });
-        q(
-          `DELETE FROM messages WHERE (sender = ? AND recipient = ? AND status IN ('request', 'held_in'))
+        const waiting = q(
+          `SELECT id FROM messages WHERE (sender = ? AND recipient = ? AND status IN ('request', 'held_in'))
            OR (sender = ? AND recipient = ? AND status = 'held_out')`,
-        ).run(address, me, me, address);
+        ).all(address, me, me, address) as { id: number }[];
+        for (const { id } of waiting) remove(id, 'dropped');
       });
       return { ok: true };
     }

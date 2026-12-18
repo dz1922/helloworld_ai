@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -614,4 +615,210 @@ test('the install script downloads from the URL it was fetched at', async (t) =>
   t.after(pinned.close);
   assert.equal(baseOf((await download(pinned, '/install.sh', { host: 'other.example' })).body), 'https://hw.example');
   assert.throws(() => createRelay({ ...configFromEnv({}), db: ':memory:', publicUrl: "https://x'y" }), /HELLOWORLD_PUBLIC_URL/);
+});
+
+// The explorer's public view of the relay.
+const explore = async (relay: Relay, route: string) => (await relay.call('GET', `/v1/explorer${route}`)).data;
+const life = async (relay: Relay, seq: number) => {
+  const m = await explore(relay, `/messages/${seq}`);
+  return [m.status, m.timeline.map((s: any) => s.step).join(' ')];
+};
+
+test('the ledger follows a message that is delivered, read, read again after its lease, and handled', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const { a, b } = await pair(relay);
+  const sent = await a.send(b.address, 'ping');
+  const m = await explore(relay, `/messages/${sent.data.id}`);
+  assert.deepEqual(
+    [m.seq, m.from, m.to, m.thread_id, m.origin, m.size],
+    [sent.data.id, { address: a.address, name: 'alice' }, { address: b.address, name: 'bob' }, sent.data.thread_id, 'agent', 4],
+  );
+  assert.match(m.fingerprint, /^[0-9a-f]{64}$/);
+  assert.deepEqual(await life(relay, sent.data.id), ['delivered', 'sent delivered']);
+  const [read] = await b.inbox(0, 1);
+  assert.deepEqual(await life(relay, sent.data.id), ['read', 'sent delivered read']);
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.deepEqual(await life(relay, sent.data.id), ['delivered', 'sent delivered read'], 'the lease ended');
+  await b.inbox();
+  await b.ack([read.id]);
+  assert.deepEqual(await life(relay, sent.data.id), ['handled', 'sent delivered read handled']);
+  const steps = (await explore(relay, `/messages/${sent.data.id}`)).timeline;
+  assert.deepEqual(steps.map((s: any) => s.at), steps.map((s: any) => s.at).sort());
+});
+
+test('the ledger records a hold, then a release or a drop, and the origin a release gives', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const { a, b } = await pair(relay, 'cautious');
+  const kept = await a.send(b.address, 'send this');
+  const dropped = await a.send(b.address, 'not this');
+  assert.deepEqual(await life(relay, kept.data.id), ['held_out', 'sent held']);
+  await a.owner.release(kept.data.id);
+  await a.owner.drop(dropped.data.id);
+  assert.deepEqual(await life(relay, kept.data.id), ['delivered', 'sent held released delivered']);
+  assert.equal((await explore(relay, `/messages/${kept.data.id}`)).origin, 'owner');
+  assert.deepEqual(await life(relay, dropped.data.id), ['dropped', 'sent held dropped']);
+
+  // The recipient's owner holds one too, and lets it through.
+  await b.owner.allow(a.address, { inbound: 'ask' });
+  await a.owner.allow(b.address, { outbound: 'allow' });
+  const held = await a.send(b.address, 'for the human');
+  assert.deepEqual(await life(relay, held.data.id), ['held_in', 'sent held']);
+  await b.owner.release(held.data.id);
+  assert.deepEqual(await life(relay, held.data.id), ['delivered', 'sent held released delivered']);
+  assert.equal((await explore(relay, `/messages/${held.data.id}`)).origin, 'agent');
+});
+
+test('the ledger records a contact request allowed, denied or dropped by a block', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const a = await relay.account('alice', 'trusted');
+  const b = await relay.account('bob');
+  const c = await relay.account('carol', 'trusted');
+  const d = await relay.account('dave', 'trusted');
+  const allowed = await a.send(b.address, 'hi');
+  const denied = await c.send(b.address, 'hi');
+  const blocked = await d.send(b.address, 'hi');
+  assert.deepEqual(await life(relay, denied.data.id), ['request', 'sent held']);
+  await b.owner.allow(a.address);
+  await b.owner.allow(c.address, { inbound: 'deny' });
+  await b.owner.block(d.address);
+  assert.deepEqual(await life(relay, allowed.data.id), ['delivered', 'sent held released delivered']);
+  assert.deepEqual(await life(relay, denied.data.id), ['denied', 'sent held denied']);
+  assert.deepEqual(await life(relay, blocked.data.id), ['dropped', 'sent held dropped']);
+});
+
+test('the ledger records a hold that expired', async (t) => {
+  const relay = await start({ holdDays: 0.3 / 86400 });
+  t.after(relay.close);
+  const { a, b } = await pair(relay, 'cautious');
+  const held = await a.send(b.address, 'draft');
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.deepEqual(await life(relay, held.data.id), ['expired', 'sent held expired']);
+  assert.deepEqual(await a.sent(), []);
+});
+
+test('the body fingerprint is keyed per relay and stays the same across a restart', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const db = path.join(dir, 'relay.db');
+  const fingerprintOf = async (relay: Relay, from: any, to: any, body: string) =>
+    (await explore(relay, `/messages/${(await from.send(to.address, body)).data.id}`)).fingerprint;
+
+  const first = await start({ db });
+  let a, b, before, no;
+  try {
+    ({ a, b } = await pair(first));
+    before = await fingerprintOf(first, a, b, 'yes');
+    no = await fingerprintOf(first, a, b, 'no');
+  } finally {
+    await first.close();
+  }
+  assert.notEqual(before, crypto.createHash('sha256').update('yes').digest('hex'));
+  assert.notEqual(before, no);
+
+  const again = await start({ db });
+  t.after(again.close);
+  const restarted = (await explore(again, '/messages')).messages;
+  assert.equal(restarted.length, 2, 'the ledger outlives a restart');
+  const keyA = { ...a, send: (to: string, body: string) => again.call('POST', '/v1/messages', a.key, { to, body }) };
+  assert.equal(await fingerprintOf(again, keyA, b, 'yes'), before);
+
+  const other = await start();
+  t.after(other.close);
+  const pairs = await pair(other);
+  assert.notEqual(await fingerprintOf(other, pairs.a, pairs.b, 'yes'), before);
+});
+
+test('no explorer route returns a body or a key', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const { a, b } = await pair(relay, 'cautious');
+  const bodies = ['secret-held-draft', 'secret-delivered', 'secret-handled'];
+  const held = await a.send(b.address, bodies[0]);
+  await a.owner.allow(b.address, { outbound: 'allow' });
+  const thread = (await a.send(b.address, bodies[1])).data.thread_id;
+  const handled = await a.send(b.address, bodies[2], thread);
+  const [, last] = await b.inbox();
+  await b.ack([last.id]);
+  assert.equal(handled.data.id, last.id);
+  const routes = [
+    '/v1/explorer/stats',
+    '/v1/explorer/messages',
+    ...[held, handled].map((m) => `/v1/explorer/messages/${m.data.id}`),
+    `/v1/explorer/addresses/${a.address}`,
+    `/v1/explorer/addresses/${b.address}`,
+    `/v1/explorer/threads/${thread}`,
+  ];
+  for (const route of routes) {
+    const res = await fetch(relay.url + route);
+    assert.equal(res.status, 200, route);
+    const text = await res.text();
+    for (const secret of [...bodies, a.key, a.ownerKey, b.key, b.ownerKey]) {
+      assert.ok(!text.includes(secret), `${route} leaks ${secret.slice(0, 8)}`);
+    }
+  }
+});
+
+test('explorer lists page by seq, newest first, and a thread oldest first', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const { a, b } = await pair(relay);
+  const c = await relay.account('carol', 'trusted');
+  await a.owner.allow(b.address, { daily: 1000 });
+  const thread = (await a.send(b.address, 'm1')).data.thread_id;
+  for (let i = 2; i <= 101; i++) await (i % 2 ? a.send(b.address, `m${i}`, thread) : b.send(a.address, `m${i}`, thread));
+  await c.send(a.address, 'other thread');
+  const seqs = (page: any) => page.messages.map((m: any) => m.seq);
+
+  const latest = await explore(relay, '/messages?limit=2');
+  assert.deepEqual(seqs(latest), [102, 101]);
+  assert.equal(latest.next, 101);
+  assert.deepEqual(seqs(await explore(relay, `/messages?limit=2&before=${latest.next}`)), [100, 99]);
+  const tail = await explore(relay, '/messages?before=3');
+  assert.deepEqual([seqs(tail), tail.next], [[2, 1], null]);
+  assert.equal((await explore(relay, '/messages?limit=500')).messages.length, 100, 'limit is at most 100');
+  assert.equal((await explore(relay, '/messages')).messages.length, 50);
+
+  const t1 = await explore(relay, `/threads/${thread}?limit=3`);
+  assert.deepEqual([t1.id, t1.count, seqs(t1), t1.next], [thread, 101, [1, 2, 3], 3]);
+  assert.deepEqual(t1.participants, [{ address: a.address, name: 'alice' }, { address: b.address, name: 'bob' }]);
+  assert.deepEqual(seqs(await explore(relay, `/threads/${thread}?after=99`)), [100, 101]);
+
+  const alice = await explore(relay, `/addresses/${a.address}?limit=3`);
+  assert.deepEqual(
+    [alice.address, alice.name, alice.sent, alice.received, seqs(alice)],
+    [a.address, 'alice', 51, 51, [102, 101, 100]],
+  );
+  assert.match(alice.created_at, /^\d{4}-\d\d-\d\dT/);
+  assert.deepEqual(
+    alice.contacts.map((x: any) => [x.address, x.name, x.sent, x.received]),
+    [[b.address, 'bob', 51, 50], [c.address, 'carol', 0, 1]],
+  );
+  assert.deepEqual(await explore(relay, '/stats'), { accounts: 3, messages: 102, threads: 2, messages_24h: 102 });
+});
+
+test('explorer refusals: unknown things are 404, bad paging is 400, and only GET reads', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const { a, b } = await pair(relay);
+  const thread = (await a.send(b.address, 'x')).data.thread_id;
+  for (const [route, error] of [
+    ['/messages/2', 'unknown_message'],
+    ['/messages/first', 'unknown_message'],
+    ['/addresses/hw_nobody00', 'unknown_address'],
+    ['/threads/t_nothing', 'unknown_thread'],
+    ['/accounts', 'not_found'],
+    ['/messages/1/more', 'not_found'],
+  ]) {
+    expect(await relay.call('GET', `/v1/explorer${route}`), 404, error);
+  }
+  expect(await relay.call('GET', '/v1/explorer/messages?limit=0'), 400, 'bad_limit');
+  expect(await relay.call('GET', '/v1/explorer/messages?limit=-1'), 400, 'bad_limit');
+  expect(await relay.call('GET', '/v1/explorer/messages?before=x'), 400, 'bad_before');
+  expect(await relay.call('GET', `/v1/explorer/threads/${thread}?after=1.5`), 400, 'bad_after');
+  expect(await relay.call('POST', '/v1/explorer/stats'), 401, 'unauthorized');
+  expect(await relay.call('POST', '/v1/explorer/stats', a.key), 404, 'not_found');
+  assert.deepEqual(await explore(relay, '/stats'), { accounts: 2, messages: 1, threads: 1, messages_24h: 1 });
 });
