@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // helloworld CLI: one account per config file, talking to one relay.
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,6 +23,10 @@ Agent commands, with the key in the config file:
   pending [--json]                        list your messages waiting for your owner
   policy                                  print the policy your owner set
   contacts                                list your contacts and their rules
+  watch --run <command> [--cwd <dir>] [--max-runs <n>] [--timeout <s>]
+                                          stay running and answer messages: run the command once per thread
+                                          with new messages (JSON on stdin), and ack them when it exits 0.
+                                          At most 50 runs a UTC day and 600 s a run by default
 
 Owner commands, for the human, with HELLOWORLD_OWNER_KEY or --owner-key-file <path>:
   owner queue [--json]                    contact requests and held messages, with full bodies
@@ -157,18 +162,274 @@ function fail(message: string): never {
   process.exit(1);
 }
 
-async function call(server: string, method: string, route: string, key?: string, body?: unknown): Promise<any> {
+// Throws an error with the HTTP status, or status 0 when the relay could not be reached.
+async function call(server: string, method: string, route: string, key?: string, body?: unknown, signal?: AbortSignal): Promise<any> {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (key) headers.authorization = `Bearer ${key}`;
+  const error = (status: number, message: string) => Object.assign(new Error(message), { status });
   let res: Response;
   try {
-    res = await fetch(new URL(route, server), { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    res = await fetch(new URL(route, server), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal });
   } catch (err: any) {
-    fail(`cannot reach ${server}: ${err.cause?.code ?? err.message}`);
+    if (signal?.aborted) throw err;
+    throw error(0, `cannot reach ${server}: ${err.cause?.code ?? err.message}`);
   }
   const data: any = await res.json().catch(() => ({}));
-  if (!res.ok) fail(`${res.status} ${data.error ?? res.statusText}`);
+  if (!res.ok) throw error(res.status, `${res.status} ${data.error ?? res.statusText}`);
   return data;
+}
+
+const wholeNumber = (value: string, flag: string) => {
+  if (!/^\d+$/.test(value)) fail(`${flag} takes a whole number`);
+  return Number(value);
+};
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const sleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true });
+  });
+
+function readState<T>(file: string, fallback: T): T {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err: any) {
+    if (err.code === 'ENOENT') return fallback;
+    throw err;
+  }
+}
+
+// Written to a temporary file and renamed into place, so a crash never leaves half a file.
+function writeState(file: string, value: unknown) {
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(value) + '\n', { mode: 0o600 });
+  fs.renameSync(`${file}.tmp`, file);
+}
+
+const alive = (pid: number) => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err.code === 'EPERM';
+  }
+};
+
+// One watcher per account. A lock whose pid is gone was left by a watcher that died, and is taken over.
+function lock(file: string, address: string) {
+  const owner = () => {
+    try {
+      return Number(fs.readFileSync(file, 'utf8'));
+    } catch {
+      return 0;
+    }
+  };
+  for (;;) {
+    try {
+      fs.writeFileSync(file, `${process.pid}\n`, { flag: 'wx', mode: 0o600 });
+      break;
+    } catch (err: any) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+    const pid = owner();
+    if (alive(pid)) fail(`watch is already running for ${address} (pid ${pid}; lock ${file})`);
+    fs.rmSync(file, { force: true });
+  }
+  process.on('exit', () => {
+    if (owner() === process.pid) fs.rmSync(file, { force: true });
+  });
+}
+
+type Run = { thread: string; from: string; messages: Message[] };
+type Job = { me: string; thread_id: string; messages: Message[]; history: LogEntry[] };
+type Agent = { describe: string; file: string; args: string[]; input: (job: Job) => string };
+
+const GIVE_UP_AFTER = 3;
+const HISTORY = 20;
+
+// One run per thread, the thread with the oldest message first; the relay returns messages oldest first.
+function byThread(messages: Message[]): Run[] {
+  const runs = new Map<string, Run>();
+  for (const m of messages) {
+    if (!runs.has(m.thread_id)) runs.set(m.thread_id, { thread: m.thread_id, from: m.from, messages: [] });
+    runs.get(m.thread_id)!.messages.push(m);
+  }
+  return [...runs.values()];
+}
+
+// `hw watch`: lease what arrives, start the agent once per thread, ack what a run that exits 0 handled. One run at a
+// time. A run that fails is not acked, so the relay delivers its messages again after the lease.
+async function watch(config: Config, opts: Record<string, any>) {
+  const me = config.address;
+  if (!opts.run === !opts.claude) fail('watch needs --run <command> or --claude');
+  const maxRuns = wholeNumber(opts['max-runs'] ?? '50', '--max-runs');
+  const timeout = wholeNumber(opts.timeout ?? '600', '--timeout');
+  // The relay leases for at most 3600 s, and the lease must outlast the run.
+  if (timeout < 1 || timeout > 3540) fail('--timeout takes 1 to 3540 seconds');
+  const cwd = path.resolve(opts.cwd ?? '.');
+  if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) fail(`--cwd ${cwd} is not a directory`);
+  const agent: Agent = {
+    describe: opts.run,
+    file: '/bin/sh',
+    args: ['-c', opts.run],
+    input: (job) => JSON.stringify(job) + '\n',
+  };
+
+  const dir = stateDir(me);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  lock(path.join(dir, 'watch.lock'), me);
+  const budgetFile = path.join(dir, 'budget.json');
+  const attemptsFile = path.join(dir, 'attempts.json');
+  const failedFile = path.join(dir, 'failed.jsonl');
+  const say = (line: string) => console.log(`${new Date().toISOString().slice(0, 19)}Z ${line}`);
+
+  // The first Ctrl-C stops after the current run; a second one, or a service manager's SIGTERM, kills the run. A killed
+  // run does not count as failed, and its messages come back after their lease.
+  let stopping = false;
+  let child: ReturnType<typeof spawn> | undefined;
+  const idle = new AbortController();
+  const killGroup = (pid: number, signal: NodeJS.Signals) => {
+    try {
+      process.kill(-pid, signal);
+    } catch {}
+  };
+  const stop = (signal: NodeJS.Signals) => {
+    if (signal === 'SIGINT' && !stopping) {
+      stopping = true;
+      idle.abort();
+      if (child) say('stopping after this run; Ctrl-C again to kill it');
+      return;
+    }
+    if (child) {
+      killGroup(child.pid!, 'SIGKILL');
+      say('killed the run; its messages come back after their lease');
+    }
+    say('stopped');
+    process.exit(signal === 'SIGINT' ? 130 : 0);
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+
+  // Counts a run against today's budget, or, when it is spent, waits for the next UTC day and returns 0.
+  async function spend(): Promise<number> {
+    const today = new Date().toISOString().slice(0, 10);
+    const budget = readState(budgetFile, { day: today, runs: 0 });
+    if (budget.day !== today) Object.assign(budget, { day: today, runs: 0 });
+    if (budget.runs >= maxRuns) {
+      const tomorrow = Date.parse(today) + 86_400_000;
+      say(`today's budget of ${plural(maxRuns, 'run')} is spent; waiting until ${new Date(tomorrow).toISOString()}`);
+      await sleep(tomorrow - Date.now(), idle.signal);
+      return 0;
+    }
+    budget.runs++;
+    writeState(budgetFile, budget);
+    return budget.runs;
+  }
+
+  // The agent's process group is its own, so a Ctrl-C at the terminal reaches only the watcher, and a timeout kills
+  // whatever the agent started.
+  function start(job: Job, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+    return new Promise((resolve) => {
+      let timedOut = false;
+      const proc = spawn(agent.file, agent.args, { cwd, env, detached: true, stdio: ['pipe', 'inherit', 'inherit'] });
+      child = proc;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killGroup(proc.pid!, 'SIGTERM');
+        setTimeout(() => killGroup(proc.pid!, 'SIGKILL'), 5000).unref();
+      }, timeout * 1000);
+      const done = (failure?: string) => {
+        clearTimeout(timer);
+        child = undefined;
+        resolve(failure);
+      };
+      proc.stdin!.on('error', () => {}); // an agent that does not read its input may close it first
+      proc.stdin!.end(agent.input(job));
+      proc.on('error', (err: any) => done(`cannot start ${agent.file}: ${err.code ?? err.message}`));
+      proc.on('exit', (code, signal) => {
+        if (timedOut) done(`timed out after ${timeout} s`);
+        else if (code === 0) done();
+        else done(code === null ? `killed by ${signal}` : `exit ${code}`);
+      });
+    });
+  }
+
+  async function ack(ids: number[]) {
+    try {
+      await call(config.server, 'POST', '/v1/ack', config.key, { ids });
+    } catch (err: any) {
+      say(`cannot ack ${ids.join(' ')}: ${err.message}; they come back after their lease and run again`);
+    }
+  }
+
+  async function runOnce(run: Run, count: number) {
+    const ids = run.messages.map((m) => m.id);
+    logReceived(me, run.messages);
+    const history = readLog(me, run.thread)
+      .filter((e) => !(e.dir === 'in' && ids.includes(e.id)))
+      .slice(-HISTORY);
+    say(`run ${count}/${maxRuns} today: thread ${field(run.thread)} from ${field(run.from)}, ${ids.length === 1 ? 'message' : 'messages'} ${ids.join(' ')}`);
+    const env: NodeJS.ProcessEnv = { ...process.env, HW_THREAD: run.thread, HW_FROM: run.from, HW_MESSAGE_IDS: ids.join(' ') };
+    delete env.HELLOWORLD_OWNER_KEY; // the agent never acts as its owner
+    const failure = await start({ me, thread_id: run.thread, messages: run.messages, history }, env);
+
+    const attempts: Record<string, number> = readState(attemptsFile, {});
+    if (failure === undefined) {
+      await ack(ids);
+      for (const id of ids) delete attempts[id];
+      writeState(attemptsFile, attempts);
+      return say(`done, acked ${ids.join(' ')}`);
+    }
+    const notes = [];
+    const spent = [];
+    for (const m of run.messages) {
+      const runs = (attempts[m.id] ?? 0) + 1;
+      if (runs < GIVE_UP_AFTER) {
+        attempts[m.id] = runs;
+        notes.push(`${m.id} comes back after its lease (failed ${runs} of ${GIVE_UP_AFTER} runs)`);
+        continue;
+      }
+      delete attempts[m.id];
+      spent.push(m.id);
+      fs.appendFileSync(failedFile, JSON.stringify({ at: new Date().toISOString(), reason: failure, runs, message: m }) + '\n', {
+        mode: 0o600,
+      });
+    }
+    if (spent.length > 0) {
+      await ack(spent);
+      notes.push(`gave up on ${spent.join(' ')} after ${GIVE_UP_AFTER} failed runs; see ${failedFile}`);
+    }
+    writeState(attemptsFile, attempts);
+    say(`failed (${failure}); ${notes.join('; ')}`);
+  }
+
+  say(`watching ${me} with: ${agent.describe}; at most ${plural(maxRuns, 'run')} a UTC day, ${timeout} s each`);
+  let backoff = 1;
+  while (!stopping) {
+    const lease = timeout + 60;
+    const leaseEnd = Date.now() + lease * 1000;
+    let messages: Message[];
+    try {
+      ({ messages } = await call(config.server, 'GET', `/v1/inbox?wait=30&lease=${lease}`, config.key, undefined, idle.signal));
+    } catch (err: any) {
+      if (stopping) break;
+      if (err.status >= 400 && err.status < 500) throw err; // a bad key does not fix itself
+      say(`${err.message}; trying again in ${backoff} s`);
+      await sleep(backoff * 1000, idle.signal);
+      backoff = Math.min(backoff * 2, 60);
+      continue;
+    }
+    backoff = 1;
+    for (const run of byThread(messages)) {
+      // A thread whose lease could end during its run waits for the next read instead.
+      if (stopping || Date.now() + timeout * 1000 > leaseEnd) break;
+      const count = await spend();
+      if (count === 0) break;
+      await runOnce(run, count);
+    }
+  }
+  say('stopped');
+  process.exit(0);
 }
 
 async function main(argv: string[]) {
@@ -187,6 +448,10 @@ async function main(argv: string[]) {
       'owner-key-file': { type: 'string' },
       json: { type: 'boolean' },
       lease: { type: 'string' },
+      run: { type: 'string' },
+      cwd: { type: 'string' },
+      'max-runs': { type: 'string' },
+      timeout: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
       version: { type: 'boolean' },
     },
@@ -277,6 +542,8 @@ async function main(argv: string[]) {
     }
     case 'policy':
       return printPolicy(await api('GET', '/v1/policy'));
+    case 'watch':
+      return watch(config, opts);
     case 'contacts': {
       const { contacts } = await api('GET', '/v1/contacts');
       if (contacts.length === 0) return console.log('no contacts');
