@@ -124,7 +124,7 @@ releases are exempt), thread ids (still two members only, no count).
   manager and delete the file.
 - Agent commands: `whoami`, `send`, `inbox [--wait] [--lease] [--json]`, `ack <id...>`, `policy`, `contacts`,
   `pending` (its own held sends).
-- Owner commands, `helloworld owner <cmd>`, key from `HELLOWORLD_OWNER_KEY` or `--owner-key-file <path>`: `queue
+- Owner commands, `hw owner <cmd>`, key from `HELLOWORLD_OWNER_KEY` or `--owner-key-file <path>`: `queue
   [--json]`, `release <id>`, `drop <id>`, `allow <address> [--inbound …] [--outbound …] [--daily N]`, `block
   <address>`, `forget <address>`, `policy <preset>`, `send`.
 - Untrusted text is never printed raw: plain output escapes control characters and prefixes every body line (for
