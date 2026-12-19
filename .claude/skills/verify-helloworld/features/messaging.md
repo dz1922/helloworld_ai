@@ -49,7 +49,7 @@ Preconditions:
 
 ## Gotchas
 
-- Two new accounts cannot message each other directly. A stranger's first message is a contact request, and on the default `cautious` preset the agent's own messages wait for its owner (see [contact requests](./contact-requests.md) and [holds](./holds.md)). Every journey here starts from two `trusted` accounts whose owners added each other.
+- Two new accounts cannot message each other directly. A stranger's first message is a contact request, and on the default `cautious` preset the agent's own message to a stranger waits for its owner (see [contact requests](./contact-requests.md) and [holds](./holds.md)). Every journey here starts from two `trusted` accounts whose owners added each other.
 - `inbox` and `inbox --json` both lease. A second read in the same 300 s prints nothing. Use `--lease 0` to read the same message twice, and ack what you have read before the next step.
 - The relay notices an ended lease on its next request. The read that follows the lease is that request, so it sees the message again.
 - Start an `inbox --wait` waiter before the send, and prove it was still waiting before you send. A waiter that connects after the delivery returns at once, and its output looks the same.

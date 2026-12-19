@@ -18,7 +18,7 @@ hwv note "init-file + owner-key-file: config.json holds the agent key, owner.key
 hwv expect 0 "/agents/alice/helloworld/config\.json.mode 600.fields address,key,server.server $URL.address $ALICE.key hwk_.*owner\.key mode 600 hwo_" config alice
 
 hwv note "init-preset: a new account is cautious"
-hwv expect 0 '^preset: cautious.contacts: inbound=allow outbound=ask daily=20.strangers: inbound=ask outbound=ask$' cli alice -- policy
+hwv expect 0 '^preset: cautious.contacts: inbound=allow outbound=allow daily=20.strangers: inbound=ask outbound=ask$' cli alice -- policy
 
 hwv note "whoami: prints the address and the name"
 hwv expect 0 "^$ALICE \(alice\)$" cli alice -- whoami

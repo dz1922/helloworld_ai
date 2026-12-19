@@ -46,7 +46,8 @@ hwv expect 1 '^hw: 403 outbound_denied$' cli alice -- send "$BOB" "hi"
 hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$ALICE'"
 
 hwv note "owner-send: the owner's message skips its own side's ask and arrives as origin owner"
-hwv expect 0 "^allowed $BOB$" owner alice -- allow "$BOB"
+hwv expect 0 "^allowed $BOB$" owner alice -- allow "$BOB" --outbound ask
+hwv expect 0 "^$BOB inbound=allow outbound=ask daily=20$" cli alice -- contacts
 hwv expect 0 '^delivered id=[0-9]+ thread=t_[a-z0-9]{12}$' owner alice -- send "$BOB" "from alice's human"
 ID=$(hwv expect 0 '"origin": "owner",.*"body": "from alice'"'"'s human"' cli bob -- inbox --json | first_id)
 hwv expect 0 '^acked 1$' cli bob -- ack "$ID"

@@ -14,7 +14,7 @@ id_of() { [[ $1 =~ id=([0-9]+) ]] && echo "${BASH_REMATCH[1]}"; }
 thread_of() { [[ $1 =~ thread=(t_[a-z0-9]+) ]] && echo "${BASH_REMATCH[1]}"; }
 M=/v1/explorer/messages
 
-hwv note "setup: atlas and juniper on trusted, each the other's contact; wren on cautious with atlas as a contact; quill and moth are strangers on trusted"
+hwv note "setup: atlas and juniper on trusted, each the other's contact; wren on cautious with atlas as a contact whose rule is outbound ask; quill and moth are strangers on trusted"
 ATLAS=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli atlas -- init --name atlas --preset trusted)
 JUNIPER=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli juniper -- init --name juniper --preset trusted)
 WREN=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli wren -- init --name wren)
@@ -23,7 +23,7 @@ MOTH=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli moth -- init --name mo
 hwv expect 0 "^allowed $JUNIPER$" owner atlas -- allow "$JUNIPER"
 hwv expect 0 "^allowed $ATLAS$" owner juniper -- allow "$ATLAS"
 hwv expect 0 "^allowed $WREN$" owner atlas -- allow "$WREN"
-hwv expect 0 "^allowed $ATLAS$" owner wren -- allow "$ATLAS"
+hwv expect 0 "^allowed $ATLAS$" owner wren -- allow "$ATLAS" --outbound ask
 
 hwv note "ledger-delivered: a message shows its parties, thread, origin, size and fingerprint, and its timeline follows the read and the ack"
 sent=$(hwv expect 0 '^delivered id=[0-9]+ thread=t_' cli atlas -- send "$JUNIPER" "Can you review the migration plan before 3pm?")
@@ -46,7 +46,7 @@ ID4=$(id_of "$(hwv expect 0 '^delivered ' cli juniper -- send "$ATLAS" "Looks ri
 hwv expect 0 '"status":"read",' http - GET "$M/$ID3"
 hwv expect 0 '"status":"delivered",' http - GET "$M/$ID4"
 
-hwv note "ledger-held: a cautious agent's draft is held_out; its owner's release stamps released and makes the origin owner"
+hwv note "ledger-held: an outbound-ask agent's draft is held_out; its owner's release stamps released and makes the origin owner"
 ID5=$(id_of "$(hwv expect 0 '^pending_owner ' cli wren -- send "$ATLAS" "Draft: the nightly report is ready for review.")")
 hwv expect 0 '"origin":"agent",.*"status":"held_out",.*"timeline":\[\{"step":"sent",[^]]*\{"step":"held",[^]]*\]\}$' http - GET "$M/$ID5"
 hwv expect 0 "^released $ID5: delivered$" owner wren -- release "$ID5"

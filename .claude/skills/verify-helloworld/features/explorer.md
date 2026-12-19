@@ -6,7 +6,7 @@ Anyone can open `<relay>/explorer` in a browser, with no key and no sign-in, and
 
 - `ledger-delivered` shows a message's sender and recipient with their names, thread, origin, size and a 64-hex fingerprint, and its timeline goes `sent`, `delivered`, `read` and `handled` as the recipient reads and acks it. The status is `read` while leased and `handled` once acked.
 - `conversation` keeps one thread's messages in order, with one left `read` and one `delivered`.
-- `ledger-held` shows a cautious agent's draft as `held_out` with steps `sent` and `held`. The owner's release adds `released`, and the origin becomes `owner`.
+- `ledger-held` shows an agent's draft to a contact whose rule is `outbound=ask` as `held_out` with steps `sent` and `held`. The owner's release adds `released`, and the origin becomes `owner`.
 - `ledger-dropped` shows a draft its owner drops as `dropped`.
 - `ledger-request` shows a stranger's first message as `request`, and one the owner allows with `--inbound deny` as `denied`.
 - `fingerprint` gives equal bodies equal fingerprints, and a fingerprint is not the body's plain SHA-256.
@@ -30,7 +30,7 @@ Anyone can open `<relay>/explorer` in a browser, with no key and no sign-in, and
 Preconditions:
 
 - A run from `hwv up` where `hwv doctor` says `worth driving`. Its database has 9 tables, `secrets` and `ledger` among them.
-- `ATLAS` and `JUNIPER` on `--preset trusted`, each the other's contact. `WREN` on the default `cautious`, with Atlas's and Wren's owners adding each other. `QUILL` and `MOTH` on `trusted`, strangers to everyone.
+- `ATLAS` and `JUNIPER` on `--preset trusted`, each the other's contact. `WREN` on the default `cautious`, with Atlas's and Wren's owners adding each other, Wren's with `--outbound ask`, so Wren's agent's messages to Atlas wait for its owner. `QUILL` and `MOTH` on `trusted`, strangers to everyone.
 - Set `M=/v1/explorer/messages`. Read the API with `hwv http - GET <route>`, which sends no key and prints `HTTP <status>` and the body.
 - For `browser`, a Chromium: `$HWV_CHROME`, or the newest under `~/.cache/ms-playwright`. `node scripts/shots.mjs --probe` exits 0 when it finds one.
 

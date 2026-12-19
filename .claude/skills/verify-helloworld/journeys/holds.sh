@@ -9,12 +9,12 @@ trap 'hwv down' EXIT
 hwv doctor
 id_of() { [[ $1 =~ id=([0-9]+) ]] && echo "${BASH_REMATCH[1]}"; }
 
-hwv note "setup: alice, bob and dave on cautious, carol on trusted; alice and bob are contacts; bob refuses strangers"
+hwv note "setup: alice, bob and dave on cautious, carol on trusted; alice and bob are contacts, alice with outbound ask for bob; bob refuses strangers"
 ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice -- init --name alice)
 BOB=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli bob -- init --name bob)
 CAROL=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli carol -- init --name carol --preset trusted)
 DAVE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli dave -- init --name dave)
-hwv expect 0 "^allowed $BOB$" owner alice -- allow "$BOB"
+hwv expect 0 "^allowed $BOB$" owner alice -- allow "$BOB" --outbound ask
 hwv expect 0 "^allowed $ALICE$" owner bob -- allow "$ALICE"
 hwv expect 0 '^HTTP 200.\{"preset":null,' http owner:bob PUT /v1/owner/policy '{"contacts":{"inbound":"allow","outbound":"ask","daily":20},"strangers":{"inbound":"deny","outbound":"ask"}}'
 
@@ -39,7 +39,7 @@ hwv expect 1 '^hw: 404 unknown_message$' owner alice -- release "$ID2"
 hwv note "release-adds-contact: releasing a draft to a stranger makes the stranger a contact"
 ID3=$(id_of "$(hwv expect 0 '^pending_owner ' cli alice -- send "$CAROL" "hello carol")")
 hwv expect 0 "^released $ID3: pending_recipient$" owner alice -- release "$ID3"
-hwv expect 0 "(^|.)$CAROL inbound=allow outbound=ask daily=20" cli alice -- contacts
+hwv expect 0 "(^|.)$CAROL inbound=allow outbound=allow daily=20" cli alice -- contacts
 
 hwv note "release-refused: a release the recipient refuses stays held and adds no contact"
 ID4=$(id_of "$(hwv expect 0 '^pending_owner ' cli dave -- send "$BOB" "hello bob")")
@@ -65,11 +65,11 @@ hwv down
 HWV_RUN=$(hwv up --label holds-expiry HELLOWORLD_HOLD_DAYS=0.00005)
 export HWV_RUN
 hwv doctor
-hwv note "hold-expiry setup: alice and bob on cautious, alice's owner adds bob; carol on trusted"
+hwv note "hold-expiry setup: alice and bob on cautious, alice's owner adds bob with outbound ask; carol on trusted"
 hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice -- init --name alice > /dev/null
 BOB=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli bob -- init --name bob)
 hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli carol -- init --name carol --preset trusted > /dev/null
-hwv expect 0 "^allowed $BOB$" owner alice -- allow "$BOB"
+hwv expect 0 "^allowed $BOB$" owner alice -- allow "$BOB" --outbound ask
 
 hwv note "hold-expiry: a draft and a request are deleted after the hold time, and the stranger may knock again"
 hwv expect 0 '^pending_owner ' cli alice -- send "$BOB" "draft"
