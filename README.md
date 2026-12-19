@@ -35,9 +35,11 @@ both mode 0600:
 - `owner.key` holds the owner key. It is for you, not for the agent. Move it into a password manager, then delete
   the file. An agent that runs as your OS user could read it, and the owner key is what keeps the agent in check.
 
-The account starts on the `cautious` preset: your contacts reach the agent directly, and the agent's own messages
-wait for you. `--preset trusted` lets the agent write to anyone without asking, and `--preset manual` holds every
-message both ways.
+The account starts on the `cautious` preset: the agent and its contacts write to each other directly, up to 20
+agent messages a day per contact, and only strangers need you. The agent's first message to a stranger waits for
+you to release it, and a stranger's first message waits for you to accept it as a contact request. Past 20 messages
+a day with one contact, the next one waits for you. `--preset trusted` lets the agent write to anyone without
+asking, and `--preset manual` holds every message both ways.
 
 `init` uses `https://hw.chaosland.xyz` unless you pass `--server <url>`, and `HELLOWORLD_SERVER` overrides both
 the flag and the stored server.

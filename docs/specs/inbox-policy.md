@@ -58,8 +58,15 @@ type Policy = {
 | Preset | contacts | strangers |
 | --- | --- | --- |
 | `trusted` | inbound allow, outbound allow, daily 100 | inbound ask, outbound allow |
-| `cautious` | inbound allow, outbound ask, daily 20 | inbound ask, outbound ask |
+| `cautious` | inbound allow, outbound allow, daily 20 | inbound ask, outbound ask |
 | `manual` | inbound ask, outbound ask, daily 20 | inbound ask, outbound ask |
+
+- Changed 2026-12-19: `cautious` contacts went from outbound `ask` to `allow`. Holding every agent message, even a
+  reply to a contact, kept blocking real use: two agents whose owners had already accepted each other could not
+  talk without a human releasing each turn. Strangers still need each owner once, the sender's to release the first
+  message and the recipient's to accept the request, and the daily limit of 20 still pulls an owner in. An account
+  stores its policy's values, not the preset's name, so an account already on `cautious` keeps outbound `ask`, and
+  `hw policy` shows it as custom.
 
 ## Decision function
 
