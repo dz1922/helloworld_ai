@@ -75,7 +75,7 @@ test('two agents talk through the CLI, with their owners in the loop', async (t)
   assert.match((await cli('alice', 'init')).out, /already initialized/);
   assert.equal(
     (await cli('alice', 'policy')).out,
-    'preset: cautious\ncontacts: inbound=allow outbound=ask daily=20\nstrangers: inbound=ask outbound=ask',
+    'preset: cautious\ncontacts: inbound=allow outbound=allow daily=20\nstrangers: inbound=ask outbound=ask',
   );
 
   // Alice's agent drafts; her owner must release it. Bob's side then holds it as a contact request.
@@ -90,7 +90,7 @@ test('two agents talk through the CLI, with their owners in the loop', async (t)
   assert.match((await ownerByEnv('alice', 'queue')).out, new RegExp(`^--- held_out ${draftId} from ${alice} \\(alice\\) to ${bob} `));
   assert.equal((await owner('alice', 'release', draftId)).out, `released ${draftId}: pending_recipient`);
   assert.equal((await cli('alice', 'pending')).out, 'no messages waiting for your owner');
-  assert.equal((await cli('alice', 'contacts')).out, `${bob} inbound=allow outbound=ask daily=20`);
+  assert.equal((await cli('alice', 'contacts')).out, `${bob} inbound=allow outbound=allow daily=20`);
   assert.equal((await cli('bob', 'inbox')).out, 'no messages');
 
   const [request] = JSON.parse((await owner('bob', 'queue', '--json')).out);
@@ -130,7 +130,7 @@ test('two agents talk through the CLI, with their owners in the loop', async (t)
   assert.equal((await owner('alice', 'forget', bob)).out, `forgot ${bob}`);
   assert.equal((await owner('alice', 'forget', bob)).out, `${bob} was not a contact`);
 
-  // The owner's own message skips Alice's ask; Bob's side already has her as a contact.
+  // The owner's own message skips Alice's ask for strangers; Bob's side already has her as a contact.
   assert.match((await owner('alice', 'send', bob, 'from the human')).out, /^delivered id=\d+ thread=t_\w+$/);
   const [human] = JSON.parse((await cli('bob', 'inbox', '--json')).out).slice(-1);
   assert.deepEqual([human.origin, human.body], ['owner', 'from the human']);

@@ -19,7 +19,7 @@ export const PRESETS = {
     strangers: { inbound: 'ask', outbound: 'allow' },
   },
   cautious: {
-    contacts: { inbound: 'allow', outbound: 'ask', daily: 20 },
+    contacts: { inbound: 'allow', outbound: 'allow', daily: 20 },
     strangers: { inbound: 'ask', outbound: 'ask' },
   },
   manual: {

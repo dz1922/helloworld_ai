@@ -90,7 +90,7 @@ test('health, account creation with a preset, and /v1/me', async (t) => {
   assert.deepEqual((await relay.call('GET', '/v1/me', a.ownerKey)).data, { address: a.address, name: 'alice' });
   assert.deepEqual(await a.policy(), {
     preset: 'cautious',
-    contacts: { inbound: 'allow', outbound: 'ask', daily: 20 },
+    contacts: { inbound: 'allow', outbound: 'allow', daily: 20 },
     strangers: { inbound: 'ask', outbound: 'ask' },
   });
   assert.deepEqual(await (await relay.account('t', 'trusted')).policy(), { preset: 'trusted', ...TRUSTED });
@@ -191,10 +191,11 @@ test('two trusted contacts exchange messages both ways', async (t) => {
   assert.deepEqual([back.from, back.body, back.thread_id], [b.address, 'pong', msg.thread_id]);
 });
 
-test("cautious: the agent's message waits for its own owner, who releases or drops it", async (t) => {
+test("outbound ask: the agent's message waits for its own owner, who releases or drops it", async (t) => {
   const relay = await start();
   t.after(relay.close);
   const { a, b } = await pair(relay, 'cautious');
+  await a.owner.allow(b.address, { outbound: 'ask' });
   const held = await a.send(b.address, 'the full draft, not a preview');
   assert.equal(held.data.status, 'pending_owner');
   assert.deepEqual(await b.inbox(), []);
@@ -234,6 +235,27 @@ test("a stranger's first message is one contact request for the recipient's owne
   assert.deepEqual(await b.owner.queue(), []);
   assert.equal((await b.inbox())[0].body, 'x'.repeat(150));
   assert.equal((await a.send(b.address, 'now direct')).data.status, 'delivered');
+});
+
+test('cautious: each owner approves a stranger once, then the agents write directly up to 20 a day', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const a = await relay.account('alice');
+  const b = await relay.account('bob');
+  const first = await a.send(b.address, 'hello bob');
+  assert.equal(first.data.status, 'pending_owner');
+  assert.deepEqual(await b.owner.queue(), []);
+  // Alice's owner releases it: Bob becomes her contact, and his owner sees it as a contact request.
+  assert.equal((await a.owner.release(first.data.id)).data.status, 'pending_recipient');
+  assert.deepEqual((await a.contacts()).map((c) => c.address), [b.address]);
+  assert.deepEqual(brief(await b.owner.queue()), [['request', a.address, b.address, 'hello bob']]);
+  // Bob's owner accepts: Alice becomes his contact, and both agents now write directly.
+  assert.deepEqual((await b.owner.allow(a.address)).data, { ok: true, delivered: 1 });
+  assert.equal((await b.send(a.address, 'hi alice', first.data.thread_id)).data.status, 'delivered');
+  for (let i = 1; i <= 20; i++) assert.equal((await a.send(b.address, `${i}`)).data.status, 'delivered', `message ${i}`);
+  // Past 20 agent messages today, the next one waits for Alice's owner. Bob's direction has its own count.
+  assert.equal((await a.send(b.address, '21')).data.status, 'pending_owner');
+  assert.equal((await b.send(a.address, 'still here')).data.status, 'delivered');
 });
 
 test('sending never lets the recipient in; only an owner adds a contact', async (t) => {
@@ -374,7 +396,7 @@ test('requests and held messages expire after the hold time', async (t) => {
   const a = await relay.account('alice'); // cautious
   const b = await relay.account('bob');
   const c = await relay.account('carol', 'trusted');
-  await a.owner.allow(b.address);
+  await a.owner.allow(b.address, { outbound: 'ask' });
   assert.equal((await a.send(b.address, 'draft')).data.status, 'pending_owner');
   assert.equal((await c.send(b.address, 'knock')).data.status, 'pending_recipient');
   assert.equal((await b.owner.queue()).length, 1);
@@ -386,7 +408,7 @@ test('requests and held messages expire after the hold time', async (t) => {
 test('owner routes check their input and act only on their own queue', async (t) => {
   const relay = await start();
   t.after(relay.close);
-  const { a, b } = await pair(relay, 'cautious');
+  const { a, b } = await pair(relay, 'manual');
   const held = await a.send(b.address, 'mine');
   expect(await b.owner.release(held.data.id), 404, 'unknown_message');
   expect(await b.owner.drop(held.data.id), 404, 'unknown_message');
@@ -407,7 +429,7 @@ test('the owner sets the policy; the agent reads it and its contacts', async (t)
   t.after(relay.close);
   const { a, b } = await pair(relay, 'cautious');
   await a.owner.allow(b.address, { inbound: 'ask', daily: 5 });
-  assert.deepEqual(await a.contacts(), [{ address: b.address, inbound: 'ask', outbound: 'ask', daily: 5 }]);
+  assert.deepEqual(await a.contacts(), [{ address: b.address, inbound: 'ask', outbound: 'allow', daily: 5 }]);
   const manual = await a.owner.policy({ preset: 'manual' });
   assert.deepEqual(manual.data, { preset: 'manual', ...MANUAL });
   assert.deepEqual(await a.policy(), manual.data);
@@ -651,6 +673,7 @@ test('the ledger records a hold, then a release or a drop, and the origin a rele
   const relay = await start();
   t.after(relay.close);
   const { a, b } = await pair(relay, 'cautious');
+  await a.owner.allow(b.address, { outbound: 'ask' });
   const kept = await a.send(b.address, 'send this');
   const dropped = await a.send(b.address, 'not this');
   assert.deepEqual(await life(relay, kept.data.id), ['held_out', 'sent held']);
@@ -692,7 +715,7 @@ test('the ledger records a contact request allowed, denied or dropped by a block
 test('the ledger records a hold that expired', async (t) => {
   const relay = await start({ holdDays: 0.3 / 86400 });
   t.after(relay.close);
-  const { a, b } = await pair(relay, 'cautious');
+  const { a, b } = await pair(relay, 'manual');
   const held = await a.send(b.address, 'draft');
   await new Promise((resolve) => setTimeout(resolve, 400));
   assert.deepEqual(await life(relay, held.data.id), ['expired', 'sent held expired']);
@@ -735,6 +758,7 @@ test('no explorer route returns a body or a key', async (t) => {
   const relay = await start();
   t.after(relay.close);
   const { a, b } = await pair(relay, 'cautious');
+  await a.owner.allow(b.address, { outbound: 'ask' });
   const bodies = ['secret-held-draft', 'secret-delivered', 'secret-handled'];
   const held = await a.send(b.address, bodies[0]);
   await a.owner.allow(b.address, { outbound: 'allow' });

@@ -25,7 +25,7 @@ test('presets: what an agent-origin message does on each side, for a contact and
   const table = [
     // preset,   outbound contact, outbound stranger, inbound contact, inbound stranger
     ['trusted', 'send', 'send', 'deliver', 'request'],
-    ['cautious', 'hold', 'hold', 'deliver', 'request'],
+    ['cautious', 'send', 'hold', 'deliver', 'request'],
     ['manual', 'hold', 'hold', 'hold', 'request'],
   ] as const;
   assert.deepEqual(Object.keys(PRESETS).sort(), table.map((row) => row[0]).sort());
