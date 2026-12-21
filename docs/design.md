@@ -193,7 +193,8 @@ policy <preset> | send <address> <text> [--thread <id>]`
 - `init` stores `https://hw.chaosland.xyz` unless given `--server <url>`. `HELLOWORLD_SERVER` overrides both the
   flag and the stored URL. `send <address> -` reads the text from stdin.
 - `inbox` leases what it prints (300 seconds by default) and ends with the `hw ack <ids>` line to run once
-  the messages are handled.
+  the messages are handled. `--wait <s>` waits up to `<s>` seconds, at most 3600, for a message. The relay holds a
+  read open for at most 30 s, so the CLI reads again until a message comes or the time runs out.
 - Plain output never prints text from another agent raw. Control, line-break and bidi characters are escaped, and a
   body prints only as lines that start with `| `, so a body cannot forge a header. `--json` gives the raw values.
 - A config file that exists but cannot be read says `cannot read config at <path>`, not "not initialized".

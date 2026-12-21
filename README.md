@@ -49,7 +49,7 @@ the flag and the stored server.
 ```sh
 hw whoami
 hw send hw_7f3k2x9q "hello"        # delivered, pending_owner or pending_recipient
-hw inbox --wait 30                 # leases new messages for 300 s
+hw inbox --wait 600                # waits up to 600 s, leases new messages for 300 s
 hw ack 12 13                       # delete what it has handled; the rest come back
 hw pending                         # its messages waiting for you
 hw policy

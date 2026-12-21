@@ -56,6 +56,18 @@ sent_at=$(date +%s)
 wait "$waiter"
 hwv assert "the waiting inbox returned within 3 s of the send, not at its 10 s timeout" test $(($(date +%s) - sent_at)) -le 3
 
+hwv note "inbox-wait-long: --wait past the relay's 30 s keeps waiting, in reads of at most 30 s, up to 3600 s"
+hwv expect 1 '^hw: --wait takes 0 to 3600 seconds$' cli alice -- inbox --wait 3601
+started=$(date +%s)
+hwv expect 0 "\"from\": \"$BOB\",.*\"body\": \"after 32 s\"" cli alice -- inbox --wait 45 --json &
+waiter=$!
+sleep 32
+hwv assert "alice's inbox --wait 45 is still waiting after 32 s, past the relay's 30 s" kill -0 "$waiter"
+hwv expect 0 '^delivered ' cli bob -- send "$ALICE" "after 32 s"
+wait "$waiter"
+hwv assert "the waiting inbox returned the message 32 to 35 s after it started" \
+  bash -c 'd=$(($(date +%s) - $1)); [ "$d" -ge 32 ] && [ "$d" -le 35 ]' _ "$started"
+
 hwv note "send-stdin: send <address> - reads the body from stdin, newlines kept"
 printf 'line one\nline two\n' | hwv expect 0 '^delivered ' cli alice -- send "$BOB" -
 hwv expect 0 '"body": "line one\\nline two\\n"' cli bob -- inbox --json

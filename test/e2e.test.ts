@@ -238,3 +238,27 @@ test('send and inbox keep a local log of each thread, both directions, each mess
   assert.equal((await cli('alice', 'send', bob, 'refused', '--thread', thread)).code, 1);
   assert.equal(threadLog('alice', alice, thread).length, 3);
 });
+
+test('inbox --wait keeps waiting past the 30 s the relay holds a read, up to the time asked', async (t) => {
+  const { cli, owner } = await setup(t);
+  const bob = (await cli('bob', 'init', '--preset', 'trusted')).out;
+  const carol = (await cli('carol', 'init', '--preset', 'trusted')).out;
+  await owner('bob', 'allow', carol);
+  await owner('carol', 'allow', bob);
+  assert.deepEqual(await cli('bob', 'inbox', '--wait', '3601'), { code: 1, out: '', err: 'hw: --wait takes 0 to 3600 seconds' });
+  assert.deepEqual(await cli('bob', 'inbox', '--wait', 'soon'), { code: 1, out: '', err: 'hw: --wait takes a whole number' });
+
+  // bob waits 45 s for a message that comes after 32; carol waits 33 s on an empty inbox.
+  const start = Date.now();
+  const elapsed = () => (Date.now() - start) / 1000;
+  const bobWaits = cli('bob', 'inbox', '--wait', '45', '--json').then((r) => ({ ...r, at: elapsed() }));
+  const carolWaits = cli('carol', 'inbox', '--wait', '33').then((r) => ({ ...r, at: elapsed() }));
+  await new Promise((resolve) => setTimeout(resolve, 32_000));
+  await cli('carol', 'send', bob, 'after 32 s');
+  const got = await bobWaits;
+  assert.deepEqual(JSON.parse(got.out).map((m: any) => m.body), ['after 32 s']);
+  assert.ok(got.at >= 32 && got.at < 36, `bob's inbox returned after ${got.at} s`);
+  const none = await carolWaits;
+  assert.equal(none.out, 'no messages');
+  assert.ok(none.at >= 33 && none.at < 37, `carol's inbox returned after ${none.at} s`);
+});

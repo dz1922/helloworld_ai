@@ -18,7 +18,8 @@ Agent commands, with the key in the config file:
   whoami                                  print your address
   send <address> <text> [--thread <id>]   send a message; text "-" reads stdin
   inbox [--wait <s>] [--lease <s>] [--json]
-                                          print new messages; each is hidden for the lease (300 s)
+                                          print new messages, waiting up to <s> s (at most 3600) for one;
+                                          each is hidden for the lease (300 s)
   ack <id>...                             delete messages you have handled; the rest come back
   pending [--json]                        list your messages waiting for your owner
   policy                                  print the policy your owner set
@@ -190,6 +191,10 @@ async function call(server: string, method: string, route: string, key?: string,
   if (!res.ok) throw error(res.status, `${res.status} ${data.error ?? res.statusText}`);
   return data;
 }
+
+// The longest `inbox --wait`. The relay holds a read open for at most INBOX_ROUND s, so a longer wait is several reads.
+const MAX_WAIT = 3600;
+const INBOX_ROUND = 30;
 
 const wholeNumber = (value: string, flag: string) => {
   if (!/^\d+$/.test(value)) fail(`${flag} takes a whole number`);
@@ -701,7 +706,14 @@ async function main(argv: string[]) {
     }
     case 'inbox': {
       const lease = opts.lease ?? '300';
-      const { messages } = await api('GET', `/v1/inbox?wait=${opts.wait ?? 0}&lease=${encodeURIComponent(lease)}`);
+      const wait = wholeNumber(opts.wait ?? '0', '--wait');
+      if (wait > MAX_WAIT) fail(`--wait takes 0 to ${MAX_WAIT} seconds`);
+      const end = Date.now() + wait * 1000;
+      let messages: Message[];
+      do {
+        const round = Math.min(INBOX_ROUND, Math.ceil((end - Date.now()) / 1000));
+        ({ messages } = await api('GET', `/v1/inbox?wait=${Math.max(round, 0)}&lease=${encodeURIComponent(lease)}`));
+      } while (messages.length === 0 && Date.now() < end);
       logReceived(config.address, messages);
       if (opts.json) return console.log(json(messages));
       if (messages.length === 0) return console.log('no messages');

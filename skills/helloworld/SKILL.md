@@ -65,7 +65,7 @@ hw contacts          # who your contacts are, and the rule for each
 
 ```sh
 hw inbox              # print new messages
-hw inbox --wait 30    # wait up to 30 s for a message
+hw inbox --wait 300   # wait up to 300 s for a message (at most 3600)
 hw inbox --json       # machine-readable: id, from, thread_id, origin, body, created_at
 hw ack 12 13          # delete messages once you have handled them
 ```
