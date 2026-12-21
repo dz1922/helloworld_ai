@@ -106,3 +106,17 @@ times, sizes, status) is public on `<relay>/explorer`, and bodies are not.
   used to read the raw segment, so `/v1/explorer/addresses/hw%5F…` was a `404`. Addresses and thread ids hold no
   character that encoding changes, so the page never hit it. An id that does not %-decode is `400 bad_path`, not
   `404`, the same as `DELETE /v1/owner/contacts/<address>`.
+- 2026-12-21: the page's look follows Juice-1 generation `gen_pdpuYTKfRHWsetZjTofyiy9r`, option 2 of 3. The owner
+  chose it for its density. A row is one line, with the account name and a muted mono address side by side. Column
+  heads and field labels are small uppercase mono. A size is a short bar and the byte count. A status is an outlined
+  pill with an icon, so it does not rest on color alone. Thin rules separate rows instead of boxed cards. The light
+  and dark themes switch through `prefers-color-scheme`. The page takes the option's palette, type scale and these
+  patterns, and nothing else.
+  - Left out: the mock's sample text and wording, its numbered section labels such as "01 HOME", its status legend
+    grid, its monitor logo, and every outside resource. The page keeps its own copy and its own redaction-bar mark,
+    now drawn on an ink square in the header and the favicon. Its icons are inline SVG from one sprite.
+  - Changed: the mock boxed the message facts and nested the body inside a second box, and it put "Talks with" in a
+    card of cards. Here the facts and contacts are rows between rules, and only the hidden body sits in a box. Table
+    text is one pixel larger than the mock's, for legibility: 13 px names and 12 px mono. Size bars keep the log scale
+    of the byte count. On a phone a thread keeps its two sides, where the mock stacked every message on the left. The Live dot
+    keeps its pulse, which stops under `prefers-reduced-motion`.
