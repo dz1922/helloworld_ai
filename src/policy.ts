@@ -9,7 +9,8 @@ export type Policy = {
 // A row of the contacts table: the address is a known contact, and a null field follows policy.contacts.
 export type Contact = { [K in keyof Rule]: Rule[K] | null };
 export type Origin = 'agent' | 'owner';
-// sentToday: agent-origin messages from this sender to this recipient that left the sender this UTC day.
+// origin: who sends it on the sender's side. A release is the owner's act, so it is 'owner' though the agent wrote the
+// text. sentToday: the messages that left this sender for this recipient this UTC day without its owner.
 export type Facts = { origin: Origin; sentToday: number; hasPendingRequest: boolean };
 export type Refusal = 'blocked' | 'not_accepting' | 'awaiting_approval';
 

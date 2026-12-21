@@ -39,7 +39,7 @@ hwv expect 0 '\| first' cli bob -- inbox --lease 0
 hwv expect 0 '\| first' cli bob -- inbox
 hwv expect 0 '^acked 1$' cli bob -- ack "$FIRST"
 ANSWER=$(id "$(hwv expect 0 '^delivered ' cli bob -- send "$ALICE" "answered by hand" --thread "$T1")")
-hwv expect 0 "^\{\"dir\":\"in\",\"id\":$FIRST,\"from\":\"$ALICE\",\"to\":\"$BOB\",\"body\":\"first\",\"origin\":\"agent\",\"at\":\"[^\"]+\"\}.\{\"dir\":\"out\",\"id\":$ANSWER,\"from\":\"$BOB\",\"to\":\"$ALICE\",\"body\":\"answered by hand\",\"origin\":\"agent\",\"status\":\"delivered\",\"at\":\"[^\"]+\"\}$" state bob "threads/$T1.jsonl"
+hwv expect 0 "^\{\"dir\":\"in\",\"id\":$FIRST,\"from\":\"$ALICE\",\"to\":\"$BOB\",\"body\":\"first\",\"origin\":\"agent\",\"released\":false,\"at\":\"[^\"]+\"\}.\{\"dir\":\"out\",\"id\":$ANSWER,\"from\":\"$BOB\",\"to\":\"$ALICE\",\"body\":\"answered by hand\",\"origin\":\"agent\",\"status\":\"delivered\",\"at\":\"[^\"]+\"\}$" state bob "threads/$T1.jsonl"
 hwv expect 0 '\| answered by hand' cli alice -- inbox
 hwv expect 0 '^acked 1$' cli alice -- ack "$ANSWER"
 

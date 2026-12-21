@@ -88,6 +88,14 @@ CREATE INDEX IF NOT EXISTS ledger_recipient ON ledger (recipient, seq);
 CREATE INDEX IF NOT EXISTS ledger_thread ON ledger (thread_id, seq);
 CREATE INDEX IF NOT EXISTS ledger_sent ON ledger (sent_at);
 `;
+// Columns added after their table shipped. CREATE TABLE IF NOT EXISTS leaves an existing table as it was, so each start
+// adds the ones a database lacks, and the rows already there take the default.
+// `released`: the sender's owner let the agent's held_out message out. The agent wrote it, so its origin stays agent.
+// The ledger's `released_at` is a step, stamped by either owner's release.
+const ADDED = [
+  ['messages', 'released', 'INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1))'],
+  ['ledger', 'released', 'INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1))'],
+];
 
 type Status = 'request' | 'held_in' | 'held_out' | 'delivered' | 'leased';
 // The explorer's public record of a message: one ledger row, written in the transaction of each change to the
@@ -127,6 +135,8 @@ class HttpError extends Error {
 }
 
 const hash = (key: string) => crypto.createHash('sha256').update(key).digest('hex');
+// SQLite stores `released` as 0 or 1, and the API gives a boolean.
+const marked = <T extends { released: number }>(m: T) => ({ ...m, released: m.released === 1 });
 const now = () => new Date().toISOString();
 const today = () => now().slice(0, 10);
 const randomId = (prefix: string, length: number) => {
@@ -242,6 +252,10 @@ export function createRelay(config: Config): http.Server {
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec(SCHEMA);
   const q = (sql: string) => db.prepare(sql);
+  for (const [table, column, definition] of ADDED) {
+    const columns = q(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!columns.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
   // A body's public fingerprint is keyed, so nobody can confirm a guess at a short body by hashing it.
   q("INSERT OR IGNORE INTO secrets (name, value) VALUES ('fingerprint', ?)").run(crypto.randomBytes(32));
   const fingerprintKey = (q("SELECT value FROM secrets WHERE name = 'fingerprint'").get() as { value: Uint8Array }).value;
@@ -344,10 +358,10 @@ export function createRelay(config: Config): http.Server {
     tx(() => {
       const messages = q(
         `UPDATE messages SET status = 'leased', expires_at = ? WHERE recipient = ? AND status = 'delivered'
-         RETURNING id, sender AS "from", thread_id, origin, body, created_at`,
-      ).all(new Date(Date.now() + seconds * 1000).toISOString(), address) as { id: number }[];
+         RETURNING id, sender AS "from", thread_id, origin, released, body, created_at`,
+      ).all(new Date(Date.now() + seconds * 1000).toISOString(), address) as { id: number; released: number }[];
       for (const { id } of messages) track(id, 'read');
-      return messages.sort((x, y) => x.id - y.id);
+      return messages.map(marked).sort((x, y) => x.id - y.id);
     });
 
   // The message leaves its sender. The recipient's policy places it or refuses it; a stranger recipient becomes the
@@ -412,10 +426,12 @@ export function createRelay(config: Config): http.Server {
   function release(owner: string, id: unknown): { id: number; status: Status; recipient: string } {
     const m = queued(owner, id);
     if (m.status === 'held_out') {
-      // The sender's owner sends it on as their own message; the recipient's policy still applies.
+      // The sender's owner sends it on. Their release is their own act on their side, so it skips that side's daily
+      // count as their own message would; the recipient's policy still applies. The agent wrote the text, so the
+      // message keeps origin agent and is marked released.
       const status = leave(owner, m.recipient, facts(owner, m.recipient, 'owner'));
-      q("UPDATE messages SET status = ?, expires_at = ?, origin = 'owner' WHERE id = ?").run(status, expiry(status), m.id);
-      q("UPDATE ledger SET origin = 'owner' WHERE seq = ?").run(m.id);
+      q('UPDATE messages SET status = ?, expires_at = ?, released = 1 WHERE id = ?').run(status, expiry(status), m.id);
+      q('UPDATE ledger SET released = 1 WHERE seq = ?').run(m.id);
       track(m.id, status, true);
       return { id: m.id, status, recipient: m.recipient };
     }
@@ -459,6 +475,7 @@ export function createRelay(config: Config): http.Server {
     to: { address: m.recipient, name: m.recipient_name },
     thread_id: m.thread_id,
     origin: m.origin,
+    released: m.released === 1,
     size: m.size,
     fingerprint: m.fingerprint,
     status: m.status,
@@ -663,10 +680,10 @@ export function createRelay(config: Config): http.Server {
 
     if (method === 'GET' && path === '/v1/owner/queue') {
       const queue = q(
-        `SELECT m.id, m.status, m.sender AS "from", a.name, m.recipient AS "to", m.thread_id, m.origin, m.body,
+        `SELECT m.id, m.status, m.sender AS "from", a.name, m.recipient AS "to", m.thread_id, m.origin, m.released, m.body,
          m.created_at, m.expires_at FROM messages m JOIN accounts a ON a.address = m.sender WHERE ${QUEUED} ORDER BY m.id`,
-      ).all(me, me);
-      return { queue };
+      ).all(me, me) as { released: number }[];
+      return { queue: queue.map(marked) };
     }
 
     if (method === 'POST' && path === '/v1/owner/release') {

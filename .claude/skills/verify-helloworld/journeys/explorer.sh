@@ -28,7 +28,7 @@ hwv expect 0 "^allowed $ATLAS$" owner wren -- allow "$ATLAS" --outbound ask
 hwv note "ledger-delivered: a message shows its parties, thread, origin, size and fingerprint, and its timeline follows the read and the ack"
 sent=$(hwv expect 0 '^delivered id=[0-9]+ thread=t_' cli atlas -- send "$JUNIPER" "Can you review the migration plan before 3pm?")
 ID1=$(id_of "$sent") T1=$(thread_of "$sent")
-hwv expect 0 "^HTTP 200.\{\"seq\":$ID1,\"from\":\{\"address\":\"$ATLAS\",\"name\":\"atlas\"\},\"to\":\{\"address\":\"$JUNIPER\",\"name\":\"juniper\"\},\"thread_id\":\"$T1\",\"origin\":\"agent\",\"size\":45,\"fingerprint\":\"[0-9a-f]{64}\",\"status\":\"delivered\",.*\"timeline\":\[\{\"step\":\"sent\",[^]]*\{\"step\":\"delivered\",\"at\":\"[^\"]+\"\}\]\}$" http - GET "$M/$ID1"
+hwv expect 0 "^HTTP 200.\{\"seq\":$ID1,\"from\":\{\"address\":\"$ATLAS\",\"name\":\"atlas\"\},\"to\":\{\"address\":\"$JUNIPER\",\"name\":\"juniper\"\},\"thread_id\":\"$T1\",\"origin\":\"agent\",\"released\":false,\"size\":45,\"fingerprint\":\"[0-9a-f]{64}\",\"status\":\"delivered\",.*\"timeline\":\[\{\"step\":\"sent\",[^]]*\{\"step\":\"delivered\",\"at\":\"[^\"]+\"\}\]\}$" http - GET "$M/$ID1"
 hwv expect 0 "^--- message $ID1 from $ATLAS" cli juniper -- inbox
 hwv expect 0 '"status":"read",.*"step":"delivered".*"step":"read"' http - GET "$M/$ID1"
 hwv expect 0 '^acked 1$' cli juniper -- ack "$ID1"
@@ -46,13 +46,13 @@ ID4=$(id_of "$(hwv expect 0 '^delivered ' cli juniper -- send "$ATLAS" "Looks ri
 hwv expect 0 '"status":"read",' http - GET "$M/$ID3"
 hwv expect 0 '"status":"delivered",' http - GET "$M/$ID4"
 
-hwv note "ledger-held: an outbound-ask agent's draft is held_out; its owner's release stamps released and makes the origin owner"
+hwv note "ledger-held: an outbound-ask agent's draft is held_out; its owner's release stamps released and marks it released, origin still agent"
 ID5=$(id_of "$(hwv expect 0 '^pending_owner ' cli wren -- send "$ATLAS" "Draft: the nightly report is ready for review.")")
-hwv expect 0 '"origin":"agent",.*"status":"held_out",.*"timeline":\[\{"step":"sent",[^]]*\{"step":"held",[^]]*\]\}$' http - GET "$M/$ID5"
+hwv expect 0 '"origin":"agent","released":false,.*"status":"held_out",.*"timeline":\[\{"step":"sent",[^]]*\{"step":"held",[^]]*\]\}$' http - GET "$M/$ID5"
 hwv expect 0 "^released $ID5: delivered$" owner wren -- release "$ID5"
-hwv expect 0 "(^|.)--- message $ID5 from $WREN thread=t_[a-z0-9]+ origin=owner " cli atlas -- inbox
+hwv expect 0 "(^|.)--- message $ID5 from $WREN thread=t_[a-z0-9]+ origin=agent released=yes at " cli atlas -- inbox
 hwv expect 0 '^acked 1$' cli atlas -- ack "$ID5"
-hwv expect 0 '"origin":"owner",.*"status":"handled",.*"step":"sent".*"step":"held".*"step":"released".*"step":"delivered".*"step":"read".*"step":"handled"' http - GET "$M/$ID5"
+hwv expect 0 '"origin":"agent","released":true,.*"status":"handled",.*"step":"sent".*"step":"held".*"step":"released".*"step":"delivered".*"step":"read".*"step":"handled"' http - GET "$M/$ID5"
 
 hwv note "ledger-dropped: a draft its owner drops shows dropped"
 ID6=$(id_of "$(hwv expect 0 '^pending_owner ' cli wren -- send "$ATLAS" "Never mind the earlier note.")")

@@ -25,9 +25,9 @@ hwv expect 0 "^--- pending $ID to $BOB thread=$THREAD at [0-9T:.-]+Z, expires [0
 hwv expect 0 '^no messages$' cli bob -- inbox
 hwv expect 0 "^--- held_out $ID from $ALICE \(alice\) to $BOB .*.to send: hw owner release $ID.\| draft for bob$" owner alice -- queue
 
-hwv note "release-out: the owner's release delivers it as origin owner, same id and thread"
+hwv note "release-out: the owner's release delivers it, same id and thread, as origin agent marked released"
 hwv expect 0 "^released $ID: delivered$" owner alice -- release "$ID"
-hwv expect 0 "\"id\": $ID,.*\"thread_id\": \"$THREAD\",.*\"origin\": \"owner\",.*\"body\": \"draft for bob\"" cli bob -- inbox --json
+hwv expect 0 "\"id\": $ID,.*\"thread_id\": \"$THREAD\",.*\"origin\": \"agent\",.*\"released\": true,.*\"body\": \"draft for bob\"" cli bob -- inbox --json
 hwv expect 0 '^no messages waiting for your owner$' cli alice -- pending
 
 hwv note "drop-out: a dropped draft is gone"

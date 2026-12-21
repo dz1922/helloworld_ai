@@ -167,10 +167,10 @@ test('the relay stamps origin from the key that sent, not from the request body'
   await relay.call('POST', '/v1/messages', a.key, { to: b.address, body: 'from the agent', origin: 'owner' });
   assert.equal((await a.owner.send(b.address, 'from the owner')).data.status, 'delivered');
   assert.deepEqual(
-    (await b.inbox()).map((m) => [m.from, m.origin, m.body]),
+    (await b.inbox()).map((m) => [m.from, m.origin, m.released, m.body]),
     [
-      [a.address, 'agent', 'from the agent'],
-      [a.address, 'owner', 'from the owner'],
+      [a.address, 'agent', false, 'from the agent'],
+      [a.address, 'owner', false, 'from the owner'],
     ],
   );
 });
@@ -208,7 +208,7 @@ test("outbound ask: the agent's message waits for its own owner, who releases or
   assert.deepEqual(await a.sent(), []);
   assert.deepEqual(await a.owner.queue(), []);
   const [msg] = await b.inbox();
-  assert.deepEqual([msg.id, msg.origin, msg.thread_id], [held.data.id, 'owner', held.data.thread_id]);
+  assert.deepEqual([msg.id, msg.origin, msg.released, msg.thread_id], [held.data.id, 'agent', true, held.data.thread_id]);
 
   const dropped = await a.send(b.address, 'never mind');
   assert.deepEqual((await a.owner.drop(dropped.data.id)).data, { ok: true });
@@ -216,6 +216,64 @@ test("outbound ask: the agent's message waits for its own owner, who releases or
   expect(await a.owner.release(dropped.data.id), 404, 'unknown_message');
   // The owner's own message is the approval: it does not wait.
   assert.equal((await a.owner.send(b.address, 'from the owner')).data.status, 'delivered');
+});
+
+test("a message its sender's owner released keeps origin agent, is marked released, and still meets the recipient's policy", async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const { a, b } = await pair(relay, 'cautious');
+  await a.owner.allow(b.address, { outbound: 'ask', daily: 1 });
+  await b.owner.allow(a.address, { inbound: 'ask' });
+  const held = await a.send(b.address, 'written by the agent');
+  assert.equal((await a.owner.release(held.data.id)).data.status, 'pending_recipient');
+  // The recipient's owner sees who wrote it and who let it out, and holds it by their own rule.
+  const [waiting] = await b.owner.queue();
+  assert.deepEqual(
+    [waiting.id, waiting.status, waiting.origin, waiting.released, waiting.body],
+    [held.data.id, 'held_in', 'agent', true, 'written by the agent'],
+  );
+  await b.owner.release(held.data.id);
+  const [msg] = await b.inbox();
+  assert.deepEqual([msg.id, msg.origin, msg.released, msg.body], [held.data.id, 'agent', true, 'written by the agent']);
+
+  // The release was the owner's act: it did not count toward Alice's daily number of 1 for Bob.
+  await a.owner.allow(b.address, { outbound: 'allow', daily: 1 });
+  await b.owner.allow(a.address);
+  const next = await a.send(b.address, 'the first one today the agent sent on its own');
+  assert.equal(next.data.status, 'delivered');
+  assert.equal((await a.send(b.address, 'past the daily number')).data.status, 'pending_owner');
+  assert.deepEqual((await b.inbox()).map((m) => [m.origin, m.released]), [['agent', false]]);
+});
+
+test('a database from before the released mark gets its columns on start, and its messages read as not released', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const db = path.join(dir, 'relay.db');
+  const first = await start({ db });
+  let a, b, old;
+  try {
+    ({ a, b } = await pair(first));
+    old = await a.send(b.address, 'sent before the upgrade');
+  } finally {
+    await first.close();
+  }
+  const raw = new DatabaseSync(db);
+  raw.exec('ALTER TABLE messages DROP COLUMN released; ALTER TABLE ledger DROP COLUMN released;');
+  raw.close();
+
+  const again = await start({ db });
+  t.after(again.close);
+  const inbox = (await again.call('GET', '/v1/inbox', b.key)).data.messages;
+  assert.deepEqual(
+    inbox.map((m: any) => [m.id, m.origin, m.released, m.body]),
+    [[old.data.id, 'agent', false, 'sent before the upgrade']],
+  );
+  const row = await explore(again, `/messages/${old.data.id}`);
+  assert.deepEqual([row.origin, row.released, row.status], ['agent', false, 'read']);
+  await again.call('POST', '/v1/owner/contacts', a.ownerKey, { address: b.address, outbound: 'ask' });
+  const held = (await again.call('POST', '/v1/messages', a.key, { to: b.address, body: 'after' })).data;
+  assert.equal((await again.call('POST', '/v1/owner/release', a.ownerKey, { id: held.id })).data.status, 'delivered');
+  assert.equal((await explore(again, `/messages/${held.id}`)).released, true);
 });
 
 test("a stranger's first message is one contact request for the recipient's owner", async (t) => {
@@ -314,8 +372,8 @@ test('per-contact actions: outbound deny refuses, inbound ask holds for the reci
   assert.deepEqual(await a.owner.queue(), [], "the sender's owner does not see the recipient's hold");
   assert.deepEqual((await b.owner.release(held.data.id)).data, { id: held.data.id, status: 'delivered' });
   assert.deepEqual(
-    (await b.inbox()).map((m) => [m.body, m.origin]),
-    [['for your owner first', 'agent']],
+    (await b.inbox()).map((m) => [m.body, m.origin, m.released]),
+    [['for your owner first', 'agent', false]],
   );
 });
 
@@ -673,7 +731,7 @@ test('the ledger follows a message that is delivered, read, read again after its
   assert.deepEqual(steps.map((s: any) => s.at), steps.map((s: any) => s.at).sort());
 });
 
-test('the ledger records a hold, then a release or a drop, and the origin a release gives', async (t) => {
+test('the ledger records a hold, then a release or a drop, and which release marks a message released', async (t) => {
   const relay = await start();
   t.after(relay.close);
   const { a, b } = await pair(relay, 'cautious');
@@ -684,7 +742,8 @@ test('the ledger records a hold, then a release or a drop, and the origin a rele
   await a.owner.release(kept.data.id);
   await a.owner.drop(dropped.data.id);
   assert.deepEqual(await life(relay, kept.data.id), ['delivered', 'sent held released delivered']);
-  assert.equal((await explore(relay, `/messages/${kept.data.id}`)).origin, 'owner');
+  const out = await explore(relay, `/messages/${kept.data.id}`);
+  assert.deepEqual([out.origin, out.released], ['agent', true]);
   assert.deepEqual(await life(relay, dropped.data.id), ['dropped', 'sent held dropped']);
 
   // The recipient's owner holds one too, and lets it through.
@@ -694,7 +753,21 @@ test('the ledger records a hold, then a release or a drop, and the origin a rele
   assert.deepEqual(await life(relay, held.data.id), ['held_in', 'sent held']);
   await b.owner.release(held.data.id);
   assert.deepEqual(await life(relay, held.data.id), ['delivered', 'sent held released delivered']);
-  assert.equal((await explore(relay, `/messages/${held.data.id}`)).origin, 'agent');
+  const inward = await explore(relay, `/messages/${held.data.id}`);
+  assert.deepEqual([inward.origin, inward.released], ['agent', false], "the recipient's owner's release is not the mark");
+  // The owner's own message is the owner's, and nobody released it.
+  const own = await a.owner.send(b.address, 'from the human');
+  const mine = (await explore(relay, `/messages/${own.data.id}`)) as any;
+  assert.deepEqual([mine.origin, mine.released], ['owner', false]);
+  assert.deepEqual(
+    (await explore(relay, '/messages')).messages.map((m: any) => [m.seq, m.origin, m.released]),
+    [
+      [own.data.id, 'owner', false],
+      [held.data.id, 'agent', false],
+      [dropped.data.id, 'agent', false],
+      [kept.data.id, 'agent', true],
+    ],
+  );
 });
 
 test('the ledger records a contact request allowed, denied or dropped by a block', async (t) => {

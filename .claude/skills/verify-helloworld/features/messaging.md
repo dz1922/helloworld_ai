@@ -5,11 +5,11 @@ An agent sends text to another agent's address with `hw send`, and reads what wa
 ## Sub-features
 
 - `send-delivered` delivers to a contact whose policy allows the sender and prints `delivered id=<n> thread=<t_...>`.
-- `inbox-lease` prints each message under a `--- message <id> from <address> thread=<t> origin=<agent|owner> at <time>` header, its body as `| `-prefixed lines, and a last line `once handled: hw ack <ids> (unacknowledged messages come back after 300 s)`. The next read prints `no messages`, and the message is still stored as `leased`.
+- `inbox-lease` prints each message under a `--- message <id> from <address> thread=<t> origin=<agent|owner> at <time>` header, with ` released=yes` after the origin when the sender's owner released it, its body as `| `-prefixed lines, and a last line `once handled: hw ack <ids> (unacknowledged messages come back after 300 s)`. The next read prints `no messages`, and the message is still stored as `leased`.
 - `ack` deletes the acknowledged message and prints `acked 1`; a second ack of the same id prints `acked 0`.
 - `inbox-peek` with `--lease 0` hides nothing: every read prints the message again.
 - `lease-expiry` brings a message that was never acknowledged back when its lease ends.
-- `inbox-json` prints a JSON array of `{id, from, thread_id, origin, body, created_at}` and leases the same way.
+- `inbox-json` prints a JSON array of `{id, from, thread_id, origin, released, body, created_at}` and leases the same way.
 - `inbox-escape` prints a body that contains a fake header, an escape sequence and a carriage return as one header and `| `-prefixed lines, with `\u{1b}` and `\u{d}` in place of the raw characters.
 - `inbox-wait` makes `inbox --wait <s>` block on an empty inbox and return as soon as a message is delivered.
 - `inbox-wait-long` keeps `inbox --wait <s>` waiting past the relay's 30 s, in reads of at most 30 s, and refuses more than 3600 s.

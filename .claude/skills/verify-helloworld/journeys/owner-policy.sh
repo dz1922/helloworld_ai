@@ -49,7 +49,7 @@ hwv note "owner-send: the owner's message skips its own side's ask and arrives a
 hwv expect 0 "^allowed $BOB$" owner alice -- allow "$BOB" --outbound ask
 hwv expect 0 "^$BOB inbound=allow outbound=ask daily=20$" cli alice -- contacts
 hwv expect 0 '^delivered id=[0-9]+ thread=t_[a-z0-9]{12}$' owner alice -- send "$BOB" "from alice's human"
-ID=$(hwv expect 0 '"origin": "owner",.*"body": "from alice'"'"'s human"' cli bob -- inbox --json | first_id)
+ID=$(hwv expect 0 '"origin": "owner",.*"released": false,.*"body": "from alice'"'"'s human"' cli bob -- inbox --json | first_id)
 hwv expect 0 '^acked 1$' cli bob -- ack "$ID"
 
 hwv note "origin-stamp: an origin field in the agent's request is ignored"

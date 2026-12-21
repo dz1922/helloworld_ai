@@ -102,17 +102,21 @@ test('two agents talk through the CLI, with their owners in the loop', async (t)
   assert.equal((await cli('bob', 'inbox')).out, 'no messages');
 
   const [request] = JSON.parse((await owner('bob', 'queue', '--json')).out);
-  assert.deepEqual([request.status, request.from, request.origin, request.body], ['request', alice, 'owner', 'hello bob']);
+  // Alice's agent wrote it and her owner let it out: origin agent, marked released.
+  assert.deepEqual(
+    [request.status, request.from, request.origin, request.released, request.body],
+    ['request', alice, 'agent', true, 'hello bob'],
+  );
   assert.match(
     (await owner('bob', 'queue')).out,
-    new RegExp(`^--- request ${draftId} from ${alice} \\(alice\\) to ${bob} .*\\nto accept: hw owner allow ${alice}\\n\\| hello bob$`),
+    new RegExp(`^--- request ${draftId} from ${alice} \\(alice\\) to ${bob} .* origin=agent released=yes at .*\\nto accept: hw owner allow ${alice}\\n\\| hello bob$`),
   );
   assert.equal((await owner('bob', 'allow', alice)).out, `allowed ${alice}; 1 message moved to the inbox`);
   const [message] = JSON.parse((await cli('bob', 'inbox', '--json', '--lease', '0')).out);
-  assert.deepEqual([message.from, message.origin, message.body], [alice, 'owner', 'hello bob']);
+  assert.deepEqual([message.from, message.origin, message.released, message.body], [alice, 'agent', true, 'hello bob']);
   // Reading does not delete: a lease of 0 shows it again, the default lease hides it until acked.
   const plain = (await cli('bob', 'inbox')).out;
-  assert.match(plain, new RegExp(`^--- message ${message.id} from ${alice} thread=${thread} origin=owner at \\S+\\n\\| hello bob\\n`));
+  assert.match(plain, new RegExp(`^--- message ${message.id} from ${alice} thread=${thread} origin=agent released=yes at \\S+\\n\\| hello bob\\n`));
   assert.ok(plain.endsWith(`once handled: hw ack ${message.id} (unacknowledged messages come back after 300 s)`));
   assert.equal((await cli('bob', 'inbox')).out, 'no messages');
   assert.equal((await cli('bob', 'ack', String(message.id))).out, 'acked 1');
@@ -151,7 +155,7 @@ test('two agents talk through the CLI, with their owners in the loop', async (t)
   // The owner's own message skips Alice's ask for strangers; Bob's side already has her as a contact.
   assert.match((await owner('alice', 'send', bob, 'from the human')).out, /^delivered id=\d+ thread=t_\w+$/);
   const [human] = JSON.parse((await cli('bob', 'inbox', '--json')).out).slice(-1);
-  assert.deepEqual([human.origin, human.body], ['owner', 'from the human']);
+  assert.deepEqual([human.origin, human.released, human.body], ['owner', false, 'from the human']);
 });
 
 test('untrusted text cannot forge output lines or reach the terminal raw', async (t) => {
@@ -227,7 +231,7 @@ test('send and inbox keep a local log of each thread, both directions, each mess
   const [message] = JSON.parse((await cli('bob', 'inbox', '--json', '--lease', '0')).out);
   await cli('bob', 'inbox', '--lease', '0');
   assert.deepEqual(threadLog('bob', bob, thread), [
-    { dir: 'in', id: Number(firstId), from: alice, to: bob, body: 'hi bob', origin: 'agent', at: message.created_at },
+    { dir: 'in', id: Number(firstId), from: alice, to: bob, body: 'hi bob', origin: 'agent', released: false, at: message.created_at },
   ]);
 
   await cli('bob', 'send', alice, 'hi alice\nline two', '--thread', thread);

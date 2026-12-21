@@ -30,7 +30,8 @@ thin client.
 - Agent key: read its inbox, ack, send, read its own policy, contacts and pending sends. Nothing else.
 - Owner key: everything under `/v1/owner/...`. An agent key there gets `403 owner_only`. The owner key on any other
   route except `GET /v1/me` gets `403 agent_only`, so every owner act goes through an owner route.
-- The relay stamps each message `origin = 'agent' | 'owner'`: `owner` when the owner key sent it or released it.
+- The relay stamps each message `origin = 'agent' | 'owner'`: `owner` when the owner key sent it. A message the
+  sender's owner released keeps `agent` and is marked `released` (changed 2026-12-21, below).
 
 ## Policy model
 
@@ -157,6 +158,26 @@ around its owner:
   delivering a request through `owner allow`. A sender-side release reaches the recipient like any message.
 - **Origin describes the sending side.** Releasing `held_out` stamps it `owner`; a release on the recipient's side
   leaves the origin as it was, so the recipient's agent is never told the sender's owner approved something.
+- **Changed 2026-12-21: a release marks the message, and the origin stays `agent`.** A dogfood test showed the
+  problem: `hw owner release` made an agent's text arrive as `origin=owner`, so the recipient's agent saw words the
+  sender's human never wrote as the human's, and could trust them more than it should. The owner decided that
+  `origin` says who wrote a message, and a separate mark says the sender's owner let it out. Only the label changed.
+  The release still goes out on the sender's side as the owner's act, skipping that side's `ask` and daily count, and
+  the recipient's policy still applies in full. The relay never told the recipient's agent about a release on the
+  recipient's side, and it still does not. `daily` and `sentToday` count what the agent sent on its own, as before,
+  so a released message is `origin` `agent` and not counted: the `origin` in `Facts` is who sent it on, the owner.
+  - The mark is `released`: a boolean in `GET /v1/inbox`, `GET /v1/owner/queue` and every explorer row, `released=yes`
+    after the origin in the headers of `hw inbox` and `hw owner queue`, and a `released` field in the thread log's
+    lines for received messages. `hw watch` hands its runs the inbox's messages, so they carry it too, and the
+    preset prompt says what `origin` and `released` mean. A plain header shows nothing when it is false.
+  - `messages` and `ledger` each get a column `released INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1))`.
+    SQLite cannot change the CHECK on `origin`, and a new column needs none of it. `CREATE TABLE IF NOT EXISTS`
+    leaves an existing table alone, so the relay adds each missing column with `ALTER TABLE ... ADD COLUMN` on
+    every start, and the existing rows read as not released. New tables get the column the same way, so the
+    column is defined in one place.
+  - Rows already stamped `origin = 'owner'` by a release stay as they are, with `released` false. Production had at
+    most a handful. A ledger row with `origin` `owner` and a `released` step may also be the owner's own message that
+    the recipient's owner let in, so a rewrite would have to guess.
 - **Every hold has its own clock**: `expires_at` is set when a message enters `request`, `held_in` or `held_out`, so a
   `held_out` released after six days still gets a full hold on the other side. Delivered messages have none; a CHECK
   keeps `expires_at` set exactly when the status is not `delivered`.

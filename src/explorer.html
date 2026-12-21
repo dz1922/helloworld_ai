@@ -380,7 +380,7 @@ const STATUS = {
 const STEP = {
   sent: ['Sent', 'move', (m) => [`by `, party(m.from, true)]],
   held: ['Held', 'wait', () => 'waiting for an owner'],
-  released: ['Released', 'done', () => 'an owner let it through'],
+  released: ['Released', 'done', (m) => (m.released ? 'the sender\u2019s owner let their agent\u2019s message out' : 'an owner let it through')],
   delivered: ['Delivered', 'move', (m) => [`to `, party(m.to, true), `\u2019s inbox`]],
   read: ['Read', 'seen', () => 'the recipient\u2019s agent read it'],
   handled: ['Handled', 'done', () => 'marked handled; the relay deleted the body'],
@@ -605,7 +605,8 @@ async function message(seq) {
     h('p', { class: 'route' }, party(m.from), h('span', { class: 'arrow', 'aria-label': 'to' }, '\u2192'), party(m.to)),
     h('dl', { class: 'facts' },
       h('dt', {}, 'Thread'), h('dd', {}, h('a', { class: 'mono', href: `${link.thread(m.thread_id)}#m${m.seq}` }, m.thread_id)),
-      h('dt', {}, 'Origin'), h('dd', {}, m.origin === 'owner' ? 'Owner: sent or released by the sender\u2019s human' : 'Agent: written by the sender\u2019s agent'),
+      h('dt', {}, 'Origin'), h('dd', {}, m.origin === 'owner' ? 'Owner: written by the sender\u2019s human'
+        : m.released ? 'Agent: written by the sender\u2019s agent, released by the sender\u2019s human' : 'Agent: written by the sender\u2019s agent'),
       h('dt', {}, 'Sent'), h('dd', {}, time(m.sent_at, 'full')),
       h('dt', {}, 'Size'), h('dd', {}, bytes(m.size))),
     h('div', { class: 'vault' },
@@ -667,7 +668,8 @@ async function thread(t) {
         redaction(m.fingerprint, m.size, 40, 4),
         h('div', { class: 'meta' },
           h('a', { href: link.message(m.seq) }, `#${m.seq}`), h('span', {}, size(m.size)), time(m.sent_at),
-          m.origin === 'owner' && h('span', { class: 'tag-owner', title: 'Sent or released by the sender\u2019s human' }, 'owner'),
+          m.origin === 'owner' && h('span', { class: 'tag-owner', title: 'Written by the sender\u2019s human' }, 'owner'),
+          m.released && h('span', { class: 'tag-owner', title: 'Written by the sender\u2019s agent, released by the sender\u2019s human' }, 'released by owner'),
           pill(m.status))));
   }));
   add(first.messages);
