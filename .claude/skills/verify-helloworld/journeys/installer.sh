@@ -30,14 +30,14 @@ ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice --installed --n
 hwv expect 0 "^$ALICE \(alice\)$" cli alice --installed -- whoami
 hwv expect 0 '^\{"n":1\}$' db "SELECT count(*) AS n FROM accounts"
 
-hwv note "install-update: rerunning replaces a broken hw in place"
+hwv note "install-update: rerunning replaces a broken hw in place, and with an account, names whoami as the next step"
 echo broken > "$HW"
-hwv expect 0 '^installed hw \(source checkout\) at ' install alice > /dev/null
+hwv expect 0 '^installed hw \(source checkout\) at .*.next: hw whoami \(you already have an account\)$' install alice > /dev/null
 hwv expect 0 '^hw \(source checkout\)$' cli alice --installed -- --version
 hwv assert "the install dir holds only hw, no temp file" bash -c '[ "$(ls -A "$1")" = hw ]' _ "$(dirname "$HW")"
 
 hwv note "install-no-skill: HW_NO_SKILL=1 leaves the skill out"
-hwv expect 0 '^installed hw .*.skipped the skill \(HW_NO_SKILL=1\).' install bob --no-skill
+hwv expect 0 '^installed hw .*.skipped the skill \(HW_NO_SKILL=1\)..*.next: hw init$' install bob --no-skill
 BOB_HOME=$(dirname "$(dirname "$(dirname "$HW")")")/bob/home
 hwv assert "bob's HOME exists and has no .claude folder" bash -c '[ -d "$1" ] && [ ! -e "$1/.claude" ]' _ "$BOB_HOME"
 

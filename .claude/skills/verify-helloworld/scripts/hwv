@@ -24,8 +24,9 @@ usage: hwv <command>
                                                   start a run; prints its id on stdout. --release serves a
                                                   `git archive` of the working tree, stamped as a release is
   doctor                                          read-only: is this run's server ours, current, healthy, isolated?
-  install <agent> [--no-skill]                    run `curl -fsSL <url>/install.sh | sh` as <agent>, with HOME and
-                                                  HW_INSTALL_DIR in the run's temp folder; record it
+  install <agent> [--no-skill]                    run `curl -fsSL <url>/install.sh | sh` as <agent>, with HOME,
+                                                  HW_INSTALL_DIR and XDG_CONFIG_HOME (the one `hwv cli` gives
+                                                  <agent>) in the run's temp folder; record it
   cli <agent> [--no-server-env] [--installed] -- <args>
                                                   run `hw <args>` as <agent>; record it. --installed runs the hw
                                                   that `hwv install <agent>` put in place, not src/cli.ts
@@ -289,10 +290,11 @@ cmd_install() {
   local home=$STATE/agents/$agent out err code=0
   mkdir -p "$home/home"
   out=$(mktemp "$STATE/out.XXXXXX"); err=$(mktemp "$STATE/err.XXXXXX")
-  local envs=(-u HW_NO_SKILL "HOME=$home/home" "HW_INSTALL_DIR=$home/bin")
+  # XDG_CONFIG_HOME as `hwv cli` sets it, so the installer sees <agent>'s account, never the real one.
+  local envs=(-u HW_NO_SKILL "HOME=$home/home" "HW_INSTALL_DIR=$home/bin" "XDG_CONFIG_HOME=$home")
   [ $skill = 1 ] || envs+=(HW_NO_SKILL=1)
   env "${envs[@]}" sh -c 'curl -fsSL "$1/install.sh" | sh' sh "$URL" > "$out" 2> "$err" || code=$?
-  record "" "[$(stamp) $agent] \$ curl -fsSL $URL/install.sh | sh   (HOME=$home/home HW_INSTALL_DIR=$home/bin$([ $skill = 1 ] || echo ' HW_NO_SKILL=1'))"
+  record "" "[$(stamp) $agent] \$ curl -fsSL $URL/install.sh | sh   (HOME=$home/home HW_INSTALL_DIR=$home/bin XDG_CONFIG_HOME=$home$([ $skill = 1 ] || echo ' HW_NO_SKILL=1'))"
   record_stream stdout "$out"
   record_stream stderr "$err"
   record "exit: $code"

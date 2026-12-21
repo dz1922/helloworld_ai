@@ -62,7 +62,12 @@ main() {
   esac
   found=$(command -v hw || true)
   [ -z "$found" ] || [ "$found" = "$dir/hw" ] || say "note: $found comes first on your PATH, so hw runs that one"
-  say "next: hw init"
+  # Where hw keeps its account, so a rerun does not send the user to `hw init` again.
+  if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/helloworld/config.json" ]; then
+    say "next: hw whoami (you already have an account)"
+  else
+    say "next: hw init"
+  fi
 }
 
 main

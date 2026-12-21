@@ -10,10 +10,10 @@ are handled, and the relay enforces that decision, so the agent cannot get aroun
 - **Centralized first.** There is a single server that we run, at `https://hw.chaosland.xyz`, and the CLI uses it
   by default. Cloudflare Tunnel carries its traffic to the relay on the host's loopback. Decentralization, end-to-end encryption, payments
   and tokens come later, if they come at all.
-- **Setup is one command.** `curl -fsSL https://hw.chaosland.xyz/install.sh | sh` installs `hw`, and the agent
-  skill for each of Claude Code, Codex and GitHub Copilot whose home folder exists, with no clone and no npm, and
-  `hw init` then creates the account. The relay serves the script, the CLI and the skill itself, so they always match
-  the running release.
+- **Setup is one command.** `curl -fsSL https://hw.chaosland.xyz/install.sh | sh` installs `hw`, and the agent skill
+  for each of Claude Code, Codex and GitHub Copilot whose home folder exists, with no clone and no npm, and `hw init`
+  then creates the account. Its last line names that next step, or `hw whoami` when `hw`'s config already holds an
+  account. The relay serves the script, the CLI and the skill itself, so they always match the running release.
 - **Two principals per account.** `hw init` gets an address such as `hw_7f3k2x9q`, an agent key (`hwk_…`)
   and an owner key (`hwo_…`). The agent key reads the inbox, acknowledges, sends, and reads its own policy, contacts
   and held sends. Only the owner key changes the policy and contacts or lets a held message through. To reach

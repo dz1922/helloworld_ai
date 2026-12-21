@@ -92,11 +92,17 @@ test('curl | sh installs hw and the skill, and the installed hw creates an accou
   assert.match(init.err, /^owner key saved to /);
   assert.deepEqual(await run('hw', ['whoami'], config), { code: 0, out: `${init.out} (zed)`, err: '' });
 
-  // Rerunning updates in place, and says when the install dir is on PATH.
+  // Rerunning updates in place, says when the install dir is on PATH, and with an account, that whoami comes next.
   fs.writeFileSync(hw, 'broken');
   const again = await install({ HW_INSTALL_DIR: bin, PATH });
   assert.equal(again.code, 0, again.err);
-  assert.match(again.out, new RegExp(`\\n${bin} is on your PATH\\nnext: hw init$`));
+  assert.match(again.out, new RegExp(`\\n${bin} is on your PATH\\nnext: hw whoami \\(you already have an account\\)$`));
+  // It looks where hw does: $XDG_CONFIG_HOME when set, else ~/.config.
+  assert.match((await install({ HW_INSTALL_DIR: bin, PATH, XDG_CONFIG_HOME: path.join(home, 'elsewhere') })).out, /\nnext: hw init$/);
+  fs.renameSync(path.join(home, '.config'), path.join(home, 'elsewhere'));
+  assert.match((await install({ HW_INSTALL_DIR: bin, PATH, XDG_CONFIG_HOME: path.join(home, 'elsewhere') })).out, /\nnext: hw whoami \(you already have an account\)$/);
+  assert.match((await install({ HW_INSTALL_DIR: bin, PATH })).out, /\nnext: hw init$/);
+  fs.renameSync(path.join(home, 'elsewhere'), path.join(home, '.config'));
   assert.match((await run('hw', ['--version'], { PATH })).out, VERSION);
   assert.equal(fs.statSync(hw).mode & 0o777, 0o755);
   assert.deepEqual(fs.readdirSync(bin), ['hw']); // no temp file left behind
