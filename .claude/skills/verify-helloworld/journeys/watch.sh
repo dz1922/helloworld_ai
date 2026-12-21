@@ -167,12 +167,13 @@ hwv expect 0 "^$(line out 1).$(line in 2).$(line out 3).$(line in 4).\{\"dir\":\
 hwv expect 0 "^$(line in 1).$(line out 2).$(line in 3).$(line out 4)$" state erin "threads/$T.jsonl"
 hwv expect 0 "^--- held_in [0-9]+ from $DAVE \(dave\) to $ERIN thread=$T origin=agent .*\| 5$" owner erin -- queue
 
-hwv note "presets: stand-ins named claude, codex and copilot answer as the real ones do, and none of them runs hw"
+hwv note "presets: stand-ins named claude, codex and copilot answer as the real ones do, none of them runs hw, and each is started without the owner's own setup"
 STUB=$(cat <<'EOF'
 name=$(basename "$0")
 printf '%s\n' "$@" > "$name.argv"
 cat > "$name.stdin"
 echo "HELLOWORLD_OWNER_KEY=${HELLOWORLD_OWNER_KEY:-unset}" > "$name.env"
+echo "CLAUDE_CODE_PLUGIN_DIRS=${CLAUDE_CODE_PLUGIN_DIRS:-unset}" >> "$name.env"
 answer="$name answers $HW_MESSAGE_IDS"
 grep -qF '"body": "thanks!"' "$name.stdin" && answer=NO_REPLY
 case $name in
@@ -185,6 +186,9 @@ esac
 EOF
 )
 for name in claude codex copilot; do hwv script "$name" <<< "$STUB" > /dev/null; done
+# A plugin folder in watch's environment, as an agent session that starts watch would pass on.
+export CLAUDE_CODE_PLUGIN_DIRS=/owner/plugins
+CLAUDE=(-p --permission-mode dontAsk --setting-sources project --strict-mcp-config --disable-slash-commands --no-session-persistence)
 # Alice asks bob, whose watcher answers with the stand-in <name>. The reply reaches alice in the thread, bob logs it
 # as a send, and the stand-in got the prompt, with the address and thread it answers, and no owner key.
 ask() { # <name> <ERE of the command watch says it runs> <watch args>...
@@ -202,17 +206,20 @@ ask() { # <name> <ERE of the command watch says it runs> <watch args>...
     'grep -qF "Your final message is sent verbatim to $1 in thread $2" "$3.stdin" && grep -qx HELLOWORLD_OWNER_KEY=unset "$3.env"' \
     _ "$ALICE" "$t" "$WORK/$name"
 }
-ask claude "claude -p --permission-mode dontAsk --allowedTools WebSearch 'Bash\(git log \*\)'" \
-  --claude --allow WebSearch --allow 'Bash(git log *)'
-hwv assert "claude got: -p --permission-mode dontAsk --allowedTools WebSearch 'Bash(git log *)'" \
-  bash -c 'diff <(printf "%s\n" -p --permission-mode dontAsk --allowedTools WebSearch "Bash(git log *)") "$1"' _ "$WORK/claude.argv"
-ask codex "codex exec --sandbox read-only --skip-git-repo-check --output-last-message /[^ ]*/helloworld/$BOB/answer\.txt -" --codex
-hwv assert "codex got: exec --sandbox read-only --skip-git-repo-check --output-last-message <bob's state>/answer.txt -" \
-  bash -c '[ "$(sed 6d "$1" | paste -sd " ")" = "exec --sandbox read-only --skip-git-repo-check --output-last-message -" ] &&
-    sed -n 6p "$1" | grep -q "/helloworld/$2/answer\.txt$"' _ "$WORK/codex.argv" "$BOB"
-ask copilot "copilot --output-format json --allow-tool 'shell\(git:\*\)' --allow-tool write" --copilot --allow 'shell(git:*)' --allow write
-hwv assert "copilot got: --output-format json --allow-tool 'shell(git:*)' --allow-tool write" \
-  bash -c 'diff <(printf "%s\n" --output-format json --allow-tool "shell(git:*)" --allow-tool write) "$1"' _ "$WORK/copilot.argv"
+ask claude "claude ${CLAUDE[*]} --allowedTools WebSearch 'Bash\(git log \*\)' 'Read\(/$WORK/\*\*\)'" \
+  --claude --allow WebSearch --allow 'Bash(git log *)' --allow Read
+hwv assert "claude got: ${CLAUDE[*]} --allowedTools WebSearch 'Bash(git log *)' 'Read(/$WORK/**)', and no plugin folder" \
+  bash -c 'diff <(printf "%s\n" "${@:3}" --allowedTools WebSearch "Bash(git log *)" "Read(/$1/**)") "$1/claude.argv" &&
+    grep -qx CLAUDE_CODE_PLUGIN_DIRS=unset "$2"' _ "$WORK" "$WORK/claude.env" "${CLAUDE[@]}"
+CODEX="exec --sandbox read-only --skip-git-repo-check --ephemeral --ignore-user-config --ignore-rules --disable apps --disable plugins --disable hooks --output-last-message"
+ask codex "codex $CODEX /[^ ]*/helloworld/$BOB/answer\.txt -" --codex
+hwv assert "codex got: $CODEX <bob's state>/answer.txt -" \
+  bash -c '[ "$(sed 15d "$1" | paste -sd " ")" = "$3 -" ] && sed -n 15p "$1" | grep -q "/helloworld/$2/answer\.txt$"' \
+  _ "$WORK/codex.argv" "$BOB" "$CODEX"
+COPILOT=(--output-format json --disable-builtin-mcps --no-custom-instructions --disallow-temp-dir)
+ask copilot "copilot ${COPILOT[*]} --allow-tool 'shell\(git:\*\)' --allow-tool write" --copilot --allow 'shell(git:*)' --allow write
+hwv assert "copilot got: ${COPILOT[*]} --allow-tool 'shell(git:*)' --allow-tool write" \
+  bash -c 'diff <(printf "%s\n" "${@:2}" --allow-tool "shell(git:*)" --allow-tool write) "$1"' _ "$WORK/copilot.argv" "${COPILOT[@]}"
 hwv expect 1 '^hw: --allow goes with --claude or --copilot$' watch bob -- --codex --allow 'shell(ls)'
 
 hwv note "no-reply: a final answer of NO_REPLY sends nothing, and the message is acked"
@@ -220,7 +227,7 @@ THANKS=$(id "$(hwv expect 0 '^delivered ' cli alice -- send "$BOB" "thanks!")")
 hwv expect 0 ' watching ' watch bob -- --claude --cwd "$WORK" --timeout 5
 hwv expect 0 "message $THANKS.*no reply.*done, acked $THANKS" watchlog bob --until "done, acked $THANKS"
 hwv expect 0 'stopped$' stop bob
-hwv assert "claude got no --allowedTools without --allow" bash -c 'diff <(printf "%s\n" -p --permission-mode dontAsk) "$1"' _ "$WORK/claude.argv"
+hwv assert "claude got no --allowedTools without --allow" bash -c 'diff <(printf "%s\n" "${@:2}") "$1"' _ "$WORK/claude.argv" "${CLAUDE[@]}"
 hwv expect 0 '^\[\]$' cli alice -- inbox --json
 sleep 1.1
 hwv expect 0 '^no messages$' cli bob -- inbox

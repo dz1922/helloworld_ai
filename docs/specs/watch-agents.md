@@ -110,3 +110,35 @@ Each was checked against the CLI named, with the version above.
   `Error: Not logged in`, and Copilot printed `Error: Authentication failed`. Watch counted each as a failed run.
   Each also ran end to end under `hw watch` against a local stand-in model, with its real CLI, a temp home, and
   only the model replaced: a custom provider in `config.toml` for Codex, and `COPILOT_PROVIDER_BASE_URL` for Copilot.
+
+## Isolation, added after the first dogfood test
+
+A run of `hw watch --claude` on production carried the owner's whole Claude Code setup into a run that reads
+strangers' messages: `~/.claude/CLAUDE.md`, a SessionStart hook, every MCP server's instructions, the skill list and
+the account's email address. A bare `--allow Read` let it read any file. Each preset now leaves out what its CLI lets
+it, and the docs name what stays. Checked against Claude Code 2.1.352, codex-cli 0.179.0 and Copilot CLI 1.0.128.
+
+- **Claude Code**: `--setting-sources project --strict-mcp-config --disable-slash-commands --no-session-persistence`.
+  `--bare` would drop more, but it reads only `ANTHROPIC_API_KEY`, so an owner signed in with OAuth could not run it.
+  In real runs, with a terminal's environment, the run loaded the project's `CLAUDE.md` and not the user's, ran no
+  hook, and had no MCP server, plugin, skill or slash command. No transcript was saved. Through `hw watch` against a
+  local relay, Claude Code signed in, answered with the canary word of the project's `CLAUDE.md`, and said it had no
+  personal instructions. The account's email address still reaches the run as context, and neither a flag nor
+  `CLAUDE_CODE_USER_EMAIL=` removes it.
+- **A plugin folder in the environment.** Run from inside an agent session that sets `CLAUDE_CODE_PLUGIN_DIRS`, Claude
+  Code loaded that plugin and ran its SessionStart hook despite the flags. `--claude` removes that variable.
+- **A bare `Read`, `Grep` or `Glob` becomes `<tool>(//<cwd>/**)`.** With `--allowedTools Read`, Claude Code read a file
+  outside the folder. With `Read(//<cwd>/**)` that read was refused and a read inside worked. Grep and Glob behaved
+  the same way under their own rules. A `Read(...)` rule does not stand in for them: this build offers the Grep and
+  Glob tools only when a rule names them.
+- **Codex**: `--ephemeral --ignore-user-config --ignore-rules --disable apps --disable plugins --disable hooks`. Against
+  a recording stand-in model, with a temp home: the MCP server of `config.toml` and the saved session went away, and the
+  project's `AGENTS.md` stayed. `~/.codex/AGENTS.md` still reached the model, and no flag drops it. The apps, plugins and
+  hooks features need a signed-in account to show, so only their parsing was checked. Ignoring `config.toml` also
+  ignores its model and provider.
+- **Copilot**: `--disable-builtin-mcps --no-custom-instructions --disallow-temp-dir`. Against the stand-in, the owner's
+  instructions went away, and so did the project's `AGENTS.md`: one flag covers both. A personal skill was still
+  listed and the session was still saved, and no flag changes either. Without `--disallow-temp-dir`, both the view tool
+  and `cat` read a file in `/tmp` outside the folder. With it, both were refused, and a bare `--allow-tool read` did not
+  lift that, so watch leaves Copilot's rules as given. The GitHub MCP server starts only for a signed-in account, so its
+  flag was checked for parsing only.

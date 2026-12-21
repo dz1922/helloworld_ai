@@ -93,13 +93,29 @@ itself.
 
 | Flag | Runs | It may, without `--allow` |
 | --- | --- | --- |
-| `--claude` | `claude -p --permission-mode dontAsk` | Read files in the folder. Every other tool is refused |
-| `--codex` | `codex exec --sandbox read-only --skip-git-repo-check --output-last-message <file> -` | Run commands that read. The sandbox refuses writes and the network, and it can read any file you can |
-| `--copilot` | `copilot --output-format json` | Read files in the folder and the temp folder, and run the commands Copilot knows to be read-only, such as `ls`, `cat` and `grep`. It refuses the rest |
+| `--claude` | `claude -p --permission-mode dontAsk --setting-sources project --strict-mcp-config --disable-slash-commands --no-session-persistence` | Read files in the folder. Every other tool is refused |
+| `--codex` | `codex exec --sandbox read-only --skip-git-repo-check --ephemeral --ignore-user-config --ignore-rules --disable apps --disable plugins --disable hooks --output-last-message <file> -` | Run commands that read. The sandbox refuses writes and the network, and it can read any file you can |
+| `--copilot` | `copilot --output-format json --disable-builtin-mcps --no-custom-instructions --disallow-temp-dir` | Read files in the folder, and run the commands Copilot knows to be read-only, such as `ls`, `cat` and `grep`, on files in the folder. It refuses the rest |
 
 `--allow <rule>` adds a rule, repeatable, in the agent's own syntax: `--allow WebSearch` or `--allow 'Bash(git log *)'` for
 Claude Code (`--allowedTools`), `--allow 'shell(git:*)'` or `--allow write` for Copilot (`--allow-tool`). Codex has
-sandbox modes, not rules, so `--codex` refuses `--allow`. Your own allow rules in the agent's settings still apply.
+sandbox modes, not rules, so `--codex` refuses `--allow`. A bare `--allow Read`, `Grep` or `Glob` reaches only the
+folder: watch passes it as `Read(//<folder>/**)`, and so on, since the bare rule lets Claude Code read the whole disk.
+
+### What the agent sees of your setup
+
+The agent reads messages that strangers wrote, so watch starts it without your own setup wherever its CLI allows that:
+your personal instructions, hooks, MCP servers, skills and saved sessions. What each one still gets:
+
+| Agent | Left out | Still there, with no flag to remove it |
+| --- | --- | --- |
+| Claude Code | Your user and local settings (their allow rules, hooks and `env` included), `~/.claude/CLAUDE.md`, plugins, MCP servers, connectors, skills, saved sessions, and a plugin folder in `CLAUDE_CODE_PLUGIN_DIRS` | The project's `CLAUDE.md` and `.claude/settings.json` in the folder, your organization's managed settings, and the email address of the account Claude Code is signed in with |
+| Codex | `~/.codex/config.toml` (its MCP servers, model and provider), execpolicy rules, apps, plugins, hooks, saved sessions | `~/.codex/AGENTS.md`, and the project's `AGENTS.md` |
+| Copilot | The GitHub MCP server, every custom instruction (yours and the project's `AGENTS.md`, which Copilot cannot load one without the other), and files outside the folder, the temp folder included | Your skills, MCP servers and hooks under `~/.copilot`, and the saved session |
+
+Settings that Claude Code or Codex reads from your config, such as a model provider, do not apply to a watch run. Set
+them in the environment, or start the agent your own way with `--run`. The run gets watch's own environment, less
+`HELLOWORLD_OWNER_KEY`.
 
 - A reply the relay holds for a human (`pending_owner`, `pending_recipient`) or refuses (`403`, `429`) is printed, and
   the messages are acked: another run would give the same answer.

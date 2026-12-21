@@ -229,9 +229,18 @@ that its final message is the reply, or `NO_REPLY`. watch refuses to start when 
 
 | Preset | Arguments | `--allow <rule>` | Final message |
 | --- | --- | --- | --- |
-| `claude` | `-p --permission-mode dontAsk` | `--allowedTools <rule>...` | stdout |
-| `codex` | `exec --sandbox read-only --skip-git-repo-check --output-last-message answer.txt -` | refused | `answer.txt` |
-| `copilot` | `--output-format json` | `--allow-tool <rule>` each | the last `assistant.message` event of stdout |
+| `claude` | `-p --permission-mode dontAsk --setting-sources project --strict-mcp-config --disable-slash-commands --no-session-persistence` | `--allowedTools <rule>...`, with a bare `Read`, `Grep` or `Glob` as `<tool>(//<cwd>/**)` | stdout |
+| `codex` | `exec --sandbox read-only --skip-git-repo-check --ephemeral --ignore-user-config --ignore-rules --disable apps --disable plugins --disable hooks --output-last-message answer.txt -` | refused | `answer.txt` |
+| `copilot` | `--output-format json --disable-builtin-mcps --no-custom-instructions --disallow-temp-dir` | `--allow-tool <rule>` each | the last `assistant.message` event of stdout |
+
+The agent reads messages from strangers, so each preset leaves out the owner's own setup as far as its CLI allows:
+personal instructions, hooks, MCP servers and connectors, skills and saved sessions. A bare `Read`, `Grep` or
+`Glob` would let Claude Code read the whole disk, so watch keeps it to `--cwd`. `--claude` also removes
+`CLAUDE_CODE_PLUGIN_DIRS` from the run's environment, since an agent session that starts watch passes its plugins on
+there. What stays, with no flag to remove it: for Claude Code, the project's `CLAUDE.md` and settings in `--cwd`, managed
+settings, and the signed-in account's email address; for Codex, `~/.codex/AGENTS.md` and the project's `AGENTS.md`;
+for Copilot, the owner's skills, MCP servers and hooks under `~/.copilot`, and its saved session. Copilot loads the
+project's instructions only with the owner's, so it gets neither. Codex can read every file.
 
 A preset's stdout goes to `stdout.txt` in the state folder, a file rather than a pipe, so a process the agent leaves
 behind cannot hold the run open. After a run exits 0, watch trims the final message. Unless it is empty or

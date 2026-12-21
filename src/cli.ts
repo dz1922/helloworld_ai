@@ -269,30 +269,71 @@ const HISTORY = 20;
 const NO_REPLY = 'NO_REPLY';
 
 // The agents watch starts by name. Each reads the prompt on stdin, and watch sends its final answer as the reply.
-// `args` gets the --allow rules and the file the agent may write its answer to; `answer` reads the answer from what
-// the run printed or that file. An agent without `allow` takes no --allow rules.
+// `args` gets the --allow rules, --cwd and the file the agent may write its answer to; `answer` reads the answer from
+// what the run printed or that file. An agent without `allow` takes no --allow rules; `unset` names variables of
+// watch's environment it does not get. The agent reads strangers' messages, so each preset leaves out as much of the
+// owner's own setup as its CLI lets it; docs/design.md#watch says what stays.
 type Preset = {
-  args: (allow: string[], answerFile: string) => string[];
+  args: (run: { allow: string[]; cwd: string; answerFile: string }) => string[];
   answer: (stdout: string, answerFile: string) => string;
   allow: boolean;
+  unset?: string[];
 };
+// Claude Code's file tools a bare --allow lets reach the whole disk, and the rule that keeps each to --cwd.
+const FILE_TOOLS = ['Read', 'Grep', 'Glob'];
+const inFolder = (rule: string, cwd: string) => (FILE_TOOLS.includes(rule) ? `${rule}(/${cwd}/**)` : rule);
 const PRESETS: Record<string, Preset> = {
-  // dontAsk refuses every tool that no rule allows, so Claude Code reads files in --cwd and does nothing else.
+  // Only the project's settings and CLAUDE.md, and no MCP server, skill or saved session. dontAsk refuses every tool
+  // that no rule allows, so Claude Code reads files in --cwd and does nothing else. CLAUDE_CODE_PLUGIN_DIRS, which an
+  // agent session passes on to a watch it starts, would load that session's plugins and their hooks.
   claude: {
-    args: (allow) => ['-p', '--permission-mode', 'dontAsk', ...(allow.length > 0 ? ['--allowedTools', ...allow] : [])],
+    args: ({ allow, cwd }) => [
+      '-p',
+      '--permission-mode',
+      'dontAsk',
+      '--setting-sources',
+      'project',
+      '--strict-mcp-config',
+      '--disable-slash-commands',
+      '--no-session-persistence',
+      ...(allow.length > 0 ? ['--allowedTools', ...allow.map((rule) => inFolder(rule, cwd))] : []),
+    ],
     answer: (stdout) => stdout,
     allow: true,
+    unset: ['CLAUDE_CODE_PLUGIN_DIRS'],
   },
-  // exec rejects whatever would need an approval, and the read-only sandbox refuses writes and the network.
+  // exec rejects whatever would need an approval, and the read-only sandbox refuses writes and the network. No
+  // config.toml (its MCP servers, model and provider), execpolicy rules, apps, plugins, hooks or saved session.
   codex: {
-    args: (_, answerFile) => ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--output-last-message', answerFile, '-'],
+    args: ({ answerFile }) => [
+      'exec',
+      '--sandbox',
+      'read-only',
+      '--skip-git-repo-check',
+      '--ephemeral',
+      '--ignore-user-config',
+      '--ignore-rules',
+      ...['apps', 'plugins', 'hooks'].flatMap((feature) => ['--disable', feature]),
+      '--output-last-message',
+      answerFile,
+      '-',
+    ],
     answer: (_, answerFile) => (fs.existsSync(answerFile) ? fs.readFileSync(answerFile, 'utf8') : ''),
     allow: false,
   },
   // Copilot runs non-interactively when its prompt comes on stdin, and denies what no rule allows beyond the commands
-  // it knows to be read-only. Its text output holds every message of the run, so the answer is the last one in JSON.
+  // it knows to be read-only. No GitHub MCP server, no custom instructions (the project's go with the owner's), and
+  // no file outside --cwd, not even in the temp folder. Its text output holds every message of the run, so the answer
+  // is the last one in JSON.
   copilot: {
-    args: (allow) => ['--output-format', 'json', ...allow.flatMap((rule) => ['--allow-tool', rule])],
+    args: ({ allow }) => [
+      '--output-format',
+      'json',
+      '--disable-builtin-mcps',
+      '--no-custom-instructions',
+      '--disallow-temp-dir',
+      ...allow.flatMap((rule) => ['--allow-tool', rule]),
+    ],
     answer: (stdout) =>
       stdout
         .split('\n')
@@ -377,7 +418,7 @@ async function watch(config: Config, opts: Record<string, any>) {
   const agent: Agent = preset
     ? {
         file: chosen[0],
-        args: preset.args(opts.allow ?? [], answerFile),
+        args: preset.args({ allow: opts.allow ?? [], cwd, answerFile }),
         input: presetPrompt,
         answer: (stdout) => preset.answer(stdout, answerFile),
       }
@@ -514,6 +555,7 @@ async function watch(config: Config, opts: Record<string, any>) {
     say(`run ${count}/${maxRuns} today: thread ${field(run.thread)} from ${field(run.from)}, ${ids.length === 1 ? 'message' : 'messages'} ${ids.join(' ')}`);
     const env: NodeJS.ProcessEnv = { ...process.env, HW_THREAD: run.thread, HW_FROM: run.from, HW_MESSAGE_IDS: ids.join(' ') };
     delete env.HELLOWORLD_OWNER_KEY; // the agent never acts as its owner
+    for (const name of preset?.unset ?? []) delete env[name];
     let failure = await start({ me, thread_id: run.thread, messages: run.messages, history }, env);
     if (failure === undefined && agent.answer) failure = await reply(run, agent.answer(fs.readFileSync(stdoutFile, 'utf8')));
 
