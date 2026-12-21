@@ -102,11 +102,13 @@ hwv note "paging: newest first, limit and before"
 hwv expect 0 "^HTTP 200.\{\"messages\":\[\{\"seq\":$F2,.*\{\"seq\":$F1,.*\],\"next\":$F1\}$" http - GET '/v1/explorer/messages?limit=2'
 hwv expect 0 '^HTTP 200.\{"messages":\[\{"seq":2,.*\{"seq":1,.*\],"next":null\}$' http - GET '/v1/explorer/messages?before=3'
 
-hwv note "refusals: unknown things are 404, bad paging is 400"
+hwv note "refusals: unknown things are 404, bad paging and a path that does not %-decode are 400"
 hwv expect 1 '^HTTP 404.\{"error":"unknown_message"\}$' http - GET /v1/explorer/messages/9999
 hwv expect 1 '^HTTP 404.\{"error":"unknown_address"\}$' http - GET /v1/explorer/addresses/hw_nobody00
 hwv expect 1 '^HTTP 404.\{"error":"unknown_thread"\}$' http - GET /v1/explorer/threads/t_nothing
 hwv expect 1 '^HTTP 400.\{"error":"bad_limit"\}$' http - GET '/v1/explorer/messages?limit=0'
+hwv expect 1 '^HTTP 400.\{"error":"bad_path"\}$' http - GET '/v1/explorer/addresses/%E0%A4%A'
+hwv expect 0 "^HTTP 200.\{\"address\":\"$ATLAS\"," http - GET "/v1/explorer/addresses/${ATLAS/_/%5F}"
 
 hwv note "page: every explorer path serves the one page; / is still the join page"
 for route in /explorer "/explorer/message/$ID5" "/explorer/address/$ATLAS" "/explorer/thread/$T1"; do

@@ -189,6 +189,11 @@ around its owner:
   `sentToday` fact); `daily(address, day, count)` stays the per-recipient delivery count behind the ceiling.
 - **New error codes**: `403 outbound_denied`, `403 agent_only`, `404 unknown_message`, `400 id_required`,
   `400 bad_contact`, `400 bad_policy`, `400 bad_preset`, `400 bad_status`. `HELLOWORLD_THREAD_CAP` is gone.
+- **2026-12-21: a path that does not %-decode is `400 bad_path`.** `DELETE /v1/owner/contacts/<address>` decoded
+  its address with `decodeURIComponent`, which throws on bad %-encoding such as `%E0%A4%A`, so the relay answered
+  `500 internal`. Each path segment the relay reads now goes through one decoder that answers `400 bad_path`. A
+  request target that is no URL, such as `GET http://[ HTTP/1.1`, was a 500 as well, from `new URL`, and is now
+  `400 bad_path` too. `hw owner forget` %-encodes the address, so the CLI never sent a bad one.
 - **Views**: `GET /v1/policy` adds `preset` (the matching preset's name, or null); `GET /v1/contacts` returns each
   contact's effective rule after the fallback to the policy; queue and pending items carry `expires_at`.
 

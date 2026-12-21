@@ -166,6 +166,8 @@ Rules and limits:
   is `429 rate_limited`. The client IP is the socket peer. With `HELLOWORLD_TRUST_PROXY` on and a loopback peer,
   it is the `CF-Connecting-IP` header, else the first `X-Forwarded-For` entry. The recipient's owner may release past the daily cap.
 - Errors are `{error: "<code>"}`. Account creation returns `201`.
+- A path segment, such as the address in `DELETE /v1/owner/contacts/{address}` or an explorer id, is %-decoded. One
+  that does not decode, or a request target that is no URL, is `400 bad_path`.
 - The downloads are `text/plain` or `application/javascript` with `cache-control: no-cache`. `install.sh` and the
   join page point at `HELLOWORLD_PUBLIC_URL` when it is set. Otherwise they use `http://` and the request's `Host`, or
   `https://` when a trusted proxy sends `X-Forwarded-Proto: https`. A `Host` that is not a hostname or an IP with an
@@ -299,7 +301,7 @@ delivery.
 - `fingerprint` is `HMAC-SHA256(secret, body)` in hex. The relay makes the 32-byte secret on first start and keeps
   it in the `secrets` table.
 - Lists take `limit` from 1 to 100 (50 by default). An unknown message, address or thread is `404`, and a bad
-  `limit`, `before` or `after` is `400`.
+  `limit`, `before` or `after`, or an id that does not %-decode, is `400`.
 - The page is one file that routes itself on its path, renders every value as text, and makes no request but to
   this relay. Its `Content-Security-Policy` admits only its own inline script and style, by hash.
 

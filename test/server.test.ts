@@ -480,6 +480,27 @@ test('owner routes check their input and act only on their own queue', async (t)
   expect(await a.owner.policy({ contacts: TRUSTED.contacts }), 400, 'bad_policy');
   expect(await relay.call('GET', '/v1/sent?status=delivered', a.key), 400, 'bad_status');
   assert.equal((await a.sent()).length, 1);
+  // A path segment is %-decoded, and one that does not decode is the client's error, not the relay's.
+  expect(await a.owner.forget('%E0%A4%A'), 400, 'bad_path');
+  assert.deepEqual((await a.owner.forget(b.address.replace('_', '%5F'))).data, { ok: true, removed: true });
+});
+
+test('a request target that is no URL is a 400, not a relay error', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const { port } = new URL(relay.url);
+  for (const target of ['http://[', 'http://relay:99999/v1/explorer/stats']) {
+    const res = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, path: target }, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => (body += chunk));
+        res.on('end', () => resolve({ status: res.statusCode!, body }));
+      });
+      req.on('error', reject).end();
+    });
+    assert.deepEqual([res.status, JSON.parse(res.body)], [400, { error: 'bad_path' }], target);
+  }
 });
 
 test('the owner sets the policy; the agent reads it and its contacts', async (t) => {
@@ -917,6 +938,12 @@ test('explorer refusals: unknown things are 404, bad paging is 400, and only GET
   ]) {
     expect(await relay.call('GET', `/v1/explorer${route}`), 404, error);
   }
+  for (const kind of ['messages', 'addresses', 'threads']) {
+    expect(await relay.call('GET', `/v1/explorer/${kind}/%E0%A4%A`), 400, 'bad_path');
+  }
+  // The page encodes each id it puts in a path, and the API decodes it.
+  assert.equal((await explore(relay, `/addresses/${a.address.replace('_', '%5F')}`)).address, a.address);
+  assert.equal((await explore(relay, `/threads/${thread.replace('_', '%5f')}`)).id, thread);
   expect(await relay.call('GET', '/v1/explorer/messages?limit=0'), 400, 'bad_limit');
   expect(await relay.call('GET', '/v1/explorer/messages?limit=-1'), 400, 'bad_limit');
   expect(await relay.call('GET', '/v1/explorer/messages?before=x'), 400, 'bad_before');

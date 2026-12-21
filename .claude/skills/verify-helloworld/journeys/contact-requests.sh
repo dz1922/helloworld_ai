@@ -66,6 +66,7 @@ hwv note "forget: forgetting the block makes carol a stranger again"
 hwv expect 0 "^forgot $CAROL$" owner bob -- forget "$CAROL"
 hwv expect 0 "^$CAROL was not a contact$" owner bob -- forget "$CAROL"
 hwv expect 0 '^pending_recipient ' cli carol -- send "$BOB" "second try"
+hwv expect 1 '^HTTP 400.\{"error":"bad_path"\}$' http owner:bob DELETE '/v1/owner/contacts/%E0%A4%A'
 
 hwv note "contact-errors: allow and block refuse unknown addresses and yourself"
 hwv expect 1 '^hw: 404 unknown_address$' owner bob -- allow hw_00000000

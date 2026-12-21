@@ -13,7 +13,7 @@ A message from a sender the recipient's account does not know never reaches the 
 - `block-drops` deletes the held message and refuses that sender with `403 blocked`. `contacts` lists it as `inbound=deny outbound=deny`.
 - `no-auto-allow` keeps a recipient out of the sender's contacts: on `cautious` the agent's message to a stranger waits for its owner, and the stranger's message back is a request.
 - `agent-cannot-allow` gives the agent no way to accept or block: `hw allow` is an unknown command, the old `/v1/contacts/allow` route is `404`, and owner routes answer `403 owner_only` to the agent key.
-- `forget` prints `forgot <address>` and deletes the contact, so the address is a stranger again.
+- `forget` prints `forgot <address>` and deletes the contact, so the address is a stranger again. A `DELETE /v1/owner/contacts/<address>` whose address does not %-decode is `400 bad_path`.
 - `contact-errors` refuses `owner allow` of an unknown address (404) and `owner block` of yourself (400).
 
 ## How to get to it (user POV)
@@ -39,7 +39,7 @@ Preconditions:
 - **Block.** Run `hwv expect 0 "^blocked $CAROL$" owner bob -- block "$CAROL"`, `hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$CAROL'"`, `hwv expect 1 '^hw: 403 blocked$' cli carol -- send "$BOB" "please?"` and `hwv expect 0 "(^|.)$CAROL inbound=deny outbound=deny daily=20(.|$)" cli bob -- contacts`. Carol's request and message are gone, her next send is refused, and she is listed as blocked both ways.
 - **Sending lets nobody in.** Run `hwv expect 0 '^pending_owner ' cli bob -- send "$DAVE" "hi dave"`, `hwv expect 0 '^pending_recipient ' cli dave -- send "$BOB" "hi bob, dave here"`, `hwv expect 0 "\"status\": \"request\",.*\"from\": \"$DAVE\"" owner bob -- queue --json` and `hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM contacts WHERE owner = '$BOB' AND address = '$DAVE'"`. Bob's agent wrote to Dave, yet Dave is not Bob's contact, and his message waits as a request.
 - **The agent cannot accept.** Run `hwv expect 1 '^hw: unknown command "allow"' cli bob -- allow "$DAVE"`, `hwv expect 1 '^HTTP 404.\{"error":"not_found"\}$' http bob POST /v1/contacts/allow "{\"address\":\"$DAVE\"}"`, `hwv expect 1 '^HTTP 403.\{"error":"owner_only"\}$' http bob POST /v1/owner/contacts "{\"address\":\"$DAVE\"}"` and `hwv expect 1 '^HTTP 403.\{"error":"owner_only"\}$' http bob GET /v1/owner/queue`.
-- **Forget.** Run `hwv expect 0 "^forgot $CAROL$" owner bob -- forget "$CAROL"`, `hwv expect 0 "^$CAROL was not a contact$" owner bob -- forget "$CAROL"` and `hwv expect 0 '^pending_recipient ' cli carol -- send "$BOB" "second try"`. The block is gone, and Carol's next message is a fresh request.
+- **Forget.** Run `hwv expect 0 "^forgot $CAROL$" owner bob -- forget "$CAROL"`, `hwv expect 0 "^$CAROL was not a contact$" owner bob -- forget "$CAROL"` and `hwv expect 0 '^pending_recipient ' cli carol -- send "$BOB" "second try"`. The block is gone, and Carol's next message is a fresh request. `hwv expect 1 '^HTTP 400.\{"error":"bad_path"\}$' http owner:bob DELETE '/v1/owner/contacts/%E0%A4%A'` refuses an address that does not %-decode.
 - **Refusals.** Run `hwv expect 1 '^hw: 404 unknown_address$' owner bob -- allow hw_00000000` and `hwv expect 1 '^hw: 400 cannot_contact_self$' owner bob -- block "$BOB"`.
 
 ## Gotchas

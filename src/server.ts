@@ -134,6 +134,15 @@ class HttpError extends Error {
   }
 }
 
+// One segment of a request path, %-decoded. Bad %-encoding is the client's mistake.
+function segment(encoded: string): string {
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    throw new HttpError(400, 'bad_path');
+  }
+}
+
 const hash = (key: string) => crypto.createHash('sha256').update(key).digest('hex');
 // SQLite stores `released` as 0 or 1, and the API gives a boolean.
 const marked = <T extends { released: number }>(m: T) => ({ ...m, released: m.released === 1 });
@@ -519,7 +528,8 @@ export function createRelay(config: Config): http.Server {
     }
     if (path === '/v1/explorer/messages') return page(url, '1', [], 'newest');
 
-    const [, kind, key] = path.match(/^\/v1\/explorer\/(messages|addresses|threads)\/([^/]+)$/) ?? [];
+    const [, kind, encoded] = path.match(/^\/v1\/explorer\/(messages|addresses|threads)\/([^/]+)$/) ?? [];
+    const key = encoded && segment(encoded);
     if (kind === 'messages') {
       const m = /^\d{1,15}$/.test(key) ? (q(`${LISTED} WHERE l.seq = ?`).get(Number(key)) as any) : undefined;
       if (!m) throw new HttpError(404, 'unknown_message');
@@ -723,7 +733,7 @@ export function createRelay(config: Config): http.Server {
     }
 
     if (method === 'DELETE' && path.startsWith('/v1/owner/contacts/')) {
-      const address = decodeURIComponent(path.slice('/v1/owner/contacts/'.length));
+      const address = segment(path.slice('/v1/owner/contacts/'.length));
       const { changes } = q('DELETE FROM contacts WHERE owner = ? AND address = ?').run(me, address);
       return { ok: true, removed: Number(changes) > 0 };
     }
@@ -742,7 +752,9 @@ export function createRelay(config: Config): http.Server {
     let status = 200;
     let payload: unknown;
     try {
-      const url = new URL(req.url ?? '/', 'http://relay');
+      // An absolute-form target such as `GET http://[ HTTP/1.1` is no URL at all.
+      const url = URL.parse(req.url ?? '/', 'http://relay');
+      if (!url) throw new HttpError(400, 'bad_path');
       const download = req.method === 'GET' ? downloads.get(url.pathname) : undefined;
       if (download) {
         const [type, body] = download;
