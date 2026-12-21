@@ -29,6 +29,7 @@ hwv up --release           # serves a `git archive` of the working tree, stamped
 
 - Commands act on `$HWV_RUN` (a run id or a path) when it is set, else on the latest run. With more than one live run in this checkout, prefix every command with `HWV_RUN=<id>`.
 - The server runs the code it had at `up`. After editing `src/server.ts`, run `hwv down` then `hwv up`, or `hwv doctor` fails. CLI calls always run the current `src/cli.ts`.
+- `hwv restart` stops the run's relay with SIGTERM and starts it again on the same port, DB and settings, as a relay restart looks to a client. It refuses when the run is down or `src/server.ts` changed since `up`, and prints `restarted: pid <old> stopped, pid <new> listens on <url>`.
 
 ## Doctor
 
@@ -67,6 +68,7 @@ hwv watch bob --env -- --run "$REPLY" --timeout 5      # start `hw watch` as bob
 hwv watchlog bob --until 'done, acked'                # wait until bob's watch output matches, then print it
 hwv state bob budget.json                             # a file of bob's state folder, such as threads/<thread>.jsonl
 hwv stop bob                                          # Ctrl-C bob's watcher; `stop bob INT INT`, `TERM` or `KILL` too
+hwv restart                                           # stop the relay and start it again on the same port and DB
 hwv note "allow-delivers: owner allow moves the request"   # label the checks that follow
 hwv expect 1 '^hw: 403 awaiting_approval$' cli alice -- send "$BOB" "again"
 hwv assert "the waiter is still blocked" kill -0 "$waiter"
@@ -80,7 +82,7 @@ hwv verdict                                           # counts; exit 1 on any FA
 - `hwv watchlog` and `hwv stop` act on the agent's latest watcher that started. `stop` exits with the watcher's exit code. `hwv down` sends SIGTERM to every watcher still going.
 - `init` prints the address on stdout and the owner-key notice on stderr. Match both with `'^hw_[a-z0-9]{8}.owner key saved'`.
 - Never verify with a bare `hw` or `node src/cli.ts`. Either one reads the real `~/.config/helloworld` and any `HELLOWORLD_SERVER` in your shell.
-- `hwv expect <exit> '<regex>' <install|cli|owner|http|db|config|watch|watchlog|stop|state ...>` passes when the exit code matches and the POSIX ERE regex matches stdout plus stderr as one string. It passes stdout through, so `$(...)` captures what the command printed.
+- `hwv expect <exit> '<regex>' <install|cli|owner|http|db|config|watch|watchlog|stop|state|restart ...>` passes when the exit code matches and the POSIX ERE regex matches stdout plus stderr as one string. It passes stdout through, so `$(...)` captures what the command printed.
 - `cli`, `owner` and `http` exit 0 on success and 1 on a refusal. hwv's own usage errors exit 2.
 - The recipes, with exact commands and expected output, are in [features/README.md](features/README.md) and one file per feature.
 
@@ -111,7 +113,8 @@ If a session died with runs still up, run `for r in .verify/*/; do HWV_RUN="$r" 
 
 - `scripts/hwv` provides every command above. `hwv help` lists them.
 - `scripts/shots.mjs <url> <dir> <name>=<path>...` screenshots pages in headless Chromium, light and dark, desktop and phone, over the DevTools protocol with no dependencies. It fails on a request to another origin or any page error. The explorer journey runs it.
-- `journeys/<feature>.sh` is executable and is the same as `hwv journey <feature>`. Each one runs `up` with its own port, DB and configs, then `doctor`, then the feature file's bullets as checks, then `verdict`, and `down` from a trap. It exits 0 only when every check passes. `hwv journey all` runs them all.
+- `journeys/<feature>.sh` is executable and is the same as `hwv journey <feature>`. Each one runs `up` with its own port, DB and configs, then `doctor`, then the feature file's bullets as checks, then `verdict`, and `down` from a trap. It exits 0 only when every check passes, and 77 when the host lacks what it needs, which `hwv journey` prints as SKIP. `hwv journey all` runs them all.
+- `journeys/watch-service.sh` also needs a systemd user manager. It writes a unit named `hw-watch-verify-<8 hex>` to `$XDG_RUNTIME_DIR/systemd/user/`, enables it with `--runtime`, and disables and deletes it from its trap. Never point it, or any verification, at the owner's own `hw-watch.service`.
 
 ## Keeping the map honest
 

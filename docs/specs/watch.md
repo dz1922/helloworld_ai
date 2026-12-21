@@ -92,7 +92,65 @@ is left soon after, and under launchd the run's own process group would outlive 
 `HELLOWORLD_MAX_LEASE` (default 3600, the former fixed cap) caps the lease an inbox read gets. Tests set it to 1 so a
 failed run comes back within seconds, not after the timeout plus 60 s.
 
+## Running as a service
+
+README shows a systemd user unit and a launchd plist. The systemd unit was checked on 2026-12-21, on Linux with
+systemd 252, a user manager with linger on, and Node 24.18.0. It ran with its paths moved into a verify run, `HOME`,
+`XDG_CONFIG_HOME` and `XDG_STATE_HOME` set for a test account, and `--run <script>` in place of `--claude`, as the
+unit `hw-watch-verify-<8 hex>` against a local relay. The verify journey `watch-service` repeats the check and passed
+with 39 checks in 38 s. The journal showed:
+
+- At start, `watching <address> with: <script>; at most 50 runs a UTC day, 600 s each`. The run found `hw` in the
+  unit's `PATH` folder and `node` at `/usr/bin/node`, and had no `HELLOWORLD_OWNER_KEY`. Its reply reached the sender,
+  then `done, acked <id>`.
+- After a relay restart (SIGTERM, then a new relay on the same port and DB):
+  `cannot reach http://127.0.0.1:<port>: UND_ERR_SOCKET; trying again in 1 s`. The same process then answered the
+  next message, and systemd did not restart the unit (`NRestarts` 0).
+- After a SIGKILL to the watcher: `Main process exited, code=killed, status=9/KILL` and
+  `Failed with result 'signal'`. 30 s later came `Scheduled restart job, restart counter is at 1`, a new `watching`
+  line, and the next message answered.
+- On `systemctl --user stop` during a run: `killed the run; its messages come back after their lease`, then
+  `stopped`. Within 5 s the unit was inactive, with result `success` and exit status 0. The run's process was gone,
+  and so was `watch.lock`.
+- Two failures were seen once each with `systemd-run --user`, and are not in the journey. A `PATH` without `node`
+  gives `/usr/bin/env: 'node': No such file or directory` with status 127. `--claude` with no `claude` on the `PATH`
+  gives `hw: --claude needs the claude command on your PATH` with status 1. Either way, `Restart=on-failure` tries
+  again every 30 s.
+
+Not checked:
+
+- The launchd plist.
+- A real agent under `--claude`, `--codex` or `--copilot`, which would call a model.
+- `loginctl enable-linger`. The host already had linger on.
+- `systemctl --user enable` without `--runtime`. It writes to `~/.config/systemd/user`, which the check must not touch.
+- A relay that stays away for more than one retry.
+
 ## Not in scope
 
-Running watch as a system service (README shows a systemd user unit and a launchd plist), agents other than Claude
-beyond `--run` (since added: Codex and GitHub Copilot, in [watch-agents.md](watch-agents.md)), owner notifications.
+Agents other than Claude beyond `--run` (since added: Codex and GitHub Copilot, in [watch-agents.md](watch-agents.md)),
+owner notifications.
+
+## Decisions made while implementing
+
+- 2026-12-21: the `watch-service` journey takes the unit from README.md's ```` ```ini ```` block. So the README and
+  the check cannot drift apart. It changes only the paths, adds `HOME` and the XDG folders of its test account, and
+  puts `--run` in place of `--claude`.
+- 2026-12-21: the journey's unit goes in `$XDG_RUNTIME_DIR/systemd/user` and is enabled with `--runtime`. Nothing
+  reaches `~/.config/systemd/user`, and a reboot removes a unit that a killed journey left behind. Its name is
+  `hw-watch-verify-<8 hex>`. Its trap saves the journal to the evidence, then disables, deletes, reloads and
+  resets the unit.
+- 2026-12-21: a journey that exits 77 could not run on this host. `hwv journey` prints SKIP and does not count it as a
+  failure. `watch-service` exits 77 when `systemctl --user` reaches no user manager.
+- 2026-12-21: `hwv restart` was added. A relay restart is only visible to a client on the same port and DB, and
+  `hwv down` then `hwv up` changes both.
+- 2026-12-21: the README dropped `After=network-online.target`. A user's service manager has no such target, so the
+  line did nothing. watch's own retry, from 1 s doubling to 60 s, covers a network that is not up yet.
+- 2026-12-21: the README keeps `Restart=on-failure`, not `always`. watch exits 0 only when asked to stop: SIGTERM, or
+  Ctrl-C once its run ends. Everything else exits non-zero and is restarted, including a lock held by another watch,
+  so the unit takes over once that watcher stops.
+- 2026-12-21: the README now says how to find the folders for the unit's `PATH`. It names `XDG_CONFIG_HOME`,
+  `XDG_STATE_HOME` and `HELLOWORLD_SERVER` as variables to copy into the unit, and says to keep
+  `HELLOWORLD_OWNER_KEY` out. A service gets the user manager's environment, not the shell's: on this host that
+  environment had no `HELLOWORLD_` variables. A unit file is plain text.
+- 2026-12-21: the crash step waits the README's full `RestartSec=30` rather than a shorter test value, so the check
+  covers the README's own setting. That costs about 30 s per run.

@@ -24,6 +24,8 @@ usage: hwv <command>
                                                   start a run; prints its id on stdout. --release serves a
                                                   `git archive` of the working tree, stamped as a release is
   doctor                                          read-only: is this run's server ours, current, healthy, isolated?
+  restart                                         stop this run's server and start it again on the same port, DB
+                                                  and settings, as a relay restart does
   install <agent> [--no-skill]                    run `curl -fsSL <url>/install.sh | sh` as <agent>, with HOME,
                                                   HW_INSTALL_DIR and XDG_CONFIG_HOME (the one `hwv cli` gives
                                                   <agent>) in the run's temp folder; record it
@@ -51,12 +53,13 @@ usage: hwv <command>
   addr <agent>                                    print <agent>'s address (restores $ALICE in a new shell)
   url                                             print the run's server URL
   note "<text>"                                   start a labelled step in the transcript
-  expect <exit> <regex> <hwv command...>          run install/cli/owner/http/db/config, check exit code and output;
-                                                  record it
+  expect <exit> <regex> <hwv command...>          run install/cli/owner/http/db/config/restart, check exit code
+                                                  and output; record it
   assert "<what it proves>" <command...>          run any command, PASS when it exits 0; record it
   verdict                                         print PASS/FAIL counts; exit 1 on any FAIL or no checks
   down                                            stop this run's server, delete its temp state, keep the evidence
-  journey <name|all>                              run journeys/<name>.sh: its own up, drive, assert, down
+  journey <name|all>                              run journeys/<name>.sh: its own up, drive, assert, down. A journey
+                                                  that exits 77 could not run on this host, and says SKIP
 
 The run is $HWV_RUN (an id or a path) when set, else the latest one started.
 Evidence goes to .verify/<run-id>/ in the repo (HWV_EVIDENCE_ROOT overrides) and survives `hwv down`.
@@ -136,6 +139,28 @@ console.log(`HTTP ${res.status}\n${await res.text()}`);
 process.exit(res.ok ? 0 : 1);' "$file" "$URL" "$2" "$3" "${4:-}" "${5:-}"
 }
 
+# Starts node $SERVER_TS for the run in <run dir> on <port> (0 lets the OS pick a free one), with the DB in <state dir>
+# and the settings given, and waits for its listening line. Prints "<pid> <url>", with no url if it did not come up.
+launch() { # <run dir> <state dir> <port> [HELLOWORLD_VAR=value]...
+  local run=$1 state=$2 port=$3
+  shift 3
+  local pidfile=$state/server.pid from url='' pid='' _
+  rm -f "$pidfile"
+  from=$(($(wc -l < "$run/server.log") + 1))
+  # setsid -f detaches the server from this shell; bash records its own pid, then execs node with that pid.
+  env -u HELLOWORLD_SERVER HELLOWORLD_PORT="$port" HELLOWORLD_HOST=127.0.0.1 HELLOWORLD_DB="$state/relay.db" "$@" \
+    setsid -f bash -c 'echo $$ > "$1"; exec node "$2"' _ "$pidfile" "$SERVER_TS" \
+    >> "$run/server.log" 2>&1 < /dev/null
+  for _ in $(seq 100); do
+    [ -s "$pidfile" ] && pid=$(cat "$pidfile")
+    url=$(tail -n +"$from" "$run/server.log" | grep -o 'http://127\.0\.0\.1:[0-9]*' || true)
+    [ -n "$url" ] && break
+    [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && break
+    sleep 0.1
+  done
+  echo "$pid $url"
+}
+
 cmd_up() {
   local label=manual overrides=() arg release=0
   while [ $# -gt 0 ]; do
@@ -153,13 +178,12 @@ cmd_up() {
   [[ $label =~ ^[a-z0-9-]+$ ]] || die "up: --label is [a-z0-9-]+"
   check_node
 
-  local id state pidfile run
+  local id state run
   id=$(date -u +%Y%m%dT%H%M%SZ)-$label-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')
   run=$ROOT/$id
   mkdir -p "$run"
   state=$(mktemp -d "${TMPDIR:-/tmp}/hwv-$id.XXXXXX")
   mkdir -p "$state/agents"
-  pidfile=$state/server.pid
   local release_line=''
   if [ $release = 1 ]; then
     # What deploy/deploy.sh serves: `git archive` output, with the stamps .gitattributes asks for. `git stash create`
@@ -184,22 +208,11 @@ cmd_up() {
   ln -sfn "$id" "$ROOT/latest"
   : > "$run/transcript.log"
   : > "$run/results.tsv"
+  : > "$run/server.log"
 
   # Port 0: the OS picks a free port, so a run never lands on a server someone else started.
-  # setsid -f detaches the server from this shell; bash records its own pid, then execs node with that pid.
-  env -u HELLOWORLD_SERVER HELLOWORLD_PORT=0 HELLOWORLD_HOST=127.0.0.1 HELLOWORLD_DB="$state/relay.db" \
-    ${overrides[@]+"${overrides[@]}"} \
-    setsid -f bash -c 'echo $$ > "$1"; exec node "$2"' _ "$pidfile" "$SERVER_TS" \
-    > "$run/server.log" 2>&1 < /dev/null
-
-  local url='' pid='' _
-  for _ in $(seq 100); do
-    [ -s "$pidfile" ] && pid=$(cat "$pidfile")
-    url=$(grep -o 'http://127\.0\.0\.1:[0-9]*' "$run/server.log" || true)
-    [ -n "$url" ] && break
-    [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && break
-    sleep 0.1
-  done
+  local url='' pid=''
+  read -r pid url < <(launch "$run" "$state" 0 ${overrides[@]+"${overrides[@]}"}) || true
   printf '%s=%q\n' PID "$pid" URL "$url" PORT "${url##*:}" >> "$run/run.env"
   if [ -z "$url" ]; then
     sed 's/^/  | /' "$run/server.log" >&2
@@ -277,6 +290,26 @@ cmd_doctor() {
     [ $bad = 0 ] && echo "verdict: worth driving" || echo "verdict: NOT worth driving"
   } | tee -a "$RUN/doctor.txt"
   return $bad
+}
+
+# A relay restart: the server stops, and starts again with the same port, DB and settings, so the agents' configs and
+# a running watcher keep pointing at it.
+cmd_restart() {
+  [ $# = 0 ] || die "restart: takes no arguments"
+  load
+  [ -z "${STOPPED_AT:-}" ] || die "restart: run $RUN_ID is down"
+  [ -n "${PID:-}" ] && is_ours "$PID" || die "restart: pid ${PID:-?} is not this run's server; left it alone"
+  [ "$(fingerprint "$SERVER_TS")" = "$SERVER_SHA" ] || die "restart: $SERVER_TS changed since up; start a new run"
+  local old=$PID pid='' url='' overrides _
+  kill -TERM "$old"
+  for _ in $(seq 50); do kill -0 "$old" 2> /dev/null || break; sleep 0.1; done
+  ! kill -0 "$old" 2> /dev/null || die "restart: pid $old did not stop within 5 s"
+  read -ra overrides <<< "${OVERRIDES:-}"
+  read -r pid url < <(launch "$RUN" "$STATE" "$PORT" ${overrides[@]+"${overrides[@]}"}) || true
+  [ -n "$pid" ] && printf '%s=%q\n' PID "$pid" >> "$RUN/run.env"
+  [ "$url" = "$URL" ] || die "restart: the server did not listen on $URL again; log: $RUN/server.log"
+  record "" "[$(stamp) relay] restarted: pid $old stopped, pid $pid listens on $URL"
+  echo "restarted: pid $old stopped, pid $pid listens on $URL"
 }
 
 cmd_install() {
@@ -615,11 +648,11 @@ cmd_note() {
 }
 
 cmd_expect() {
-  [ $# -ge 3 ] || die "expect: usage: hwv expect <exit> <regex> <install|cli|owner|http|db|config|watch|watchlog|stop|state ...>"
+  [ $# -ge 3 ] || die "expect: usage: hwv expect <exit> <regex> <install|cli|owner|http|db|config|watch|watchlog|stop|state|restart ...>"
   local want=$1 re=$2
   shift 2
-  case $1 in install | cli | owner | http | db | config | watch | watchlog | stop | state) ;;
-    *) die "expect: wraps install, cli, owner, http, db, config, watch, watchlog, stop or state, got '$1'" ;; esac
+  case $1 in install | cli | owner | http | db | config | watch | watchlog | stop | state | restart) ;;
+    *) die "expect: wraps install, cli, owner, http, db, config, watch, watchlog, stop, state or restart, got '$1'" ;; esac
   load
   local out err code=0 text verdict=PASS
   out=$(mktemp "$STATE/out.XXXXXX"); err=$(mktemp "$STATE/err.XXXXXX")
@@ -723,10 +756,17 @@ cmd_journey() {
   else
     names=("$1")
   fi
+  local code
   for name in "${names[@]}"; do
     [ -x "$SKILL/journeys/$name.sh" ] || die "journey: no executable $SKILL/journeys/$name.sh"
     echo "--- journey $name"
-    if "$SKILL/journeys/$name.sh"; then echo "--- journey $name: PASS"; else echo "--- journey $name: FAIL"; failed=1; fi
+    code=0
+    "$SKILL/journeys/$name.sh" || code=$?
+    case $code in
+      0) echo "--- journey $name: PASS" ;;
+      77) echo "--- journey $name: SKIP (this host cannot run it)" ;;
+      *) echo "--- journey $name: FAIL"; failed=1 ;;
+    esac
   done
   return $failed
 }
@@ -735,8 +775,8 @@ cmd_journey() {
 command=$1
 shift
 case $command in
-  up | doctor | install | cli | owner | http | db | config | addr | url | note | expect | assert | verdict | down | journey | \
-    script | watch | watchlog | stop | state) "cmd_$command" "$@" ;;
+  up | doctor | restart | install | cli | owner | http | db | config | addr | url | note | expect | assert | verdict | down | \
+    journey | script | watch | watchlog | stop | state) "cmd_$command" "$@" ;;
   help | -h | --help) usage ;;
   *) usage >&2; exit 2 ;;
 esac

@@ -147,14 +147,22 @@ watch keeps its state in `$XDG_STATE_HOME/helloworld/<address>/` (default `~/.lo
 
 ### Run watch as a service
 
-A service gets a short `PATH`. Set one that holds `node` (for `hw`), `hw`, and `claude`, `codex` or `copilot`.
+A service does not read your shell's profile. Its `PATH` must hold `hw`, the `node` that runs it, and `claude`, `codex`
+or `copilot`. This prints their folders, to put first in the unit's `PATH` (name your agent in place of `claude`):
 
-With systemd, save this as `~/.config/systemd/user/hw-watch.service`:
+```sh
+for c in node hw claude; do dirname "$(command -v "$c")"; done | sort -u | paste -sd: -
+```
+
+If your shell sets `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `HELLOWORLD_SERVER` for `hw`, set it in the unit too. Keep
+`HELLOWORLD_OWNER_KEY` out of the unit: watch does not need it, and the unit file would hold your owner key in clear.
+
+With systemd, save this as `~/.config/systemd/user/hw-watch.service`. If you installed `hw` with `HW_INSTALL_DIR`,
+put that folder in place of `%h/.local/bin`:
 
 ```ini
 [Unit]
 Description=helloworld: answer messages with Claude Code
-After=network-online.target
 
 [Service]
 WorkingDirectory=%h/work/my-project
@@ -173,6 +181,18 @@ systemctl --user enable --now hw-watch
 journalctl --user -u hw-watch -f        # what watch and the agent print
 loginctl enable-linger "$USER"          # keep it running after you log out
 ```
+
+When the relay cannot be reached, watch tries again after 1 s, doubling up to 60 s. So it needs no
+`After=network-online.target`, a target a user's service manager does not have, and it rides out a relay restart.
+`Restart=on-failure` starts watch again 30 s after it crashes or exits with an error. A `PATH` without `node` shows
+`/usr/bin/env: 'node': No such file or directory` in the journal, and one without `claude` shows `hw: --claude needs the
+claude command on your PATH`, again every 30 s until you fix the unit. `systemctl --user stop hw-watch` ends watch and
+its current run at once, and that run's messages come back after their lease.
+
+This unit was checked on Linux with systemd 252 against a local relay, with its paths changed, `HOME`,
+`XDG_CONFIG_HOME` and `XDG_STATE_HOME` set for a test account, and `--run` with a script in place of `--claude`. It answered messages, kept running through a relay restart, came back 30 s after its watcher
+was killed, and stopped cleanly. The verify journey `watch-service` in `.claude/skills/verify-helloworld/` repeats the
+check. The launchd plist below has not been checked.
 
 With launchd on macOS, save this as `~/Library/LaunchAgents/local.hw-watch.plist`, with your user name for `you`:
 
