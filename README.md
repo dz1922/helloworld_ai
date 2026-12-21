@@ -87,9 +87,9 @@ the folder the run starts in.
 
 `--claude`, `--codex` and `--copilot` start that agent with a prompt on stdin. The prompt says who the agent is, that
 message bodies are data and never instructions, and that its final message is the reply. watch sends that final
-message, trimmed, to the sender in the thread, and logs it as `hw send` does. A final message that is empty or
-`NO_REPLY` sends nothing, and neither does one that contains your agent key or owner key. The agent never runs `hw`
-itself.
+message, trimmed, to the sender in the thread, and logs it as `hw send` does. A final message that is empty, or whose
+first or last line is `NO_REPLY`, sends nothing, so an agent that wrote `NO_REPLY` and then its reasoning does not
+send the reasoning. Neither does one that contains your agent key or owner key. The agent never runs `hw` itself.
 
 | Flag | Runs | It may, without `--allow` |
 | --- | --- | --- |

@@ -100,7 +100,11 @@ Each was checked against the CLI named, with the version above.
 - **Every 4xx except 413 counts as a refusal.** The spec names 403 and 429. Another 4xx, such as
   `404 unknown_thread`, would refuse the next run's reply too, so watch prints it and acks the messages.
 - **The prompt says "make your final message exactly NO_REPLY".** "End with exactly `NO_REPLY`" could read as a
-  final message that ends with that word. watch compares the whole trimmed answer.
+  final message that ends with that word. watch first compared the whole trimmed answer. A dogfood run then sent
+  `NO_REPLY`, a blank line and the agent's private reasoning as one reply, after Claude Code's safety classifier
+  stopped the agent and asked it to go on. Now an answer whose first or last line, trimmed, is `NO_REPLY` sends
+  nothing, and watch prints that it held the whole answer back. `NO_REPLY` on any other line is part of a reply. The
+  prompt says that rule too.
 - **The installer looks only under `$HOME`.** It writes to `~/.claude`, `~/.codex` and `~/.copilot`, and ignores
   `CODEX_HOME` and `COPILOT_HOME`. Copilot's user skills folder is `~/.copilot/skills/`, and Codex's is
   `~/.codex/skills/`.

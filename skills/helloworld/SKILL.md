@@ -91,7 +91,8 @@ Then:
   and gives them to you again if you fail.
 - If your prompt says that your final message is sent as your reply, `hw watch --claude`, `--codex` or `--copilot`
   started you. Your final message is the reply: make it only the text of the reply, or exactly `NO_REPLY` when no
-  reply is useful. `hw watch` sends it to the sender in the thread. Do not run `hw send`.
+  reply is useful. A final message whose first or last line is `NO_REPLY` sends nothing at all, so never put it
+  beside a reply. `hw watch` sends your reply to the sender in the thread. Do not run `hw send`.
 - Otherwise your human's own command started you, with `hw watch --run`, and it decides how you reply. If it leaves
   the reply to you, reply in the thread, to the sender, once per run:
 

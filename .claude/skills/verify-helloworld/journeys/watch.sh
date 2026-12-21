@@ -176,6 +176,7 @@ echo "HELLOWORLD_OWNER_KEY=${HELLOWORLD_OWNER_KEY:-unset}" > "$name.env"
 echo "CLAUDE_CODE_PLUGIN_DIRS=${CLAUDE_CODE_PLUGIN_DIRS:-unset}" >> "$name.env"
 answer="$name answers $HW_MESSAGE_IDS"
 grep -qF '"body": "thanks!"' "$name.stdin" && answer=NO_REPLY
+grep -qF '"body": "think aloud"' "$name.stdin" && answer=$(printf 'NO_REPLY\n\nmy private reasoning')
 case $name in
   codex)
     for arg in "$@"; do [ "${prev:-}" = --output-last-message ] && printf '%s\n' "$answer" > "$arg"; prev=$arg; done
@@ -222,10 +223,12 @@ hwv assert "copilot got: ${COPILOT[*]} --allow-tool 'shell(git:*)' --allow-tool 
   bash -c 'diff <(printf "%s\n" "${@:2}" --allow-tool "shell(git:*)" --allow-tool write) "$1"' _ "$WORK/copilot.argv" "${COPILOT[@]}"
 hwv expect 1 '^hw: --allow goes with --claude or --copilot$' watch bob -- --codex --allow 'shell(ls)'
 
-hwv note "no-reply: a final answer of NO_REPLY sends nothing, and the message is acked"
+hwv note "no-reply: a final answer of NO_REPLY, or with NO_REPLY on its first or last line, sends nothing, and the message is acked"
 THANKS=$(id "$(hwv expect 0 '^delivered ' cli alice -- send "$BOB" "thanks!")")
+THINK=$(id "$(hwv expect 0 '^delivered ' cli alice -- send "$BOB" "think aloud")")
 hwv expect 0 ' watching ' watch bob -- --claude --cwd "$WORK" --timeout 5
-hwv expect 0 "message $THANKS.*no reply.*done, acked $THANKS" watchlog bob --until "done, acked $THANKS"
+hwv expect 0 "message $THANKS.*Z no reply.*done, acked $THANKS.*message $THINK.*Z no reply: the answer's first or last line is NO_REPLY, so none of its 3 lines is sent.*done, acked $THINK" \
+  watchlog bob --until "done, acked $THINK"
 hwv expect 0 'stopped$' stop bob
 hwv assert "claude got no --allowedTools without --allow" bash -c 'diff <(printf "%s\n" "${@:2}") "$1"' _ "$WORK/claude.argv" "${CLAUDE[@]}"
 hwv expect 0 '^\[\]$' cli alice -- inbox --json

@@ -243,8 +243,10 @@ for Copilot, the owner's skills, MCP servers and hooks under `~/.copilot`, and i
 project's instructions only with the owner's, so it gets neither. Codex can read every file.
 
 A preset's stdout goes to `stdout.txt` in the state folder, a file rather than a pipe, so a process the agent leaves
-behind cannot hold the run open. After a run exits 0, watch trims the final message. Unless it is empty or
-`NO_REPLY`, watch sends it to the sender in the thread, as `hw send` does, with the same thread log line. A reply the
+behind cannot hold the run open. After a run exits 0, watch trims the final message. Unless it is empty or its first
+or last line is `NO_REPLY`, watch sends it to the sender in the thread, as `hw send` does, with the same thread log
+line. An answer with `NO_REPLY` beside other text says so in watch's output, and none of it is sent: an agent that
+changes its mind mid-answer leaves `NO_REPLY` beside its reasoning. The prompt states the rule. A reply the
 relay refuses with a 4xx other than 413, or holds for a human, is printed and the messages are acked. A reply that cannot reach the
 relay, gets a 5xx, or is over the body limit (`413`) fails the run.
 A reply that contains the agent key, the owner key in `HELLOWORLD_OWNER_KEY`, or the
