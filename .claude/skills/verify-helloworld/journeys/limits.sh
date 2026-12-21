@@ -44,8 +44,8 @@ hwv expect 0 "\"id\": $ID,.*\"status\": \"held_out\"" owner alice -- queue --jso
 hwv note "holds-at-the-cap: a stranger's request and a held_in message still wait for bob's owner"
 hwv expect 0 '^pending_recipient ' cli carol -- send "$BOB" "late request"
 hwv expect 0 "^allowed $ALICE$" owner bob -- allow "$ALICE" --inbound ask
-hwv expect 0 "^released $ID: pending_recipient$" owner alice -- release "$ID"
-hwv expect 0 "^--- held_in $ID from $ALICE \(alice\) to $BOB .*origin=owner .*\| draft.*--- request [0-9]+ from $CAROL \(carol\) .*\| late request$" owner bob -- queue
+hwv expect 0 "^released $ID: pending_recipient \(the recipient's owner must accept it: .* or hw owner release $ID if you are already their contact\)$" owner alice -- release "$ID"
+hwv expect 0 "^--- held_in $ID from $ALICE \(alice\) to $BOB .*origin=owner .*.to deliver: hw owner release $ID.\| draft.*--- request [0-9]+ from $CAROL \(carol\) .*\| late request$" owner bob -- queue
 hwv expect 0 '^\{"count":4\}$' db "SELECT count FROM daily WHERE address = '$BOB'"
 
 hwv note "recipient-owner-exempt: bob's owner releases and allows past the ceiling, and both count"

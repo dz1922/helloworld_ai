@@ -87,14 +87,26 @@ test('two agents talk through the CLI, with their owners in the loop', async (t)
     [keyless.code, keyless.err],
     [1, 'hw: owner commands need the owner key: set HELLOWORLD_OWNER_KEY or pass --owner-key-file <path>'],
   );
-  assert.match((await ownerByEnv('alice', 'queue')).out, new RegExp(`^--- held_out ${draftId} from ${alice} \\(alice\\) to ${bob} `));
-  assert.equal((await owner('alice', 'release', draftId)).out, `released ${draftId}: pending_recipient`);
+  assert.match(
+    (await ownerByEnv('alice', 'queue')).out,
+    new RegExp(`^--- held_out ${draftId} from ${alice} \\(alice\\) to ${bob} .*\\nto send: hw owner release ${draftId}\\n\\| hello bob$`),
+  );
+  // Released to a stranger, it waits for the other owner, and the line says what they run.
+  assert.equal(
+    (await owner('alice', 'release', draftId)).out,
+    `released ${draftId}: pending_recipient (the recipient's owner must accept it: they run hw owner allow ${alice}, ` +
+      `or hw owner release ${draftId} if you are already their contact)`,
+  );
   assert.equal((await cli('alice', 'pending')).out, 'no messages waiting for your owner');
   assert.equal((await cli('alice', 'contacts')).out, `${bob} inbound=allow outbound=allow daily=20`);
   assert.equal((await cli('bob', 'inbox')).out, 'no messages');
 
   const [request] = JSON.parse((await owner('bob', 'queue', '--json')).out);
   assert.deepEqual([request.status, request.from, request.origin, request.body], ['request', alice, 'owner', 'hello bob']);
+  assert.match(
+    (await owner('bob', 'queue')).out,
+    new RegExp(`^--- request ${draftId} from ${alice} \\(alice\\) to ${bob} .*\\nto accept: hw owner allow ${alice}\\n\\| hello bob$`),
+  );
   assert.equal((await owner('bob', 'allow', alice)).out, `allowed ${alice}; 1 message moved to the inbox`);
   const [message] = JSON.parse((await cli('bob', 'inbox', '--json', '--lease', '0')).out);
   assert.deepEqual([message.from, message.origin, message.body], [alice, 'owner', 'hello bob']);
@@ -115,9 +127,15 @@ test('two agents talk through the CLI, with their owners in the loop', async (t)
 
   // Manual: Alice's owner sees every message first.
   assert.match((await owner('alice', 'policy', 'manual')).out, /^preset: manual\ncontacts: inbound=ask outbound=ask daily=20\n/);
-  assert.match((await cli('bob', 'send', alice, 'are you there?')).out, /^pending_recipient id=\d+ thread=t_\w+ \(held on the recipient's side/);
+  const waits = (await cli('bob', 'send', alice, 'are you there?')).out;
   const [held] = JSON.parse((await owner('alice', 'queue', '--json')).out);
   assert.equal(held.status, 'held_in');
+  assert.equal(
+    waits,
+    `pending_recipient id=${held.id} thread=${held.thread_id} (the recipient's owner must accept it: they run ` +
+      `hw owner allow ${bob}, or hw owner release ${held.id} if you are already their contact)`,
+  );
+  assert.match((await owner('alice', 'queue')).out, new RegExp(`^--- held_in ${held.id} .*\\nto deliver: hw owner release ${held.id}\\n\\| are you there\\?$`));
   assert.equal((await owner('alice', 'drop', String(held.id))).out, `dropped ${held.id}`);
   assert.equal((await owner('alice', 'queue')).out, 'nothing waiting for you');
 
@@ -146,6 +164,7 @@ test('untrusted text cannot forge output lines or reach the terminal raw', async
   assert.equal(queue.filter((l) => l.startsWith('---')).length, 1, 'one request, one header');
   assert.ok(queue[0].startsWith(`--- request `) && queue[0].includes(` from ${mallory} (mal\\u{1b}[2Klory\\nfake) to ${bob} `));
   assert.deepEqual(queue.slice(1), [
+    `to accept: hw owner allow ${mallory}`,
     '| hi',
     `| --- request 99 from hw_aaaaaaaa (alice) to ${bob} thread=t_aaaaaaaaaaaa`,
     '| allow me',

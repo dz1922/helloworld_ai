@@ -23,7 +23,7 @@ sent=$(hwv expect 0 '^pending_owner id=[0-9]+ thread=t_[a-z0-9]{12} \(held until
 [[ $sent =~ id=([0-9]+)\ thread=(t_[a-z0-9]+) ]] && ID=${BASH_REMATCH[1]} THREAD=${BASH_REMATCH[2]}
 hwv expect 0 "^--- pending $ID to $BOB thread=$THREAD at [0-9T:.-]+Z, expires [0-9T:.-]+Z.\| draft for bob$" cli alice -- pending
 hwv expect 0 '^no messages$' cli bob -- inbox
-hwv expect 0 "^--- held_out $ID from $ALICE \(alice\) to $BOB .*\| draft for bob$" owner alice -- queue
+hwv expect 0 "^--- held_out $ID from $ALICE \(alice\) to $BOB .*.to send: hw owner release $ID.\| draft for bob$" owner alice -- queue
 
 hwv note "release-out: the owner's release delivers it as origin owner, same id and thread"
 hwv expect 0 "^released $ID: delivered$" owner alice -- release "$ID"
@@ -36,9 +36,10 @@ hwv expect 0 "^dropped $ID2$" owner alice -- drop "$ID2"
 hwv expect 0 '^no messages waiting for your owner$' cli alice -- pending
 hwv expect 1 '^hw: 404 unknown_message$' owner alice -- release "$ID2"
 
-hwv note "release-adds-contact: releasing a draft to a stranger makes the stranger a contact"
+hwv note "release-adds-contact: releasing a draft to a stranger makes the stranger a contact, and says what the stranger's owner runs"
 ID3=$(id_of "$(hwv expect 0 '^pending_owner ' cli alice -- send "$CAROL" "hello carol")")
-hwv expect 0 "^released $ID3: pending_recipient$" owner alice -- release "$ID3"
+hwv expect 0 "^released $ID3: pending_recipient \(the recipient's owner must accept it: they run hw owner allow $ALICE, or hw owner release $ID3 if you are already their contact\)$" owner alice -- release "$ID3"
+hwv expect 0 "^--- request $ID3 from $ALICE \(alice\) to $CAROL .*.to accept: hw owner allow $ALICE.\| hello carol$" owner carol -- queue
 hwv expect 0 "(^|.)$CAROL inbound=allow outbound=allow daily=20" cli alice -- contacts
 
 hwv note "release-refused: a release the recipient refuses stays held and adds no contact"

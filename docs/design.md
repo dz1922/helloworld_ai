@@ -112,7 +112,12 @@ and this account's `held_out` messages to it.
 
 The sender is told `delivered`, `pending_owner` (its own owner must release the message) or `pending_recipient` (a
 request or `held_in` on the other side), never which one. While a request is pending, more messages from that sender
-get `403 awaiting_approval`, even when the recipient's agent has written back.
+get `403 awaiting_approval`, even when the recipient's agent has written back. The CLI's `pending_recipient` line,
+from `send`, `owner release` or a watch reply, says that the recipient's owner must accept the message and names
+both commands they might run: `hw owner allow <sender>` for a request, `hw owner release <id>` for a held message.
+`owner queue` prints, under each item's header, the one command that lets it through: `to accept: hw owner allow
+<sender>` for a request, `to deliver: hw owner release <id>` for `held_in`, `to send: hw owner release <id>` for
+`held_out`.
 
 ## HTTP API
 

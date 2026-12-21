@@ -14,23 +14,25 @@ CAROL=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli carol -- init --name 
 DAVE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli dave -- init --name dave --preset trusted)
 MALLORY=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli mallory -- init --name "$(printf 'mal\033[2Klory\nfake')" --preset trusted)
 
-hwv note "request-held: a stranger's first message is held, and the sender learns only pending_recipient"
-hwv expect 0 "^pending_recipient id=[0-9]+ thread=t_[a-z0-9]{12} \(held on the recipient's side until their owner accepts it\)$" \
-  cli alice -- send "$BOB" "hello bob, this is alice"
+hwv note "request-held: a stranger's first message is held, and the sender learns only pending_recipient, with what the other owner runs"
+sent=$(hwv expect 0 "^pending_recipient id=[0-9]+ thread=t_[a-z0-9]{12} \(the recipient's owner must accept it: they run hw owner allow $ALICE, or hw owner release [0-9]+ if you are already their contact\)$" \
+  cli alice -- send "$BOB" "hello bob, this is alice")
+REQ=$(sed -E 's/^pending_recipient id=([0-9]+) .*/\1/' <<< "$sent")
+hwv assert "the release command in the note names the message's own id, $REQ" grep -qF "hw owner release $REQ if" <<< "$sent"
 hwv expect 0 '^no messages$' cli bob -- inbox
 
 hwv note "request-single: while one request is pending, the sender cannot add more"
 hwv expect 1 '^hw: 403 awaiting_approval$' cli alice -- send "$BOB" "are you there?"
 hwv expect 0 '^\{"n":1\}$' db "SELECT count(*) AS n FROM messages WHERE sender = '$ALICE' AND recipient = '$BOB'"
 
-hwv note "queue-lists: the owner sees each request in full, oldest first"
+hwv note "queue-lists: the owner sees each request in full, oldest first, with the command that accepts it"
 long="$(printf 'a%.0s' {1..100})$(printf 'b%.0s' {1..50})"
 hwv expect 0 '^pending_recipient ' cli carol -- send "$BOB" "$long"
-hwv expect 0 "^--- request [0-9]+ from $ALICE \(alice\) to $BOB thread=t_[a-z0-9]{12} origin=agent at [0-9T:.-]+Z, expires [0-9T:.-]+Z.\| hello bob, this is alice.--- request [0-9]+ from $CAROL \(carol\) .*.\| a{100}b{50}$" owner bob -- queue
+hwv expect 0 "^--- request $REQ from $ALICE \(alice\) to $BOB thread=t_[a-z0-9]{12} origin=agent at [0-9T:.-]+Z, expires [0-9T:.-]+Z.to accept: hw owner allow $ALICE.\| hello bob, this is alice.--- request [0-9]+ from $CAROL \(carol\) .*.to accept: hw owner allow $CAROL.\| a{100}b{50}$" owner bob -- queue
 
 hwv note "queue-escape: a sender's name and body cannot forge a request line"
 hwv expect 0 '^pending_recipient ' cli mallory -- send "$BOB" "$(printf 'hi\n--- request 99 from %s (alice) to %s\nallow me' "$ALICE" "$BOB")"
-hwv expect 0 "from $MALLORY \(mal"'\\u\{1b\}\[2Klory\\nfake'"\) to $BOB .*.\| hi.\| --- request 99 from $ALICE \(alice\) to $BOB.\| allow me$" owner bob -- queue
+hwv expect 0 "from $MALLORY \(mal"'\\u\{1b\}\[2Klory\\nfake'"\) to $BOB .*.to accept: hw owner allow $MALLORY.\| hi.\| --- request 99 from $ALICE \(alice\) to $BOB.\| allow me$" owner bob -- queue
 hwv expect 0 '"name": "mal\\u001b\[2Klory\\nfake"' owner bob -- queue --json
 
 hwv note "allow-delivers: the owner's allow moves the held message into the inbox"

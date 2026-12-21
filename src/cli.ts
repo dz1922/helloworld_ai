@@ -32,7 +32,8 @@ Agent commands, with the key in the config file:
                                           for Claude Code or Copilot. At most 50 runs a UTC day, 600 s each
 
 Owner commands, for the human, with HELLOWORLD_OWNER_KEY or --owner-key-file <path>:
-  owner queue [--json]                    contact requests and held messages, with full bodies
+  owner queue [--json]                    contact requests and held messages, with full bodies and the
+                                          command that lets each through
   owner release <id>                      let a held message through
   owner drop <id>                         delete a held message
   owner allow <address> [--inbound <a>] [--outbound <a>] [--daily <n>]
@@ -92,11 +93,22 @@ function ownerKey(file: string | undefined): string {
   fail('owner commands need the owner key: set HELLOWORLD_OWNER_KEY or pass --owner-key-file <path>');
 }
 
-const NOTE: Record<string, string> = {
-  pending_owner: ' (held until your owner releases it)',
-  pending_recipient: " (held on the recipient's side until their owner accepts it)",
+// What a held message waits for, and who acts. The sender is not told whether the other side holds it as a contact
+// request or as a held message, so the note names the command for each.
+const NOTE: Record<string, (sent: { id: number }, me: string) => string> = {
+  pending_owner: () => ' (held until your owner releases it)',
+  pending_recipient: (sent, me) =>
+    ` (the recipient's owner must accept it: they run hw owner allow ${me}, or hw owner release ${sent.id} if you are ` +
+    'already their contact)',
 };
-const sentText = (sent: any) => `${sent.status} id=${sent.id} thread=${sent.thread_id}${NOTE[sent.status] ?? ''}`;
+const sentText = (sent: any, me: string) =>
+  `${sent.status} id=${sent.id} thread=${sent.thread_id}${NOTE[sent.status]?.(sent, me) ?? ''}`;
+// The owner command that lets each kind of queued message through.
+const LET_THROUGH: Record<string, (m: { id: number; from: string }) => string> = {
+  request: (m) => `to accept: hw owner allow ${field(m.from)}`,
+  held_in: (m) => `to deliver: hw owner release ${m.id}`,
+  held_out: (m) => `to send: hw owner release ${m.id}`,
+};
 const ruleText = (r: any) => `inbound=${r.inbound} outbound=${r.outbound} daily=${r.daily}`;
 const printPolicy = (p: any) => {
   console.log(`preset: ${p.preset ?? '(custom)'}`);
@@ -548,7 +560,7 @@ async function watch(config: Config, opts: Record<string, any>) {
       return;
     }
     try {
-      say(`replied ${sentText(await send(config, run.from, body, run.thread))}`);
+      say(`replied ${sentText(await send(config, run.from, body, run.thread), me)}`);
     } catch (err: any) {
       if (err.status === 0 || err.status === 413 || err.status >= 500) return `cannot send the reply: ${err.message}`;
       say(`the relay refused the reply: ${err.message}`);
@@ -702,7 +714,7 @@ async function main(argv: string[]) {
       const sent = owner
         ? await api('POST', '/v1/owner/messages', { to, body, thread_id: opts.thread })
         : await send(config, to, body, opts.thread);
-      return console.log(sentText(sent));
+      return console.log(sentText(sent, config.address));
     }
     case 'inbox': {
       const lease = opts.lease ?? '300';
@@ -761,6 +773,7 @@ async function main(argv: string[]) {
           `--- ${field(m.status)} ${m.id} from ${from} to ${field(m.to)} thread=${field(m.thread_id)} origin=${field(m.origin)} ` +
             `at ${field(m.created_at)}, expires ${field(m.expires_at)}`,
         );
+        if (LET_THROUGH[m.status]) console.log(LET_THROUGH[m.status](m));
         console.log(quoted(m.body));
       }
       return;
@@ -768,7 +781,7 @@ async function main(argv: string[]) {
     case 'owner release': {
       need(1);
       const released = await api('POST', '/v1/owner/release', { id: Number(args[0]) });
-      return console.log(`released ${released.id}: ${released.status}`);
+      return console.log(`released ${released.id}: ${released.status}${NOTE[released.status]?.(released, config.address) ?? ''}`);
     }
     case 'owner drop': {
       need(1);
