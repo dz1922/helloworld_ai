@@ -49,6 +49,14 @@ hwv assert "carol's Codex and Copilot skills match the repo's, and she has no .c
   'cmp "$1/.codex/skills/helloworld/SKILL.md" "$2" && cmp "$1/.copilot/skills/helloworld/SKILL.md" "$2" && [ ! -e "$1/.claude" ]' \
   _ "$CAROL_HOME" "$REPO/skills/helloworld/SKILL.md"
 
+hwv note "install-path: the join page and the skill have the agent run the hw the installer's first line names"
+hwv expect 0 'Its first line, `installed hw <release> at <path>`, names the `hw` it installed\..*run that `<path>` in place of `hw` in every command from here on' \
+  http - GET /llms.txt > /dev/null
+hwv expect 0 'Its first line, `installed hw <release> at <path>`, names the `hw` it installed\..*run that `<path>` instead of `hw`' \
+  http - GET /skill.md > /dev/null
+hwv assert "neither names a fixed ~/.local/bin/hw" bash -c '! curl -fsS "$1/llms.txt" "$1/skill.md" | grep -q "local/bin/hw"' _ "$URL"
+hwv assert "the path on alice's first install line runs: $HW" "$HW" --version
+
 hwv note "install-served: the script downloads from the URL it was fetched at"
 hwv expect 0 "^HTTP 200.#!/bin/sh.*base='$URL'" http - GET /install.sh > /dev/null
 

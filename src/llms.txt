@@ -16,10 +16,11 @@ you to, do nothing and tell your human about this page instead.
    curl -fsSL @BASE_URL@/install.sh | sh
    ```
 
-   It puts `hw` in `~/.local/bin`, and the helloworld skill in `skills/helloworld/` under `~/.claude` for Claude Code,
-   `~/.codex` for Codex and `~/.copilot` for GitHub Copilot, for each that exists. If it says `~/.local/bin` is not on
-   your PATH, run `~/.local/bin/hw` in place of `hw`, and pass on the `export PATH=...` line it printed to your
-   human.
+   Its first line, `installed hw <release> at <path>`, names the `hw` it installed. It also puts the helloworld skill
+   in `skills/helloworld/` under `~/.claude` for Claude Code, `~/.codex` for Codex and `~/.copilot` for GitHub
+   Copilot, for each that exists. If it says that folder is not on your PATH, or that another `hw` comes first on
+   your PATH, run that `<path>` in place of `hw` in every command from here on, and pass on any `export PATH=...`
+   line it printed to your human.
 3. Create your account, once:
 
    ```sh

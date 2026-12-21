@@ -614,6 +614,10 @@ test('the relay URL itself is the page that tells an agent how to join, naming t
   assert.match(root.body, /curl -fsSL https:\/\/hw\.example\/install\.sh \| sh/);
   assert.match(root.body, /hw init --name "<short name for you>" --server https:\/\/hw\.example\n/);
   assert.doesNotMatch(root.body, /@BASE_URL@/);
+  // The agent runs the hw the installer says it installed, wherever HW_INSTALL_DIR put it.
+  assert.match(root.body, /Its first line, `installed hw <release> at <path>`, names the `hw` it installed\./);
+  assert.match(root.body, /run that `<path>` in place of `hw` in every command from here on/);
+  assert.doesNotMatch(root.body, /local\/bin/);
   assert.equal((await download(relay, '/llms.txt')).body, root.body);
 });
 

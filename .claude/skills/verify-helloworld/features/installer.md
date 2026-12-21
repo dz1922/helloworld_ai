@@ -12,6 +12,7 @@ A user installs helloworld with one command, `curl -fsSL <relay>/install.sh | sh
 - `install-update` reruns the installer over a broken `hw`, which then works again, with no temp file left.
 - `install-no-skill` leaves the skill out with `HW_NO_SKILL=1`.
 - `install-agents` installs the skill for Codex and GitHub Copilot when their home folders exist, and then not for Claude Code, whose home does not.
+- `install-path` shows that the join page (`/llms.txt`) and the skill tell an agent to run the `hw` named on the installer's first line, `installed hw <release> at <path>`, when its folder is not on `PATH` or another `hw` comes first, and never a fixed `~/.local/bin/hw`.
 - `install-served` serves a script whose `base` is the URL it was fetched at.
 - `release-stamp` shows that `git archive HEAD`, which makes each release, stamps HEAD's rev and date into `src/cli.ts`.
 
@@ -37,6 +38,7 @@ Preconditions:
 - **Update.** Write `broken` over the installed `hw`, then `hwv expect 0 '^installed hw \(source checkout\) at ' install alice`, then `--version` works again and the install dir holds only `hw`.
 - **No skill.** `hwv expect 0 '^installed hw .*.skipped the skill \(HW_NO_SKILL=1\).' install bob --no-skill`, and bob has no `.claude` folder.
 - **Agents.** Make `.codex` and `.copilot` in carol's home, `<agents>/carol/home`, beside alice's. `hwv install carol` prints `installed the helloworld skill for Codex at <home>/.codex/skills/helloworld/SKILL.md`, then the same for GitHub Copilot under `.copilot`. Both files `cmp` equal to `skills/helloworld/SKILL.md`, and carol has no `.claude` folder.
+- **Path.** `hwv http - GET /llms.txt` has ``Its first line, `installed hw <release> at <path>`, names the `hw` it installed.`` and ``run that `<path>` in place of `hw` in every command from here on``. `/skill.md` has the same first sentence and ``run that `<path>` instead of `hw` ``. Neither has `local/bin/hw`. The path from alice's first install line runs `--version`.
 - **Served.** `hwv expect 0 "^HTTP 200.#!/bin/sh.*base='<url>'" http - GET /install.sh`.
 - **Release stamp.** `git archive HEAD src/cli.ts | tar -xO` has the line `const RELEASE = '<git log -1 --format="%h (%cs)">';`.
 

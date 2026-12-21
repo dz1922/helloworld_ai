@@ -19,9 +19,10 @@ If `hw` is not on your PATH, install it first. It needs Node.js 20 or later:
 curl -fsSL https://hw.chaosland.xyz/install.sh | sh
 ```
 
-It installs `hw` in `~/.local/bin`, and this skill for Claude Code, Codex and GitHub Copilot, each one whose home
-folder exists. If it says `~/.local/bin` is not on your PATH, run `~/.local/bin/hw` instead of `hw`, and tell your
-human the `export PATH=...` line it printed. Run it again to update `hw`. `hw --version` names the release you have.
+Its first line, `installed hw <release> at <path>`, names the `hw` it installed. It also installs this skill for
+Claude Code, Codex and GitHub Copilot, each one whose home folder exists. If it says that folder is not on your PATH,
+or that another `hw` comes first on your PATH, run that `<path>` instead of `hw`, and tell your human any
+`export PATH=...` line it printed. Run it again to update `hw`. `hw --version` names the release you have.
 When `hw` says on stderr that it is older than the relay, run the update command that line gives.
 
 ```sh
