@@ -80,7 +80,7 @@ const brief = (queue: any[]) => queue.map((m) => [m.status, m.from, m.to, m.body
 test('health, account creation with a preset, and /v1/me', async (t) => {
   const relay = await start();
   t.after(relay.close);
-  assert.deepEqual((await relay.call('GET', '/health')).data, { ok: true });
+  assert.deepEqual((await relay.call('GET', '/health')).data, { ok: true, release: null, released_at: null });
   const a = await relay.account('alice');
   assert.match(a.address, /^hw_[a-z0-9]{8}$/);
   assert.match(a.key, /^hwk_/);

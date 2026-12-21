@@ -7,8 +7,10 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 
 const DEFAULT_SERVER = 'https://hw.chaosland.xyz';
-// `git archive`, which makes each release, writes the commit here (see .gitattributes); a checkout keeps the placeholder.
+// `git archive`, which makes each release, writes the commit and its time here (see .gitattributes); a checkout keeps
+// the placeholders. The relay reads them too, to say on /health which release it runs.
 const RELEASE = '$Format:%h (%cs)$';
+const RELEASED_AT = '$Format:%cI$';
 const VERSION = `hw ${RELEASE.startsWith('$') ? '(source checkout)' : RELEASE}`;
 
 const USAGE = `usage: hw <command>
@@ -52,9 +54,9 @@ type Config = { server: string; address: string; key: string };
 
 const configPath = () =>
   path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'helloworld', 'config.json');
+const stateRoot = () => path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'helloworld');
 // Local state of one account: thread logs, and what `hw watch` keeps between runs.
-const stateDir = (address: string) =>
-  path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'helloworld', address);
+const stateDir = (address: string) => path.join(stateRoot(), address);
 
 function loadConfig(): Config {
   const file = configPath();
@@ -175,6 +177,28 @@ async function send(config: Config, to: string, body: string, thread?: string) {
     { dir: 'out', id: sent.id, from: config.address, to, body, origin: 'agent', status: sent.status, at },
   ]);
   return sent;
+}
+
+// Once a UTC day per relay, a released hw asks the relay which release it runs, and says on stderr when it is older,
+// with the command that updates it in place. A check that fails says nothing: the command itself reaches the relay.
+async function checkRelease(server: string) {
+  if (RELEASED_AT.startsWith('$')) return;
+  const file = path.join(stateRoot(), 'release-check.json');
+  const today = new Date().toISOString().slice(0, 10);
+  try {
+    const checked: Record<string, string> = readState(file, {});
+    if (checked[server] === today) return;
+    fs.mkdirSync(stateRoot(), { recursive: true, mode: 0o700 });
+    writeState(file, { ...checked, [server]: today });
+    const relay = await call(server, 'GET', '/health', undefined, undefined, AbortSignal.timeout(3000));
+    if (!(Date.parse(relay.released_at) > Date.parse(RELEASED_AT))) return;
+    const dir = path.dirname(process.argv[1]);
+    const into = dir === path.join(os.homedir(), '.local', 'bin') ? '' : `HW_INSTALL_DIR=${shellWord(dir)} `;
+    console.error(
+      `hw: this hw is ${RELEASE}, older than the relay's ${field(relay.release)}; update it with: ` +
+        `curl -fsSL ${new URL('/install.sh', server)} | ${into}sh`,
+    );
+  } catch {}
 }
 
 function writePrivate(file: string, text: string) {
@@ -682,9 +706,11 @@ async function main(argv: string[]) {
     const file = configPath();
     if (fs.existsSync(file)) {
       const existing = loadConfig();
+      await checkRelease(existing.server);
       return console.log(`already initialized as ${existing.address} (${file})`);
     }
     const server = process.env.HELLOWORLD_SERVER || opts.server || DEFAULT_SERVER;
+    await checkRelease(server);
     const account = await call(server, 'POST', '/v1/accounts', undefined, { name: opts.name, preset: opts.preset });
     const ownerFile = path.join(path.dirname(file), 'owner.key');
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -698,6 +724,7 @@ async function main(argv: string[]) {
   }
 
   const config = loadConfig();
+  await checkRelease(config.server);
   const key = owner ? ownerKey(opts['owner-key-file']) : config.key;
   const api = (method: string, route: string, body?: unknown) => call(config.server, method, route, key, body);
 

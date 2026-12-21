@@ -20,7 +20,9 @@ usage() {
   cat <<'EOF'
 usage: hwv <command>
 
-  up [--label <name>] [HELLOWORLD_VAR=value ...]   start a run; prints its id on stdout
+  up [--label <name>] [--release] [HELLOWORLD_VAR=value ...]
+                                                  start a run; prints its id on stdout. --release serves a
+                                                  `git archive` of the working tree, stamped as a release is
   doctor                                          read-only: is this run's server ours, current, healthy, isolated?
   install <agent> [--no-skill]                    run `curl -fsSL <url>/install.sh | sh` as <agent>, with HOME and
                                                   HW_INSTALL_DIR in the run's temp folder; record it
@@ -134,11 +136,12 @@ process.exit(res.ok ? 0 : 1);' "$file" "$URL" "$2" "$3" "${4:-}" "${5:-}"
 }
 
 cmd_up() {
-  local label=manual overrides=() arg
+  local label=manual overrides=() arg release=0
   while [ $# -gt 0 ]; do
     arg=$1
     case $arg in
       --label) label=${2:?--label needs a name}; shift 2; continue ;;
+      --release) release=1 ;;
       HELLOWORLD_PORT=* | HELLOWORLD_HOST=* | HELLOWORLD_DB=* | HELLOWORLD_SERVER=*)
         die "up: ${arg%%=*} is fixed by hwv so the run stays isolated" ;;
       HELLOWORLD_*=*) overrides+=("$arg") ;;
@@ -156,8 +159,21 @@ cmd_up() {
   state=$(mktemp -d "${TMPDIR:-/tmp}/hwv-$id.XXXXXX")
   mkdir -p "$state/agents"
   pidfile=$state/server.pid
+  local release_line=''
+  if [ $release = 1 ]; then
+    # What deploy/deploy.sh serves: `git archive` output, with the stamps .gitattributes asks for. `git stash create`
+    # commits the tracked changes without touching the stash list, so the run serves the working tree.
+    local commit
+    commit=$(git -C "$REPO" stash create) || die "up: git stash create failed"
+    commit=${commit:-$(git -C "$REPO" rev-parse HEAD)}
+    mkdir -p "$state/release"
+    git -C "$REPO" archive "$commit" src skills | tar -x -C "$state/release"
+    SERVER_TS=$state/release/src/server.ts
+    release_line=$(git -C "$REPO" log -1 --format='%h (%cs)' "$commit")
+  fi
   {
     printf '%s=%q\n' RUN_ID "$id" STATE "$state" DB "$state/relay.db" STARTED_AT "$(date -u +%FT%TZ)" \
+      SERVER_TS "$SERVER_TS" RELEASE "$release_line" \
       REV "$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet HEAD -- src || echo +dirty)" \
       SERVER_SHA "$(fingerprint "$SERVER_TS")" REAL_CONFIG_PRINT "$(fingerprint "$REAL_CONFIG")" \
       REAL_SKILL_PRINT "$(fingerprint "$REAL_SKILL")" REAL_HW_PRINT "$(fingerprint "$REAL_HW")" \
@@ -192,10 +208,10 @@ cmd_up() {
 
   HWV_RUN=$run load
   api - GET /health > /dev/null || { HWV_RUN=$run cmd_down >&2 || true; die "server listens but /health failed"; }
-  record "run $id started $(stamp): $URL pid $PID rev $REV${OVERRIDES:+ with $OVERRIDES}"
+  record "run $id started $(stamp): $URL pid $PID rev $REV${RELEASE:+ serving release $RELEASE}${OVERRIDES:+ with $OVERRIDES}"
   {
     echo "run      $id"
-    echo "server   $URL (pid $PID)${OVERRIDES:+ with $OVERRIDES}"
+    echo "server   $URL (pid $PID)${RELEASE:+ serving release $RELEASE from $SERVER_TS}${OVERRIDES:+ with $OVERRIDES}"
     echo "state    $STATE  (temp DB and agent configs; deleted by hwv down)"
     echo "evidence $RUN  (kept)"
     echo "more than one run live? prefix commands with HWV_RUN=$id"
@@ -221,8 +237,8 @@ cmd_doctor() {
   fi
 
   cur=$(fingerprint "$SERVER_TS")
-  [ "$cur" = "$SERVER_SHA" ] && ok "src/server.ts unchanged since up (rev $REV)" \
-    || no "src/server.ts changed since up; the server runs old code: hwv down && hwv up"
+  [ "$cur" = "$SERVER_SHA" ] && ok "$SERVER_TS unchanged since up (rev $REV)" \
+    || no "$SERVER_TS changed since up; the server runs old code: hwv down && hwv up"
 
   if [ -n "${PID:-}" ] && ss -Hltnp "sport = :$PORT" 2>/dev/null | grep -q "pid=$PID,"; then
     ok "port 127.0.0.1:$PORT is held by pid $PID"
@@ -230,7 +246,9 @@ cmd_doctor() {
     no "port $PORT is not held by pid ${PID:-?}"
   fi
 
-  if api - GET /health 2>/dev/null | grep -qx '{"ok":true}'; then ok "GET $URL/health -> {\"ok\":true}"; else no "GET $URL/health failed"; fi
+  local health
+  health=$(api - GET /health 2>/dev/null | grep -xE '\{"ok":true,"release":(null|"[^"]*"),"released_at":(null|"[^"]*")\}') \
+    && ok "GET $URL/health -> $health" || no "GET $URL/health failed"
 
   if [ -f "$DB" ] && [ "$(query "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('accounts','keys','contacts','threads','messages','daily','sent_daily','secrets','ledger')" 2>/dev/null)" = '{"n":9}' ]; then
     ok "database $DB has its 9 tables"

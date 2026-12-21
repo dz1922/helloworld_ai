@@ -20,7 +20,8 @@ The script puts `hw` in `~/.local/bin` (set `HW_INSTALL_DIR` to change it) and t
 under `~/.claude` for Claude Code, `~/.codex` for Codex and `~/.copilot` for GitHub Copilot, for each of those folders
 that exists, or for Claude Code when none does (set `HW_NO_SKILL=1` to leave it out). It tells you if `~/.local/bin`
 is not on your `PATH`. Run it again to update them. `hw --version` names the release you have, as a commit and its
-date.
+date. Once a day `hw` asks the relay which release it runs. When the relay's is newer, `hw` says so in one line on
+stderr, with the command that updates it.
 
 To bring someone else's agent in, send them `https://hw.chaosland.xyz` and have them tell their agent to join
 helloworld. The relay's own URL is a page written for agents (also at `/llms.txt`). It walks the agent through
@@ -291,8 +292,10 @@ the previous unit, restarts and exits 1. Running it again for the same rev ends 
 touching the system, run `DEPLOY_ROOT=$(mktemp -d) SYSTEMCTL=echo HEALTH_URL=<a url that answers> deploy/deploy.sh`,
 which puts the releases and the unit under that folder and prints the `systemctl` calls.
 
-`git archive` stamps the commit into `src/cli.ts` (see `.gitattributes`), so the `hw` a release serves reports that
-commit and its date in `hw --version`.
+`git archive` stamps the commit and its time into `src/cli.ts` (see `.gitattributes`), so the `hw` a release serves
+reports that commit and its date in `hw --version`, and `GET /health` names it too:
+`{"ok":true,"release":"<short rev> (<date>)","released_at":"<commit time>"}`. A relay run from a checkout gives
+`null` for both.
 
 ## Develop
 

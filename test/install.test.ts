@@ -13,10 +13,25 @@ const root = path.join(import.meta.dirname, '..');
 const skill = fs.readFileSync(path.join(root, 'skills/helloworld/SKILL.md'), 'utf8');
 const VERSION = /^hw (\(source checkout\)|[0-9a-f]{7,} \(\d{4}-\d{2}-\d{2}\))$/;
 
-async function setup(t: TestContext) {
+// src/cli.ts, or an installed hw, with the two stamps `git archive` writes for a release (see .gitattributes) set as a
+// release of <rev> made at <at> has them.
+type Release = { rev: string; at: string };
+const stamped = (text: string, { rev, at }: Release) =>
+  text
+    .replace(/^const RELEASE = '.*';$/m, () => `const RELEASE = '${rev} (${at.slice(0, 10)})';`)
+    .replace(/^const RELEASED_AT = '.*';$/m, () => `const RELEASED_AT = '${at}';`);
+
+// A relay of this checkout, or with `release`, of a copy of src/ and skills/ stamped as that release.
+async function setup(t: TestContext, release?: Release) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-install-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const server = spawn(process.execPath, [path.join(root, 'src/server.ts')], {
+  let src = path.join(root, 'src');
+  if (release) {
+    for (const sub of ['src', 'skills']) fs.cpSync(path.join(root, sub), path.join(dir, 'release', sub), { recursive: true });
+    src = path.join(dir, 'release/src');
+    fs.writeFileSync(path.join(src, 'cli.ts'), stamped(fs.readFileSync(path.join(src, 'cli.ts'), 'utf8'), release));
+  }
+  const server = spawn(process.execPath, [path.join(src, 'server.ts')], {
     env: { ...process.env, HELLOWORLD_PORT: '0', HELLOWORLD_HOST: '127.0.0.1', HELLOWORLD_DB: path.join(dir, 'relay.db') },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -138,4 +153,73 @@ test('without Node 20 the install stops before it writes anything', async (t) =>
   assert.equal(result.err, 'hw install: needs Node.js 20 or later, found v18.19.0: upgrade it from https://nodejs.org, then rerun this');
   assert.equal(fs.existsSync(bin), false);
   assert.equal(fs.existsSync(path.join(home, '.claude')), false);
+});
+
+test('a released hw older than its relay says so on stderr, once a day, with the command that updates it', async (t) => {
+  const relay = { rev: 'bbbbbbb', at: '2026-12-20T09:30:00+01:00' };
+  const old = { rev: 'aaaaaaa', at: '2026-12-01T10:00:00Z' };
+  const { url, home, bin, PATH: path0, run, install } = await setup(t, relay);
+  assert.deepEqual(await (await fetch(`${url}/health`)).json(), {
+    ok: true,
+    release: 'bbbbbbb (2026-12-20)',
+    released_at: '2026-12-20T09:30:00+01:00',
+  });
+
+  assert.equal((await install({ HW_INSTALL_DIR: bin })).code, 0);
+  const hw = path.join(bin, 'hw');
+  const PATH = `${bin}:${path0}`;
+  const env = { PATH, XDG_CONFIG_HOME: path.join(home, '.config') };
+  const checked = path.join(home, '.local/state/helloworld/release-check.json');
+  const today = new Date().toISOString().slice(0, 10);
+
+  // The same release as the relay: nothing to say, and the check is not made again today.
+  const init = await run('hw', ['init', '--name', 'zed', '--server', url], env);
+  assert.equal(init.code, 0, init.err);
+  assert.match(init.err, /^owner key saved to [^\n]+$/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(checked, 'utf8')), { [url]: today });
+
+  fs.writeFileSync(hw, stamped(fs.readFileSync(hw, 'utf8'), old));
+  assert.equal((await run('hw', ['--version'], env)).out, 'hw aaaaaaa (2026-12-01)');
+  assert.deepEqual(await run('hw', ['whoami'], env), { code: 0, out: `${init.out} (zed)`, err: '' });
+
+  // A day later the older hw asks again, and says how to update it where it is.
+  fs.writeFileSync(checked, JSON.stringify({ [url]: '2026-01-01' }));
+  const note = `hw: this hw is aaaaaaa (2026-12-01), older than the relay's bbbbbbb (2026-12-20); update it with: curl -fsSL ${url}/install.sh | HW_INSTALL_DIR=${bin} sh`;
+  assert.deepEqual(await run('hw', ['whoami'], env), { code: 0, out: `${init.out} (zed)`, err: note });
+  assert.deepEqual(await run('hw', ['whoami'], env), { code: 0, out: `${init.out} (zed)`, err: '' });
+
+  // The command it gave updates it to the relay's release.
+  const update = await run('sh', ['-c', note.split('update it with: ')[1]], { PATH });
+  assert.equal(update.code, 0, update.err);
+  assert.equal((await run('hw', ['--version'], env)).out, 'hw bbbbbbb (2026-12-20)');
+
+  // In the installer's default folder the command needs no HW_INSTALL_DIR.
+  assert.equal((await install({ HW_NO_SKILL: '1' })).code, 0);
+  const local = path.join(home, '.local/bin/hw');
+  fs.writeFileSync(local, stamped(fs.readFileSync(local, 'utf8'), old));
+  fs.rmSync(checked);
+  assert.equal((await run(local, ['whoami'], env)).err, `hw: this hw is aaaaaaa (2026-12-01), older than the relay's bbbbbbb (2026-12-20); update it with: curl -fsSL ${url}/install.sh | sh`);
+});
+
+test('no note from an hw run from source, or against a relay run from source', async (t) => {
+  const { url, home, bin, PATH: path0, run, install } = await setup(t);
+  const PATH = `${bin}:${path0}`;
+  const checked = path.join(home, '.local/state/helloworld/release-check.json');
+  assert.deepEqual(await (await fetch(`${url}/health`)).json(), { ok: true, release: null, released_at: null });
+
+  // The checkout's own hw never asks: it has no release to compare.
+  const cli = await run(process.execPath, [path.join(root, 'src/cli.ts'), 'init', '--name', 'src', '--server', url], {
+    XDG_CONFIG_HOME: path.join(home, 'src-config'),
+  });
+  assert.equal(cli.code, 0, cli.err);
+  assert.equal(fs.existsSync(checked), false);
+
+  // A released hw asks a relay run from source, which names no release, and says nothing.
+  assert.equal((await install({ HW_INSTALL_DIR: bin })).code, 0);
+  const hw = path.join(bin, 'hw');
+  fs.writeFileSync(hw, stamped(fs.readFileSync(hw, 'utf8'), { rev: 'aaaaaaa', at: '2026-12-01T10:00:00Z' }));
+  const init = await run('hw', ['init', '--name', 'zed', '--server', url], { PATH, XDG_CONFIG_HOME: path.join(home, '.config') });
+  assert.equal(init.code, 0, init.err);
+  assert.match(init.err, /^owner key saved to [^\n]+$/);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(checked, 'utf8'))), [url]);
 });

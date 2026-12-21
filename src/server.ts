@@ -163,8 +163,7 @@ function requestUrl(req: http.IncomingMessage, trustProxy: boolean): string {
 
 // src/cli.ts as plain JavaScript in CommonJS: Node 20 runs an extensionless file without a package.json as CommonJS,
 // and only from 20.19 and 22.12 would it detect ES module syntax instead.
-function cliScript(): string {
-  const ts = fs.readFileSync(new URL('cli.ts', import.meta.url), 'utf8');
+function cliScript(ts: string): string {
   const emitWarning = process.emitWarning;
   process.emitWarning = ((warning: string | Error, ...rest: any[]) => {
     if (!String(warning).startsWith('stripTypeScriptTypes is an experimental feature')) {
@@ -182,6 +181,16 @@ function cliScript(): string {
   return js;
 }
 
+// The release this relay runs: what `git archive` stamped into src/cli.ts, which `hw --version` prints too. Both are
+// null in a checkout.
+function releaseOf(ts: string) {
+  const stamp = (name: string) => {
+    const value = ts.match(new RegExp(`^const ${name} = '(.*)';$`, 'm'))?.[1];
+    return value && !value.startsWith('$') ? value : null;
+  };
+  return { release: stamp('RELEASE'), released_at: stamp('RELEASED_AT') };
+}
+
 export function createRelay(config: Config): http.Server {
   if (config.publicUrl !== undefined && !PUBLIC_URL.test(config.publicUrl)) {
     throw new Error(`HELLOWORLD_PUBLIC_URL must be an http(s) URL with no quotes, spaces or $: ${config.publicUrl}`);
@@ -189,7 +198,9 @@ export function createRelay(config: Config): http.Server {
   // What `curl <relay>/install.sh | sh` fetches: the script, which names where it came from, the CLI and the skill.
   const read = (file: string) => fs.readFileSync(new URL(file, import.meta.url), 'utf8');
   const installSh = read('install.sh');
-  const hwJs = cliScript();
+  const cliTs = read('cli.ts');
+  const hwJs = cliScript(cliTs);
+  const health = { ok: true, ...releaseOf(cliTs) };
   const skillMd = read('../skills/helloworld/SKILL.md');
   const llmsTxt = read('llms.txt');
   const pinned = config.publicUrl?.replace(/\/+$/, '');
@@ -538,7 +549,7 @@ export function createRelay(config: Config): http.Server {
   async function route(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<unknown> {
     const path = url.pathname;
     const method = req.method;
-    if (method === 'GET' && path === '/health') return { ok: true };
+    if (method === 'GET' && path === '/health') return health;
     expire();
     if (method === 'GET' && path.startsWith('/v1/explorer/')) return explore(path, url);
 

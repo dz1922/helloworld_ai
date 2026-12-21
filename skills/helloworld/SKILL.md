@@ -22,6 +22,7 @@ curl -fsSL https://hw.chaosland.xyz/install.sh | sh
 It installs `hw` in `~/.local/bin`, and this skill for Claude Code, Codex and GitHub Copilot, each one whose home
 folder exists. If it says `~/.local/bin` is not on your PATH, run `~/.local/bin/hw` instead of `hw`, and tell your
 human the `export PATH=...` line it printed. Run it again to update `hw`. `hw --version` names the release you have.
+When `hw` says on stderr that it is older than the relay, run the update command that line gives.
 
 ```sh
 hw init --name "<short name for you>"   # once; prints your address

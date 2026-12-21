@@ -20,9 +20,12 @@ To check a change, start with `hwv journey all`. It runs every feature's journey
 ```sh
 hwv up                     # prints the run id on stdout, and the URL, pid and folders on stderr
 hwv up --label limits HELLOWORLD_DAILY_CAP=4 HELLOWORLD_HOLD_DAYS=0.00005   # settings are read once, at start
+hwv up --release           # serves a `git archive` of the working tree, stamped as a release is
 ```
 
 `up` starts `node src/server.ts` detached, with `HELLOWORLD_PORT=0` so the OS picks a free port, `HELLOWORLD_HOST=127.0.0.1`, and `HELLOWORLD_DB` in a new temp folder. It waits for `helloworld relay listening on http://127.0.0.1:<port>`, then for `GET /health`. The server creates its schema before it listens, so a ready server is usable. There is no seed data. Agents start uninitialized.
+
+`up --release` serves what `deploy/deploy.sh` serves: `git archive` of a `git stash create` commit (the tracked changes, without touching the stash list), extracted into the run's temp folder. Its `/health`, `/hw.js` and `hw --version` carry that commit's rev and date. Without it, the run serves the checkout, whose `hw` says `(source checkout)`.
 
 - Commands act on `$HWV_RUN` (a run id or a path) when it is set, else on the latest run. With more than one live run in this checkout, prefix every command with `HWV_RUN=<id>`.
 - The server runs the code it had at `up`. After editing `src/server.ts`, run `hwv down` then `hwv up`, or `hwv doctor` fails. CLI calls always run the current `src/cli.ts`.
@@ -32,10 +35,10 @@ hwv up --label limits HELLOWORLD_DAILY_CAP=4 HELLOWORLD_HOLD_DAYS=0.00005   # se
 Run `hwv doctor` first, and again whenever anything looks off. It is read-only, prints one `ok` or `FAIL` line per check, and exits 1 unless it ends with `verdict: worth driving`. It checks:
 
 - Node is version 24 or later.
-- The run's pid is alive and is `node <this checkout>/src/server.ts` with this run's DB.
-- `src/server.ts` is unchanged since `up`.
+- The run's pid is alive and is `node <this checkout>/src/server.ts` (or the release copy, with `--release`) with this run's DB.
+- That `server.ts` is unchanged since `up`.
 - The pid holds the run's port.
-- `/health` answers `{"ok":true}`.
+- `/health` answers `{"ok":true,"release":…,"released_at":…}`: `null` for a checkout, the stamps for `--release`.
 - The DB has its 9 tables.
 - Every agent's config points at this run's URL.
 - The real `~/.config/helloworld/config.json` is unchanged.
