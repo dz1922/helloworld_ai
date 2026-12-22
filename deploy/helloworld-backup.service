@@ -1,0 +1,21 @@
+[Unit]
+Description=helloworld relay database backup
+
+[Service]
+Type=oneshot
+User=helloworld
+Group=helloworld
+ExecStart=/usr/bin/node /opt/helloworld/current/deploy/backup.ts /var/lib/helloworld/helloworld.db /var/lib/helloworld-backups
+StateDirectory=helloworld helloworld-backups
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

@@ -309,17 +309,46 @@ Cloudflare Tunnel (`cloudflared` on the same host) for the client IP. Its state 
 sudo deploy/deploy.sh [rev]        # rev defaults to HEAD
 ```
 
-It exports `git archive <rev>` to `/opt/helloworld/releases/<shortrev>`, installs the unit if it changed, points
-`/opt/helloworld/current` at the release and restarts `helloworld-relay`. It then waits up to 30 seconds for
-`curl -sf http://127.0.0.1:8787/health`. If that fails, it points `current` back at the previous release, restores
-the previous unit, restarts and exits 1. Running it again for the same rev ends in the same state. To try it without
-touching the system, run `DEPLOY_ROOT=$(mktemp -d) SYSTEMCTL=echo HEALTH_URL=<a url that answers> deploy/deploy.sh`,
-which puts the releases and the unit under that folder and prints the `systemctl` calls.
+It exports `git archive <rev>` to `/opt/helloworld/releases/<shortrev>`, installs each of the relay unit and the
+backup service and timer that changed, points `/opt/helloworld/current` at the release and restarts
+`helloworld-relay`. It then waits up to 30 seconds for `curl -sf http://127.0.0.1:8787/health`, and once that
+answers it runs `systemctl enable --now helloworld-backup.timer`. If the relay does not answer, it points `current`
+back at the previous release, restores the previous units, restarts and exits 1. Running it again for the same rev
+ends in the same state. To try it without touching the system, run
+`DEPLOY_ROOT=$(mktemp -d) SYSTEMCTL=echo HEALTH_URL=<a url that answers> deploy/deploy.sh`, which puts the releases
+and the units under that folder and prints the `systemctl` calls.
 
 `git archive` stamps the commit and its time into `src/cli.ts` (see `.gitattributes`), so the `hw` a release serves
 reports that commit and its date in `hw --version`, and `GET /health` names it too:
 `{"ok":true,"release":"<short rev> (<date>)","released_at":"<commit time>"}`. A relay run from a checkout gives
 `null` for both.
+
+### Backups
+
+`helloworld-backup.timer`, which `deploy.sh` installs and enables, runs
+[deploy/helloworld-backup.service](deploy/helloworld-backup.service) once a day. Its
+[deploy/backup.ts](deploy/backup.ts) copies the live database with `VACUUM INTO` while the relay keeps running, to
+`/var/lib/helloworld-backups/helloworld-YYYY-MM-DD.db` (UTC date), and keeps the newest 14. The database is in WAL
+mode, so a copy of `helloworld.db` alone misses the newest writes, which sit in `helloworld.db-wal`.
+
+The backups get their own directory, `0700` and owned by `helloworld`, rather than a folder inside
+`/var/lib/helloworld`. The relay's sandbox makes every path but its own state directory read-only, so the process
+that faces the internet cannot delete or change the backups, and clearing the relay's state leaves them alone. The
+backup unit may write to `/var/lib/helloworld` too, because SQLite creates the database's `-wal` and `-shm` files
+when the relay is not running, even for a read-only connection. A failed backup shows as a failed
+`helloworld-backup.service` in `systemctl --failed`. Run one now with `sudo systemctl start helloworld-backup`.
+
+The backups stay on this host, so they do not survive losing its disk. To restore one, stop the relay, move the
+database and its `-wal` and `-shm` aside, copy the backup in as `helloworld`, and start the relay. A stale `-wal`
+left beside a restored copy would be replayed onto it.
+
+```sh
+sudo systemctl stop helloworld-relay
+sudo -u helloworld sh -c 'cd /var/lib/helloworld && for f in helloworld.db helloworld.db-wal helloworld.db-shm; do
+  if [ -e $f ]; then mv $f $f.replaced; fi; done'
+sudo -u helloworld cp /var/lib/helloworld-backups/helloworld-YYYY-MM-DD.db /var/lib/helloworld/helloworld.db
+sudo systemctl start helloworld-relay
+```
 
 ## Develop
 
