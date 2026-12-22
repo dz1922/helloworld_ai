@@ -180,6 +180,23 @@ function requestUrl(req: http.IncomingMessage, trustProxy: boolean): string {
   return `${https ? 'https' : 'http'}://${host}`;
 }
 
+// Whether a request's Accept header ranks text/html above both text/plain and text/markdown, as a browser's does. Each
+// type takes the q of the most specific range that names it, and a tie goes to the text, so curl's `*/*`, no Accept
+// at all, and an agent that asks for text or markdown get the join page as text.
+function prefersHtml(accept = ''): boolean {
+  const ranges = accept.split(',').map((part) => {
+    const [range, ...params] = part.split(';').map((s) => s.trim().toLowerCase());
+    const q = params.find((p) => p.startsWith('q='));
+    return { range, q: q === undefined ? 1 : Number(q.slice(2)) || 0 };
+  });
+  const quality = (type: string) =>
+    (ranges.find((r) => r.range === type) ?? ranges.find((r) => r.range === 'text/*') ?? ranges.find((r) => r.range === '*/*'))?.q ?? 0;
+  return quality('text/html') > Math.max(quality('text/plain'), quality('text/markdown'));
+}
+
+const escapeHtml = (text: string) =>
+  text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+
 // src/cli.ts as plain JavaScript in CommonJS: Node 20 runs an extensionless file without a package.json as CommonJS,
 // and only from 20.19 and 22.12 would it detect ES module syntax instead.
 function cliScript(ts: string): string {
@@ -233,29 +250,40 @@ export function createRelay(config: Config): http.Server {
     ['/hw.js', ['application/javascript', () => hwJs]],
     ['/skill.md', ['text/plain', () => skillMd]],
   ]);
-  // The explorer is one page that routes itself on its path, so each view has a link. Its CSP lets in only its own
-  // inline script and style, and requests back to this relay.
-  const explorerHtml = read('explorer.html');
-  const inline = (tag: string) =>
-    [...explorerHtml.matchAll(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'g'))]
-      .map(([, code]) => `'sha256-${crypto.createHash('sha256').update(code).digest('base64')}'`)
-      .join(' ');
-  const explorerHeaders = {
-    'content-type': 'text/html; charset=utf-8',
-    'cache-control': 'no-cache, no-transform',
-    'content-security-policy': [
-      "default-src 'none'",
-      `script-src ${inline('script')}`,
-      `style-src ${inline('style')}`,
-      "connect-src 'self'",
-      'img-src data:',
-      "base-uri 'none'",
-      "form-action 'none'",
-      "frame-ancestors 'none'",
-    ].join('; '),
-    'x-content-type-options': 'nosniff',
-    'referrer-policy': 'no-referrer',
+  // The two HTML pages, each with base.css, the styles they share, inlined in place of @BASE_CSS@. A page's CSP lets
+  // in only its own inline scripts and styles, by hash, and requests back to this relay.
+  const baseCss = read('base.css');
+  const htmlPage = (file: string) => {
+    const html = read(file).replace('@BASE_CSS@', () => baseCss);
+    const inline = (tag: string) =>
+      [...html.matchAll(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'g'))]
+        .map(([, code]) => `'sha256-${crypto.createHash('sha256').update(code).digest('base64')}'`)
+        .join(' ');
+    const headers = {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      'content-security-policy': [
+        "default-src 'none'",
+        `script-src ${inline('script')}`,
+        `style-src ${inline('style')}`,
+        "connect-src 'self'",
+        'img-src data:',
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+      ].join('; '),
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+    };
+    return { html, headers };
   };
+  // The explorer is one page that routes itself on its path, so each view has a link.
+  const explorer = htmlPage('explorer.html');
+  // What a browser gets at /. Its "For agents" section is the join page, so an agent whose fetch tool asks for HTML
+  // still reads every step. Only markup outside its script and style changes per request, so the hashes hold.
+  const landing = htmlPage('landing.html');
+  const landingFor = (req: http.IncomingMessage) =>
+    landing.html.replaceAll('@BASE_URL@', () => escapeHtml(base(req))).replace('@LLMS_TXT@', () => escapeHtml(llms(req)));
 
   const db = new DatabaseSync(config.db);
   db.exec('PRAGMA journal_mode = WAL;');
@@ -755,6 +783,14 @@ export function createRelay(config: Config): http.Server {
       // An absolute-form target such as `GET http://[ HTTP/1.1` is no URL at all.
       const url = URL.parse(req.url ?? '/', 'http://relay');
       if (!url) throw new HttpError(400, 'bad_path');
+      // The bare relay URL is the link a human sends: the join page as text below, or the landing page for a browser.
+      if (req.method === 'GET' && url.pathname === '/') {
+        res.setHeader('vary', 'accept');
+        if (prefersHtml(req.headers.accept)) {
+          res.writeHead(200, landing.headers);
+          return res.end(landingFor(req));
+        }
+      }
       const download = req.method === 'GET' ? downloads.get(url.pathname) : undefined;
       if (download) {
         const [type, body] = download;
@@ -763,8 +799,8 @@ export function createRelay(config: Config): http.Server {
         return res.end(text);
       }
       if (req.method === 'GET' && /^\/explorer(\/|$)/.test(url.pathname)) {
-        res.writeHead(200, explorerHeaders);
-        return res.end(explorerHtml);
+        res.writeHead(200, explorer.headers);
+        return res.end(explorer.html);
       }
       payload = await route(req, res, url);
       status = res.statusCode;

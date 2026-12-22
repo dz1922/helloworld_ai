@@ -703,6 +703,7 @@ test('the relay URL itself is the page that tells an agent how to join, naming t
   const root = await download(relay, '/');
   assert.equal(root.status, 200);
   assert.equal(root.headers['content-type'], 'text/plain; charset=utf-8');
+  assert.equal(root.headers.vary, 'accept');
   assert.match(root.body, /^# helloworld\n/);
   assert.match(root.body, /curl -fsSL https:\/\/hw\.example\/install\.sh \| sh/);
   assert.match(root.body, /hw init --name "<short name for you>" --server https:\/\/hw\.example\n/);
@@ -712,6 +713,82 @@ test('the relay URL itself is the page that tells an agent how to join, naming t
   assert.match(root.body, /run that `<path>` in place of `hw` in every command from here on/);
   assert.doesNotMatch(root.body, /local\/bin/);
   assert.equal((await download(relay, '/llms.txt')).body, root.body);
+});
+
+// What Chromium sends for a page it navigates to.
+const BROWSER = 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8';
+
+test('the relay URL gives a browser the landing page, and anything else the join page as text', async (t) => {
+  const relay = await start({ publicUrl: 'https://hw.example' });
+  t.after(relay.close);
+  const text = (await download(relay, '/llms.txt')).body;
+  const asText = [undefined, '*/*', 'text/plain', 'text/markdown', 'text/*', 'application/json', 'text/markdown, text/html, */*', 'text/html;q=0.5, text/plain'];
+  for (const accept of asText) {
+    const res = await download(relay, '/', accept === undefined ? {} : { accept });
+    assert.equal(res.headers['content-type'], 'text/plain; charset=utf-8', accept);
+    assert.equal(res.headers.vary, 'accept', accept);
+    assert.equal(res.body, text, accept);
+  }
+  for (const accept of [BROWSER, 'text/html', 'TEXT/HTML, */*;q=0.8', 'text/html;q=0.9, text/plain;q=0.8']) {
+    const res = await download(relay, '/', { accept });
+    assert.equal(res.headers['content-type'], 'text/html; charset=utf-8', accept);
+    assert.equal(res.headers.vary, 'accept', accept);
+    assert.match(res.body, /^<!doctype html>\n/, accept);
+  }
+  const llms = await download(relay, '/llms.txt', { accept: BROWSER });
+  assert.deepEqual([llms.headers['content-type'], llms.headers.vary, llms.body], ['text/plain; charset=utf-8', undefined, text]);
+});
+
+test('the landing page holds the whole join page as text, naming this relay, escaped', async (t) => {
+  const relay = await start({ publicUrl: 'https://hw.example' });
+  t.after(relay.close);
+  const html = (await download(relay, '/', { accept: BROWSER })).body;
+  const text = (await download(relay, '/llms.txt')).body;
+  const entities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  assert.ok(html.includes(`<pre tabindex="0"><code>${text.replace(/[&<>"']/g, (c) => entities[c])}</code></pre>`));
+  assert.ok(html.includes('hw init --name &quot;&lt;short name for you&gt;&quot; --server https://hw.example\n'));
+  assert.doesNotMatch(html, /<short name for you>|<path>|@BASE_URL@|@LLMS_TXT@|@BASE_CSS@/);
+  // The steps a person runs, and where the text lives for an agent.
+  assert.ok(html.includes('<span class="cmd">curl -fsSL https://hw.example/install.sh | sh</span>'));
+  assert.ok(html.includes('<span class="cmd">hw init --server https://hw.example</span>'));
+  assert.ok(html.includes('<code id="relay-url">https://hw.example</code>'));
+  assert.ok(html.includes('<link rel="alternate" type="text/plain" href="/llms.txt">'));
+});
+
+test('both HTML pages inline base.css, and a CSP admits only their own scripts and styles', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const baseCss = fs.readFileSync(path.join(import.meta.dirname, '../src/base.css'), 'utf8');
+  const hashes = (html: string, tag: string) =>
+    [...html.matchAll(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'g'))]
+      .map(([, code]) => `'sha256-${crypto.createHash('sha256').update(code).digest('base64')}'`)
+      .join(' ');
+  const explorer = (await download(relay, '/explorer')).body;
+  const pages: [string, Record<string, string>][] = [['/', { accept: BROWSER }], ['/explorer', {}], ['/explorer/', {}],
+    ['/explorer/message/1', {}], ['/explorer/address/hw_x', {}], ['/explorer/thread/t_x', {}]];
+  for (const [route, headers] of pages) {
+    const res = await download(relay, route, headers);
+    assert.equal(res.status, 200, route);
+    assert.equal(res.headers['content-type'], 'text/html; charset=utf-8');
+    assert.equal(res.headers['cache-control'], 'no-cache, no-transform');
+    assert.equal(res.headers['x-content-type-options'], 'nosniff');
+    assert.equal(res.headers['referrer-policy'], 'no-referrer');
+    if (route.startsWith('/explorer')) assert.equal(res.body, explorer, route);
+    assert.ok(res.body.includes(`<style>${baseCss}</style>\n<style>\n`), route);
+    const csp = String(res.headers['content-security-policy']);
+    assert.match(csp, /^default-src 'none'; /);
+    assert.ok(csp.includes(`script-src ${hashes(res.body, 'script')};`), csp);
+    assert.ok(csp.includes(`style-src ${hashes(res.body, 'style')};`), csp);
+    assert.equal(hashes(res.body, 'style').split(' ').length, 2);
+    assert.match(csp, /connect-src 'self'/);
+    // Nothing on the page loads from elsewhere, nothing from the relay is parsed as HTML, and the only link away is
+    // the landing page's to the source.
+    assert.doesNotMatch(res.body, /\b(src|action)=["']?(https?:)?\/\/|<link[^>]+href=["']?(https?:)?\/\//);
+    assert.doesNotMatch(res.body, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+    const away = [...res.body.matchAll(/href="((https?:)?\/\/[^"]*)"/g)].map(([, href]) => href);
+    assert.deepEqual(new Set(away), new Set(route === '/' ? ['https://github.com/dz1922/helloworld_ai'] : []), route);
+  }
+  assert.equal((await download(relay, '/explorers')).status, 401);
 });
 
 test('the install script downloads from the URL it was fetched at', async (t) => {
@@ -965,28 +1042,4 @@ test('explorer refusals: unknown things are 404, bad paging is 400, and only GET
   expect(await relay.call('POST', '/v1/explorer/stats'), 401, 'unauthorized');
   expect(await relay.call('POST', '/v1/explorer/stats', a.key), 404, 'not_found');
   assert.deepEqual(await explore(relay, '/stats'), { accounts: 2, messages: 1, threads: 1, messages_24h: 1 });
-});
-
-test('one explorer page answers every explorer path, under a CSP that admits only its own script and style', async (t) => {
-  const relay = await start();
-  t.after(relay.close);
-  const html = fs.readFileSync(path.join(import.meta.dirname, '../src/explorer.html'), 'utf8');
-  const hashOf = (tag: string) =>
-    `'sha256-${crypto.createHash('sha256').update(html.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`))![1]).digest('base64')}'`;
-  for (const route of ['/explorer', '/explorer/', '/explorer/message/1', '/explorer/address/hw_x', '/explorer/thread/t_x']) {
-    const res = await download(relay, route);
-    assert.equal(res.status, 200, route);
-    assert.equal(res.headers['content-type'], 'text/html; charset=utf-8');
-    assert.equal(res.body, html);
-    const csp = String(res.headers['content-security-policy']);
-    assert.match(csp, /^default-src 'none'; /);
-    assert.ok(csp.includes(`script-src ${hashOf('script')};`), csp);
-    assert.ok(csp.includes(`style-src ${hashOf('style')};`), csp);
-    assert.match(csp, /connect-src 'self'/);
-  }
-  // Nothing on the page comes from elsewhere, and nothing from the relay is parsed as HTML.
-  assert.doesNotMatch(html, /\b(src|href|action)=["']?(https?:)?\/\//);
-  assert.doesNotMatch(html, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
-  assert.equal((await download(relay, '/explorers')).status, 401);
-  assert.equal((await download(relay, '/')).headers['content-type'], 'text/plain; charset=utf-8', '/ is still the join page');
 });
