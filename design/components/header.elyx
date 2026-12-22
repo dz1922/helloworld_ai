@@ -1,0 +1,97 @@
+import "tokens/colors.elyx" as c
+import "tokens/type.elyx" as t
+import "tokens/space.elyx" as s
+import "icons/external.svg" as externalIcon
+import "./brand.elyx" as br
+
+// The top bar both pages share: `.bar` in src/base.css. A rule below it, the brand on the left, and on the
+// landing page its links on the right.
+@variants(siteHeaderPhone)
+export siteHeader = frame {
+  width: 1280px,
+  layout: {stack: {direction: .column, align-items: .center}},
+  border: {color: c.colors.line, sides: .bottom},
+  children: barInner,
+
+  barInner = frame {
+    width: 100%,
+    height: s.space.bar,
+    max-width: s.space.wrap,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    padding: [0px, s.space.gutter],
+    children: [siteBrand, nav],
+
+    siteBrand = frame : br.brand {}
+
+    nav = frame {
+      layout: {stack: {align-items: .center, item-gap: 22px}},
+      children: [navExplorer, navLlms, navSkill, navGithub],
+
+      navExplorer = text {
+        fill: c.colors.ink-2,
+        contents: "Explorer",
+        font-size: t.sizes.small,
+        font-family: t.fonts.sans,
+        font-style: "Medium"
+      }
+
+      navLlms = text {
+        fill: c.colors.ink-2,
+        contents: "llms.txt",
+        font-size: t.sizes.mono,
+        font-family: t.fonts.mono
+      }
+
+      navSkill = text {
+        fill: c.colors.ink-2,
+        contents: "skill.md",
+        font-size: t.sizes.mono,
+        font-family: t.fonts.mono
+      }
+
+      navGithub = frame {
+        layout: {stack: {align-items: .center, item-gap: 4px}},
+        children: [githubLabel, githubIcon],
+
+        githubLabel = text {
+          fill: c.colors.ink-2,
+          contents: "GitHub",
+          font-size: t.sizes.small,
+          font-family: t.fonts.sans,
+          font-style: "Medium"
+        }
+
+        githubIcon = asset {
+          width: 12px,
+          height: 12px,
+          fill: c.colors.ink-3,
+          contents: externalIcon
+        }
+      }
+    }
+  }
+}
+
+// At phone width the links wrap under the brand, as the Explorer's search box does.
+@context(media="phone")
+export siteHeaderPhone = frame : siteHeader {
+  top: 120px,
+  width: 390px,
+
+  barInner {
+    height: .auto,
+    layout.stack.direction: .column,
+    layout.stack.item-gap: 10px,
+
+    nav {
+      layout.stack.item-gap: 18px
+    }
+
+    layout.stack.justify-content: .start,
+    layout.stack.align-items: .start,
+    padding-top: 12px,
+    padding-left: s.space.gutter-phone,
+    padding-bottom: 12px,
+    padding-right: s.space.gutter-phone
+  }
+}

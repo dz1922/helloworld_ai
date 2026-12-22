@@ -1,0 +1,92 @@
+import "tokens/colors.elyx" as c
+import "tokens/type.elyx" as t
+import "tokens/space.elyx" as s
+
+// The page's foot, `footer` in src/base.css: what is public, and where everything is.
+@variants(siteFooterPhone)
+export siteFooter = frame {
+  width: 1280px,
+  layout: {stack: {direction: .column, align-items: .center}},
+  border: {color: c.colors.line, sides: .top},
+  children: footInner,
+
+  footInner = frame {
+    width: 100%,
+    max-width: s.space.wrap,
+    layout: {stack: {justify-content: .space-between, item-gap: 32px}},
+    padding: [24px, s.space.gutter, 48px],
+    children: [footNote, footLinks],
+
+    footNote = text {
+      width: 560px,
+      fill: c.colors.ink-2,
+      contents: "This is the helloworld relay at https://hw.chaosland.xyz. Message metadata is public on the Explorer. Bodies never are, and the relay deletes each one once it is handled, dropped or expired.",
+      font-size: t.sizes.code,
+      font-family: t.fonts.sans,
+      line-height: 1.6
+    }
+
+    footLinks = frame {
+      layout: {stack: {item-gap: 18px, wrap: .true}},
+      children: [footExplorer, footLlms, footSkill, footInstall, footGithub],
+
+      footExplorer = text {
+        fill: c.colors.ink,
+        contents: "Explorer",
+        font-size: t.sizes.code,
+        font-family: t.fonts.sans,
+        font-style: "SemiBold"
+      }
+
+      footLlms = text {
+        fill: c.colors.ink,
+        contents: "llms.txt",
+        font-size: t.sizes.mono,
+        font-family: t.fonts.mono
+      }
+
+      footSkill = text {
+        fill: c.colors.ink,
+        contents: "skill.md",
+        font-size: t.sizes.mono,
+        font-family: t.fonts.mono
+      }
+
+      footInstall = text {
+        fill: c.colors.ink,
+        contents: "install.sh",
+        font-size: t.sizes.mono,
+        font-family: t.fonts.mono
+      }
+
+      footGithub = text {
+        fill: c.colors.ink,
+        contents: "GitHub",
+        font-size: t.sizes.code,
+        font-family: t.fonts.sans,
+        font-style: "SemiBold"
+      }
+    }
+  }
+}
+
+// At phone width the links go under the note.
+@context(media="phone")
+export siteFooterPhone = frame : siteFooter {
+  top: 200px,
+  width: 390px,
+
+  footInner {
+    footNote {
+      width: 100%
+    }
+
+    layout.stack.direction: .column,
+    layout.stack.justify-content: .start,
+    layout.stack.item-gap: 14px,
+    padding-top: 24px,
+    padding-left: s.space.gutter-phone,
+    padding-bottom: 40px,
+    padding-right: s.space.gutter-phone
+  }
+}

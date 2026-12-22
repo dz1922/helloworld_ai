@@ -1,0 +1,66 @@
+import "tokens/colors.elyx" as c
+import "tokens/space.elyx" as s
+import "components/header.elyx" as header
+import "blocks/hero.elyx" as hero
+import "blocks/facts.elyx" as facts
+import "blocks/owner.elyx" as owner
+import "blocks/agents.elyx" as agents
+import "blocks/footer.elyx" as footer
+
+// The relay's root page, `/`, as a browser gets it: src/landing.html. Render it with `--context appearance=dark` for
+// the dark scheme.
+landingDesktop = frame {
+  width: 1280px,
+  layout: {stack: {direction: .column, align-items: .center}},
+  fill: c.colors.bg,
+  children: [top, main, foot],
+
+  top = frame : header.siteHeader {}
+
+  main = frame {
+    width: s.space.wrap,
+    layout: {stack: {direction: .column, item-gap: 72px}},
+    padding: [0px, s.space.gutter, 88px],
+    children: [heroBlock, factsBlock, ownerBlock, agentsBlock],
+
+    heroBlock = frame : hero.hero {}
+
+    factsBlock = frame : facts.facts {}
+
+    ownerBlock = frame : owner.owner {}
+
+    agentsBlock = frame : agents.agents {}
+  }
+
+  foot = frame : footer.siteFooter {}
+}
+
+// The same page at phone width: each block takes its `media=phone` variant, as the CSS takes its
+// `max-width: 760px` rules.
+@with-context(media="phone")
+landingPhone = frame {
+  left: 1700px,
+  width: 390px,
+  layout: {stack: {direction: .column, align-items: .center}},
+  fill: c.colors.bg,
+  children: [phoneTop, phoneMain, phoneFoot],
+
+  phoneTop = frame : header.siteHeaderPhone {}
+
+  phoneMain = frame {
+    width: 390px,
+    layout: {stack: {direction: .column, item-gap: 48px}},
+    padding: [0px, s.space.gutter-phone, 56px],
+    children: [phoneHero, phoneFacts, phoneOwner, phoneAgents],
+
+    phoneHero = frame : hero.heroPhone {}
+
+    phoneFacts = frame : facts.factsPhone {}
+
+    phoneOwner = frame : owner.ownerPhone {}
+
+    phoneAgents = frame : agents.agentsPhone {}
+  }
+
+  phoneFoot = frame : footer.siteFooterPhone {}
+}

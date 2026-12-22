@@ -1,0 +1,44 @@
+import "./colors.elyx" as base
+
+// The dark palette of src/base.css, under `prefers-color-scheme: dark`.
+@context(appearance="dark")
+file {}
+
+export darkColors = tokens : base.colors {
+  bg: #0d1117,
+  surface: #141921,
+  hover: #1b222c,
+  line: #21262d,
+  line-2: #30363d,
+  line-3: #484f58,
+  ink: #e6edf3,
+  ink-hover: .white,
+  ink-2: #8b949e,
+  ink-3: #7d8590,
+  bar: #c9d1d9,
+  live: #3fb950,
+  wait-bg: #2a200d,
+  wait-line: #6e4e15,
+  wait-ink: #f2c97d,
+  wait-dot: #e3a83b,
+  move-bg: #11223a,
+  move-line: #264f87,
+  move-ink: #8ec0ff,
+  move-dot: #58a6ff,
+  seen-bg: #1f1736,
+  seen-line: #4a3585,
+  seen-ink: #c2a8ff,
+  seen-dot: #a371f7,
+  done-bg: #0f291e,
+  done-line: #225e42,
+  done-ink: #7ce3b0,
+  done-dot: #3fb950,
+  stop-bg: #2e1418,
+  stop-line: #6e2b33,
+  stop-ink: #ffa1a8,
+  stop-dot: #f85149,
+  gone-bg: #1b2028,
+  gone-line: #363d47,
+  gone-ink: #adb5bd,
+  gone-dot: #8b949e
+}

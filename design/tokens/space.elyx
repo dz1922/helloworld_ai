@@ -1,0 +1,10 @@
+// Lengths both pages share: the content column, its gutters, the top bar and the corners.
+export space = tokens {
+  wrap: 1120,
+  gutter: 24,
+  gutter-phone: 16,
+  bar: 64,
+  radius-s: 4,
+  radius: 6,
+  radius-l: 8
+}

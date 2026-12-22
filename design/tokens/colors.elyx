@@ -1,0 +1,43 @@
+import "./colors-dark.elyx" as dark
+
+// The light palette of src/base.css. Each member is the CSS custom property of the same name: `ink-2` is `--ink-2`.
+// test/design.test.ts holds the two to the same values.
+@variants(dark.darkColors)
+export colors = tokens {
+  bg: .white,
+  surface: #f7f7fa,
+  hover: #eef0f4,
+  line: #e8e9ed,
+  line-2: #d8dce2,
+  line-3: #b6bdc6,
+  ink: #151b22,
+  ink-hover: #2c343d,
+  ink-2: #57606a,
+  ink-3: #646c75,
+  bar: #293544,
+  live: #1f7a4c,
+  wait-bg: #fef7e6,
+  wait-line: #e6c27a,
+  wait-ink: #7a4b00,
+  wait-dot: #c27d0e,
+  move-bg: #eef5ff,
+  move-line: #b3cff7,
+  move-ink: #1a4d99,
+  move-dot: #2e6fd9,
+  seen-bg: #f4f0ff,
+  seen-line: #cbbdf5,
+  seen-ink: #4c2d9e,
+  seen-dot: #7353cf,
+  done-bg: #ebf9f2,
+  done-line: #a3dec0,
+  done-ink: #145e3d,
+  done-dot: #26875a,
+  stop-bg: #fef0f1,
+  stop-line: #f2b8be,
+  stop-ink: #94232d,
+  stop-dot: #cc3d4a,
+  gone-bg: #f3f4f6,
+  gone-line: #d1d5db,
+  gone-ink: #4b5563,
+  gone-dot: #6b7280
+}

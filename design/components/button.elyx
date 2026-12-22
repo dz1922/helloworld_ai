@@ -1,0 +1,22 @@
+import "tokens/colors.elyx" as c
+import "tokens/type.elyx" as t
+import "tokens/space.elyx" as s
+
+// `button.copy` in src/base.css: a small outlined button.
+export copyButton = frame {
+  height: 26px,
+  layout: {stack: {align-items: .center}},
+  fill: c.colors.bg,
+  border: c.colors.line-2,
+  corner-radius: s.space.radius,
+  padding: [0px, 10px],
+  children: buttonLabel,
+
+  buttonLabel = text {
+    fill: c.colors.ink,
+    contents: "Copy",
+    font-size: 12,
+    font-family: t.fonts.sans,
+    font-style: "Medium"
+  }
+}

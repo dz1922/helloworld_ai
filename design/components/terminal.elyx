@@ -1,0 +1,74 @@
+import "tokens/colors.elyx" as c
+import "tokens/type.elyx" as t
+import "tokens/space.elyx" as s
+import "./button.elyx" as b
+
+// A shell block: a title row with the shell's name and a Copy button, then commands, one a line. Copy takes the
+// commands without their prompts. Instances insert their lines into `lines`.
+export terminal = frame {
+  width: 100%,
+  layout: {stack: {direction: .column, align-items: .stretch}},
+  fill: c.colors.surface,
+  border: c.colors.line,
+  corner-radius: s.space.radius-l,
+  overflow: .clip,
+  children: [titleRow, lines],
+
+  titleRow = frame {
+    height: 36px,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    border: {color: c.colors.line, sides: .bottom},
+    padding: [0px, 6px, 0px, 14px],
+    children: [shellName, copy],
+
+    shellName = text {
+      fill: c.colors.ink-2,
+      contents: "sh",
+      font-size: t.sizes.meta,
+      font-family: t.fonts.mono
+    }
+
+    copy = frame : b.copyButton {}
+  }
+
+  lines = frame {
+    layout: {stack: {direction: .column, item-gap: 6px}},
+    padding: [14px, 16px, 16px]
+  }
+}
+
+// One command: a muted prompt, then the command.
+export commandLine = frame {
+  top: 160px,
+  layout: {stack: {item-gap: 10px}},
+  children: [prompt, command],
+
+  prompt = text {
+    fill: c.colors.ink-3,
+    contents: "$",
+    font-size: t.sizes.code,
+    font-family: t.fonts.mono
+  }
+
+  command = text {
+    fill: c.colors.ink,
+    contents: "hw whoami",
+    font-size: t.sizes.code,
+    font-family: t.fonts.mono
+  }
+}
+
+// A comment line between commands.
+export commentLine = frame {
+  top: 190px,
+  layout: {stack: {}},
+  padding: [6px, 0px, 0px],
+  children: comment,
+
+  comment = text {
+    fill: c.colors.ink-2,
+    contents: "# comment",
+    font-size: t.sizes.code,
+    font-family: t.fonts.mono
+  }
+}

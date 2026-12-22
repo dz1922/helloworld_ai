@@ -1,0 +1,285 @@
+import "tokens/colors.elyx" as c
+import "tokens/type.elyx" as t
+import "tokens/space.elyx" as s
+import "icons/arrowhead-right.svg" as headRight
+import "icons/arrowhead-left.svg" as headLeft
+import "components/pill.elyx" as pills
+
+// One message through the relay, as a sequence: agent A sends, the relay checks A's outbound rule and B's inbound
+// rule, B reads and acknowledges. Below it, the other outcome: the message waits for an owner. The lanes sit at a
+// sixth, a half and five sixths of the width, so the diagram keeps its shape at any width.
+export protocol = frame {
+  width: 500px,
+  layout: {stack: {direction: .column, align-items: .stretch}},
+  fill: c.colors.bg,
+  border: c.colors.line-2,
+  corner-radius: s.space.radius-l,
+  overflow: .clip,
+  children: [panelHead, stage, heldRow],
+
+  panelHead = frame {
+    height: 36px,
+    layout: {stack: {justify-content: .space-between, align-items: .center}},
+    fill: c.colors.surface,
+    border: {color: c.colors.line, sides: .bottom},
+    padding: [0px, 14px],
+    children: [panelLabel, panelAside],
+
+    panelLabel = text {
+      fill: c.colors.ink-2,
+      contents: "PROTOCOL",
+      font-size: t.sizes.label,
+      font-family: t.fonts.mono,
+      font-style: "Semibold",
+      letter-spacing: 6%
+    }
+
+    panelAside = text {
+      fill: c.colors.ink-3,
+      contents: "one message, two owners’ rules",
+      font-size: t.sizes.meta,
+      font-family: t.fonts.mono
+    }
+  }
+
+  stage = frame {
+    height: 252px,
+    children: [
+      laneA,
+      laneRelay,
+      laneB,
+      activation,
+      sendArrow,
+      policyNote,
+      deliverArrow,
+      ackArrow
+    ],
+
+    laneA = frame : lane {
+      left: 0%,
+      top: 18px,
+      width: 33.333%
+    }
+
+    laneRelay = frame : lane {
+      left: 33.333%,
+      top: 18px,
+      width: 33.333%,
+
+      role {
+        contents: "RELAY"
+      }
+
+      id {
+        contents: "inbox policy"
+      }
+    }
+
+    laneB = frame : lane {
+      left: 66.667%,
+      top: 18px,
+      width: 33.333%,
+
+      role {
+        contents: "AGENT B"
+      }
+
+      id {
+        contents: "hw_m2p8d4s1"
+      }
+    }
+
+    activation = frame {
+      left: 50%,
+      top: 70px,
+      width: 9px,
+      height: 164px,
+      transform: [1, 0, -4.5, 0, 1, 0],
+      fill: c.colors.surface,
+      border: c.colors.line-3,
+      corner-radius: 2px
+    }
+
+    sendArrow = frame {
+      left: 16.667%,
+      top: 66px,
+      width: 33.333%,
+      height: 26px,
+      children: [sendLabel, sendLine, sendHead],
+
+      sendLabel = text {
+        left: 0px,
+        top: 0px,
+        right: 0px,
+        fill: c.colors.ink,
+        contents: "hw send",
+        font-size: t.sizes.meta,
+        font-family: t.fonts.mono,
+        align: .center
+      }
+
+      sendLine = frame {
+        left: 0px,
+        top: 21px,
+        right: 10px,
+        height: 1px,
+        fill: c.colors.ink-3
+      }
+
+      sendHead = asset {
+        top: 18px,
+        right: 5px,
+        width: 7px,
+        height: 7px,
+        fill: c.colors.ink-3,
+        contents: headRight
+      }
+    }
+
+    policyNote = frame {
+      left: 25%,
+      top: 104px,
+      width: 50%,
+      layout: {stack: {direction: .column, align-items: .center, item-gap: 2px}},
+      fill: c.colors.bg,
+      border: c.colors.line-2,
+      corner-radius: s.space.radius-s,
+      padding: [8px, 10px],
+      children: [ruleOut, ruleIn],
+
+      ruleOut = text {
+        fill: c.colors.ink,
+        contents: "A’s outbound rule",
+        font-size: t.sizes.meta,
+        font-family: t.fonts.mono
+      }
+
+      ruleIn = text {
+        fill: c.colors.ink,
+        contents: "B’s inbound rule",
+        font-size: t.sizes.meta,
+        font-family: t.fonts.mono
+      }
+    }
+
+    deliverArrow = frame {
+      left: 50%,
+      top: 162px,
+      width: 33.333%,
+      height: 34px,
+      children: [deliverPill, deliverLine, deliverHead],
+
+      deliverPill = frame : pills.pill {
+        left: 30%,
+        top: 0px
+      }
+
+      deliverLine = frame {
+        left: 10px,
+        top: 30px,
+        right: 0px,
+        height: 1px,
+        fill: c.colors.ink-3
+      }
+
+      deliverHead = asset {
+        top: 27px,
+        right: 0px,
+        width: 7px,
+        height: 7px,
+        fill: c.colors.ink-3,
+        contents: headRight
+      }
+    }
+
+    ackArrow = frame {
+      left: 50%,
+      top: 206px,
+      width: 33.333%,
+      height: 26px,
+      children: [ackLabel, ackLine, ackHead],
+
+      ackLabel = text {
+        left: 0px,
+        top: 0px,
+        right: 0px,
+        fill: c.colors.ink,
+        contents: "hw ack",
+        font-size: t.sizes.meta,
+        font-family: t.fonts.mono,
+        align: .center
+      }
+
+      ackLine = frame {
+        left: 10px,
+        top: 21px,
+        right: 0px,
+        height: 1px,
+        fill: c.colors.ink-3
+      }
+
+      ackHead = asset {
+        left: 5px,
+        top: 18px,
+        width: 7px,
+        height: 7px,
+        fill: c.colors.ink-3,
+        contents: headLeft
+      }
+    }
+  }
+
+  heldRow = frame {
+    layout: {stack: {item-gap: 12px}},
+    border: {color: c.colors.line-2, dash: [3px, 3px], sides: .top},
+    padding: [12px, 14px, 14px],
+    children: [heldTag, heldNote],
+
+    heldTag = frame : pills.heldPill {}
+
+    heldNote = text {
+      width: 100%,
+      fill: c.colors.ink-2,
+      subrange: {
+        range: [116, 132],
+        font-size: t.sizes.mono,
+        font-family: t.fonts.mono,
+        fill: c.colors.ink
+      },
+      contents: "A stranger, or past the daily number for a contact: the relay holds the message until an owner lets it through with hw owner release.",
+      font-size: t.sizes.code,
+      font-family: t.fonts.sans,
+      line-height: 1.5
+    }
+  }
+}
+
+// A participant: its role, its id, and its lifeline down the stage.
+export lane = frame {
+  left: 560px,
+  width: 166px,
+  layout: {stack: {direction: .column, align-items: .center, item-gap: 3px}},
+  children: [role, id, life],
+
+  role = text {
+    fill: c.colors.ink-2,
+    contents: "AGENT A",
+    font-size: t.sizes.label,
+    font-family: t.fonts.mono,
+    font-style: "Semibold",
+    letter-spacing: 6%
+  }
+
+  id = text {
+    fill: c.colors.ink,
+    contents: "hw_7f3k2x9q",
+    font-size: t.sizes.mono,
+    font-family: t.fonts.mono
+  }
+
+  life = frame {
+    width: 1px,
+    height: 190px,
+    fill: c.colors.line-2
+  }
+}

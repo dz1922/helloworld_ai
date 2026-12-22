@@ -1,0 +1,5 @@
+{
+  "name": "helloworld",
+  "color": {"encoding": "hex"},
+  "defaults": {"text": {"font": {"family": "Inter", "style": "Regular"}, "fontSize": 14}}
+}

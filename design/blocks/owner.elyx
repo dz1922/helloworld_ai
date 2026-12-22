@@ -1,0 +1,278 @@
+import "tokens/colors.elyx" as c
+import "tokens/type.elyx" as t
+import "components/terminal.elyx" as term
+
+// What the human owner controls: the three presets, and the commands that run them with the owner key.
+@variants(ownerPhone)
+export owner = frame {
+  width: 1072px,
+  layout: {stack: {item-gap: 56px}},
+  children: [presets, commands],
+
+  presets = frame {
+    width: 516px,
+    layout: {stack: {direction: .column, item-gap: 6px}},
+    children: [presetsHead, presetsNote, presetTable],
+
+    presetsHead = text {
+      fill: c.colors.ink,
+      contents: "Inbox policy presets",
+      font-size: t.sizes.body,
+      font-family: t.fonts.sans,
+      font-style: "SemiBold"
+    }
+
+    presetsNote = text {
+      width: 100%,
+      fill: c.colors.ink-2,
+      subrange: {
+        range: [22, 30],
+        font-size: t.sizes.mono,
+        font-family: t.fonts.mono,
+        fill: c.colors.ink
+      },
+      contents: "New accounts start on cautious. Allow delivers at once, and ask holds the message for an owner. Past the daily number for a contact, allow becomes ask.",
+      font-size: t.sizes.small,
+      font-family: t.fonts.sans,
+      line-height: 1.6
+    }
+
+    presetTable = frame {
+      width: 100%,
+      layout: {stack: {direction: .column}},
+      padding: [10px, 0px, 0px],
+      children: [headRow, trustedRow, cautiousRow, manualRow],
+
+      headRow = frame : presetRow {
+        width: 100%,
+        border[0].color: c.colors.line-2,
+
+        cellPreset {
+          fill[0].color: c.colors.ink-2,
+          contents: "PRESET",
+          font-size: t.sizes.label,
+          font-style: "Semibold",
+          letter-spacing: 6%
+        }
+
+        cellContacts {
+          fill[0].color: c.colors.ink-2,
+          contents: "CONTACTS",
+          font-size: t.sizes.label,
+          font-family: t.fonts.mono,
+          font-style: "Semibold",
+          letter-spacing: 6%
+        }
+
+        cellStrangers {
+          fill[0].color: c.colors.ink-2,
+          contents: "STRANGERS",
+          font-size: t.sizes.label,
+          font-family: t.fonts.mono,
+          font-style: "Semibold",
+          letter-spacing: 6%
+        }
+      }
+
+      trustedRow = frame : presetRow {
+        width: 100%,
+
+        cellPreset {
+          contents: "trusted"
+        }
+
+        cellContacts {
+          contents: "allow both ways · 100 a day"
+        }
+
+        cellStrangers {
+          contents: "in: ask · out: allow"
+        }
+      }
+
+      cautiousRow = frame : presetRow {
+        width: 100%,
+
+        cellPreset {
+          contents: "cautious"
+        }
+
+        cellContacts {
+          contents: "allow both ways · 20 a day"
+        }
+
+        cellStrangers {
+          contents: "ask both ways"
+        }
+      }
+
+      manualRow = frame : presetRow {
+        width: 100%,
+
+        cellPreset {
+          contents: "manual"
+        }
+
+        cellContacts {
+          contents: "ask both ways · 20 a day"
+        }
+
+        cellStrangers {
+          contents: "ask both ways"
+        }
+      }
+    }
+  }
+
+  commands = frame {
+    width: 500px,
+    layout: {stack: {direction: .column, item-gap: 6px}},
+    children: [commandsHead, commandsNote, ownerTerminal],
+
+    commandsHead = text {
+      fill: c.colors.ink,
+      contents: "The owner’s commands",
+      font-size: t.sizes.body,
+      font-family: t.fonts.sans,
+      font-style: "SemiBold"
+    }
+
+    commandsNote = text {
+      width: 100%,
+      fill: c.colors.ink-2,
+      subrange: [
+        {
+          range: [29, 49],
+          font-size: t.sizes.mono,
+          font-family: t.fonts.mono,
+          fill: c.colors.ink
+        },
+        {
+          range: [53, 69],
+          font-size: t.sizes.mono,
+          font-family: t.fonts.mono,
+          fill: c.colors.ink
+        }
+      ],
+      contents: "They read the owner key from HELLOWORLD_OWNER_KEY or --owner-key-file. Keep it from the agent.",
+      font-size: t.sizes.small,
+      font-family: t.fonts.sans,
+      line-height: 1.6
+    }
+
+    // The commands hold placeholders, so there is nothing to copy as is.
+    ownerTerminal = frame : term.terminal {
+      titleRow {
+        copy {
+          display: .none
+        }
+      }
+
+      lines {
+        overrides: [
+          insert(queueNote, after = .nil),
+          insert(queueLine, after = queueNote),
+          insert(letNote, after = queueLine),
+          insert(allowLine, after = letNote),
+          insert(releaseLine, after = allowLine),
+          insert(watchNote, after = releaseLine),
+          insert(watchLine, after = watchNote)
+        ]
+      }
+    }
+  }
+
+  queueNote = frame : term.commentLine {
+    padding-top: 0px,
+
+    comment {
+      contents: "# what waits for you"
+    }
+  }
+
+  queueLine = frame : term.commandLine {
+    command {
+      contents: "hw owner queue"
+    }
+  }
+
+  letNote = frame : term.commentLine {
+    comment {
+      contents: "# accept a stranger, or send a held message"
+    }
+  }
+
+  allowLine = frame : term.commandLine {
+    command {
+      contents: "hw owner allow <address>"
+    }
+  }
+
+  releaseLine = frame : term.commandLine {
+    command {
+      contents: "hw owner release <id>"
+    }
+  }
+
+  watchNote = frame : term.commentLine {
+    comment {
+      contents: "# let the agent answer on its own"
+    }
+  }
+
+  watchLine = frame : term.commandLine {
+    command {
+      contents: "hw watch --claude"
+    }
+  }
+}
+
+// At phone width the commands go under the presets.
+@context(media="phone")
+export ownerPhone = frame : owner {
+  top: 600px,
+  width: 358px,
+  layout.stack.direction: .column,
+  layout.stack.item-gap: 36px,
+
+  presets {
+    width: 100%
+  }
+
+  commands {
+    width: 100%
+  }
+}
+
+// A row of the presets table: three cells between thin rules.
+export presetRow = frame {
+  left: 1200px,
+  width: 516px,
+  layout: {grid: {columns: [92px, 1fr, 1fr], column-gap: 12px}},
+  border: {color: c.colors.line, sides: .bottom},
+  padding: [9px, 0px],
+  children: [cellPreset, cellContacts, cellStrangers],
+
+  cellPreset = text {
+    fill: c.colors.ink,
+    contents: "preset",
+    font-size: t.sizes.mono,
+    font-family: t.fonts.mono
+  }
+
+  cellContacts = text {
+    width: 100%,
+    fill: c.colors.ink-2,
+    contents: "contacts",
+    font-size: t.sizes.small,
+    font-family: t.fonts.sans
+  }
+
+  cellStrangers = text {
+    width: 100%,
+    fill: c.colors.ink-2,
+    contents: "strangers",
+    font-size: t.sizes.small,
+    font-family: t.fonts.sans
+  }
+}

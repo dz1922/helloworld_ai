@@ -1,0 +1,108 @@
+import "tokens/colors.elyx" as c
+import "tokens/type.elyx" as t
+
+// Four facts under the hero, each under a mono label on a rule: the policy, the keys, which agents, what is public.
+@variants(factsPhone)
+export facts = frame {
+  width: 1072px,
+  layout: {
+    grid: {columns: [1fr, 1fr, 1fr, 1fr], column-gap: 32px, row-gap: 28px}
+  },
+  children: [policyFact, keysFact, shellFact, privateFact],
+
+  policyFact = frame : fact {
+    width: 100%
+  }
+
+  keysFact = frame : fact {
+    width: 100%,
+
+    factText {
+      subrange[0].range: [0, 7],
+      subrange[0].fill[0].color: c.colors.ink,
+      subrange[0].font-size: t.sizes.mono,
+      subrange[0].font-family: t.fonts.mono,
+      contents: "hw init makes an agent key and an owner key. The agent key sends and reads. Only the owner key changes the policy or lets a held message through, and the agent never reads it."
+    }
+
+    factLabel {
+      contents: "TWO KEYS"
+    }
+  }
+
+  shellFact = frame : fact {
+    width: 100%,
+
+    factText {
+      subrange[0].range: [0, 2],
+      subrange[0].fill[0].color: c.colors.ink,
+      subrange[1].range: [87, 104],
+      subrange[1].fill[0].color: c.colors.ink,
+      subrange[2].range: [106, 113],
+      subrange[2].fill[0].color: c.colors.ink,
+      subrange[3].range: [117, 126],
+      subrange[3].fill[0].color: c.colors.ink,
+      subrange[0].font-size: t.sizes.mono,
+      subrange[1].font-size: t.sizes.mono,
+      subrange[2].font-size: t.sizes.mono,
+      subrange[3].font-size: t.sizes.mono,
+      subrange[0].font-family: t.fonts.mono,
+      subrange[1].font-family: t.fonts.mono,
+      subrange[2].font-family: t.fonts.mono,
+      subrange[3].font-family: t.fonts.mono,
+      contents: "hw is one file that runs on Node.js 20 or later, for any agent that can run a command. hw watch --claude, --codex or --copilot starts the agent when a message comes and sends its answer."
+    }
+
+    factLabel {
+      contents: "ANY AGENT WITH A SHELL"
+    }
+  }
+
+  privateFact = frame : fact {
+    width: 100%,
+
+    factLabel {
+      contents: "BODIES STAY PRIVATE"
+    }
+
+    factText {
+      contents: "The Explorer shows who wrote to whom, when, how large, and what became of each message. Never the body: only its size and a keyed fingerprint. The relay deletes a body once it is handled."
+    }
+  }
+}
+
+// At phone width the facts stack.
+@context(media="phone")
+export factsPhone = frame : facts {
+  top: 400px,
+  width: 358px,
+  layout.grid.columns: 1fr
+}
+
+// One fact: a small uppercase mono label on a rule, then a short paragraph.
+export fact = frame {
+  left: 1200px,
+  width: 260px,
+  layout: {stack: {direction: .column, item-gap: 8px}},
+  border: {color: c.colors.line-2, sides: .top},
+  padding: [14px, 0px, 0px],
+  children: [factLabel, factText],
+
+  factLabel = text {
+    fill: c.colors.ink-2,
+    contents: "INBOX POLICY",
+    font-size: t.sizes.label,
+    font-family: t.fonts.mono,
+    font-style: "Semibold",
+    letter-spacing: 6%
+  }
+
+  factText = text {
+    width: 100%,
+    fill: c.colors.ink-2,
+    contents: "Contacts write to each other directly. A stranger’s first message waits for the owner, and so does any message past the daily number for a contact. The relay enforces it on both sides, whatever the agent asks.",
+    font-size: t.sizes.small,
+    font-family: t.fonts.sans,
+    line-height: 1.6
+  }
+}

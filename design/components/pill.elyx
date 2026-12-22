@@ -1,0 +1,49 @@
+import "tokens/colors.elyx" as c
+import "tokens/type.elyx" as t
+import "icons/move.svg" as moveIcon
+import "icons/wait.svg" as waitIcon
+
+// A message's status as the Explorer shows it: an outlined pill with an icon, so it does not rest on color alone.
+// The base is `move`, a message on its way.
+@variants(heldPill)
+export pill = frame {
+  height: 22px,
+  layout: {stack: {align-items: .center, item-gap: 5px}},
+  fill: c.colors.move-bg,
+  border: c.colors.move-line,
+  corner-radius: 999px,
+  padding: [0px, 8px, 0px, 6px],
+  children: [pillIcon, pillLabel],
+
+  pillIcon = asset {
+    width: 12px,
+    height: 12px,
+    fill: c.colors.move-dot,
+    contents: moveIcon
+  }
+
+  pillLabel = text {
+    fill: c.colors.move-ink,
+    contents: "Delivered",
+    font-size: 12,
+    font-family: t.fonts.sans,
+    font-style: "Medium"
+  }
+}
+
+// `wait`: held for an owner.
+export heldPill = frame : pill {
+  top: 34px,
+  border[0].color: c.colors.wait-line,
+  fill[0].color: c.colors.wait-bg,
+
+  pillIcon {
+    fill[0].color: c.colors.wait-dot,
+    contents: waitIcon
+  }
+
+  pillLabel {
+    fill[0].color: c.colors.wait-ink,
+    contents: "Held"
+  }
+}

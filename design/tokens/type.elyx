@@ -1,0 +1,19 @@
+// The pages use system font stacks (`--sans`, `--mono` in src/base.css). Inter and Source Code Pro stand in for them
+// here: Inter is close to SF Pro and Segoe UI, Source Code Pro to SF Mono and Cascadia Code.
+export fonts = tokens {
+  sans: "Inter",
+  mono: "Source Code Pro"
+}
+
+// Font sizes, in px as the CSS writes them.
+export sizes = tokens {
+  display: 40,
+  display-phone: 30,
+  brand: 15,
+  body: 14,
+  small: 13,
+  code: 12.5,
+  mono: 12,
+  meta: 11,
+  label: 10.5
+}
