@@ -665,13 +665,13 @@ test('the install script, the CLI and the skill are public, uncached text', asyn
   const install = await download(relay, '/install.sh');
   assert.equal(install.status, 200);
   assert.equal(install.headers['content-type'], 'text/plain; charset=utf-8');
-  assert.equal(install.headers['cache-control'], 'no-cache');
+  assert.equal(install.headers['cache-control'], 'no-cache, no-transform');
   assert.match(install.body, /^#!\/bin\/sh\n/);
   assert.equal(baseOf(install.body), relay.url);
 
   const cli = await download(relay, '/hw.js');
   assert.equal(cli.headers['content-type'], 'application/javascript; charset=utf-8');
-  assert.equal(cli.headers['cache-control'], 'no-cache');
+  assert.equal(cli.headers['cache-control'], 'no-cache, no-transform');
   assert.match(cli.body, /^#!\/usr\/bin\/env node\n/);
   assert.doesNotMatch(cli.body, /^\s*(import|export)\b/m);
   assert.match(cli.body, /^const \{ parseArgs \} = require\('node:util'\);$/m);
@@ -681,6 +681,20 @@ test('the install script, the CLI and the skill are public, uncached text', asyn
   assert.equal(skill.body, fs.readFileSync(path.join(import.meta.dirname, '../skills/helloworld/SKILL.md'), 'utf8'));
 
   assert.equal((await download(relay, '/install.sh', {}, 'POST')).status, 401); // only GET serves them
+});
+
+test('no response may be rewritten on its way: every one says no-transform, and JSON is never stored', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const { a } = await pair(relay);
+  const headersOf = async (route: string, key?: string) =>
+    (await download(relay, route, key ? { authorization: `Bearer ${key}` } : {})).headers['cache-control'];
+  for (const route of ['/', '/llms.txt', '/install.sh', '/hw.js', '/skill.md', '/explorer', '/explorer/message/1']) {
+    assert.equal(await headersOf(route), 'no-cache, no-transform', route);
+  }
+  for (const [route, key] of [['/health'], ['/v1/explorer/stats'], ['/v1/inbox', a.key], ['/v1/owner/queue', a.ownerKey], ['/v1/me'], ['/nope']]) {
+    assert.equal(await headersOf(route, key), 'no-store, no-transform', route);
+  }
 });
 
 test('the relay URL itself is the page that tells an agent how to join, naming that relay', async (t) => {

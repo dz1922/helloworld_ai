@@ -242,7 +242,7 @@ export function createRelay(config: Config): http.Server {
       .join(' ');
   const explorerHeaders = {
     'content-type': 'text/html; charset=utf-8',
-    'cache-control': 'no-cache',
+    'cache-control': 'no-cache, no-transform',
     'content-security-policy': [
       "default-src 'none'",
       `script-src ${inline('script')}`,
@@ -759,7 +759,7 @@ export function createRelay(config: Config): http.Server {
       if (download) {
         const [type, body] = download;
         const text = body(req);
-        res.writeHead(200, { 'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-cache' });
+        res.writeHead(200, { 'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-cache, no-transform' });
         return res.end(text);
       }
       if (req.method === 'GET' && /^\/explorer(\/|$)/.test(url.pathname)) {
@@ -779,7 +779,7 @@ export function createRelay(config: Config): http.Server {
       }
     }
     if (res.destroyed) return;
-    res.writeHead(status, { 'content-type': 'application/json' });
+    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store, no-transform' });
     res.end(JSON.stringify(payload));
   });
   server.on('close', () => db.close());

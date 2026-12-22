@@ -168,7 +168,12 @@ Rules and limits:
 - Errors are `{error: "<code>"}`. Account creation returns `201`.
 - A path segment, such as the address in `DELETE /v1/owner/contacts/{address}` or an explorer id, is %-decoded. One
   that does not decode, or a request target that is no URL, is `400 bad_path`.
-- The downloads are `text/plain` or `application/javascript` with `cache-control: no-cache`. `install.sh` and the
+- Every response says `no-transform` in its `cache-control`, so no edge rewrites it. Cloudflare's automatic Web
+  Analytics would otherwise add its beacon script to the explorer page, whose CSP blocks it, and Cloudflare leaves a
+  `no-transform` response alone ([its FAQ](https://developers.cloudflare.com/web-analytics/faq/)). It also keeps any
+  edge from changing `install.sh` or `hw.js` on the way. The downloads and the explorer page are `no-cache,
+  no-transform`, and every JSON answer is `no-store, no-transform`, since it is live and may be keyed.
+- The downloads are `text/plain` or `application/javascript`. `install.sh` and the
   join page point at `HELLOWORLD_PUBLIC_URL` when it is set. Otherwise they use `http://` and the request's `Host`, or
   `https://` when a trusted proxy sends `X-Forwarded-Proto: https`. A `Host` that is not a hostname or an IP with an
   optional port gets `400 bad_host`, since it goes into the script.
