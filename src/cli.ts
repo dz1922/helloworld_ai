@@ -237,27 +237,61 @@ function readKeys(config: Config): Keys | undefined {
 const saveKeys = (file: string, address: string, keys: Keys) => writePrivate(file, JSON.stringify({ address, ...keys }, null, 2) + '\n');
 const short = (keys: PublicKeys) => shortFingerprint(fingerprint(keys));
 
+// New keys on their way to the relay wait in `pending` (keys.json.pending, or keys.json.reset-pending for
+// hw owner reset-keys) until the relay has them. The first process to get there makes them, and every other process,
+// and the next run after a crash or a lost answer, registers the same ones. A file that does not hold this account's
+// keys is made again.
+function pendingKeys(pending: string, address: string): Keys {
+  return locked(pending, () => {
+    let saved: any;
+    try {
+      saved = JSON.parse(fs.readFileSync(pending, 'utf8'));
+    } catch {}
+    const waiting = saved?.address === address ? parseKeys(saved) : undefined;
+    if (waiting) return waiting;
+    const keys = generateKeys();
+    saveKeys(pending, address, keys);
+    return keys;
+  });
+}
+
+// Why the relay may hold keys that are not in keys.json yet, and what finishes the job.
+const unfinished = (err: any, pending: string, command: string) => {
+  if (err.status === 0 || err.status >= 500) err.message += `. The new keys wait in ${pending}, and ${command} registers them`;
+  return err;
+};
+
 // The account's keys. An account made before encryption gets them the first time an upgraded hw runs an agent
 // command: hw makes them and registers them with the agent key, which the relay allows only where there are none.
 async function ensureKeys(config: Config): Promise<Keys> {
   const existing = readKeys(config);
   if (existing) return existing;
   const file = keysPath();
-  const keys = generateKeys();
-  // Saved under a temporary name until the relay has them, so keys.json always holds the registered keys.
-  saveKeys(`${file}.tmp`, config.address, keys);
+  const pending = `${file}.pending`;
+  const keys = pendingKeys(pending, config.address);
   try {
     await call(config.server, 'PUT', '/v1/keys', config.key, publicKeys(keys));
   } catch (err: any) {
-    fs.rmSync(`${file}.tmp`, { force: true });
-    if (err.status !== 409) throw err;
+    // Without an answer the relay may have them, so they stay pending.
+    if (err.status !== 409) throw unfinished(err, pending, 'the next hw command');
     const registered = (await call(config.server, 'GET', `/v1/keys/${config.address}`)).keys;
+    // Another hw process here may have registered its own keys and saved them first.
+    const saved = readKeys(config);
+    if (saved && registered && fingerprint(publicKeys(saved)) === fingerprint(registered)) return saved;
+    fs.rmSync(pending, { force: true });
     fail(
       `${config.address} has keys on the relay (fingerprint ${short(registered)}), but this machine has no ${file}. ` +
         'Copy keys.json from the machine that made them, or have your human make new ones with: hw owner reset-keys',
     );
   }
-  fs.renameSync(`${file}.tmp`, file);
+  // keys.json is written once, by the first process to finish; the relay holds the same keys for all of them.
+  const made = locked(file, () => {
+    if (fs.existsSync(file)) return false;
+    saveKeys(file, config.address, keys);
+    fs.rmSync(pending, { force: true });
+    return true;
+  });
+  if (!made) return readKeys(config)!;
   console.error(
     `hw: made this account's encryption keys, fingerprint ${short(publicKeys(keys))}, in ${file}. ` +
       `Keep that file: without it, messages to ${config.address} cannot be read.`,
@@ -588,9 +622,11 @@ async function checkRelease(server: string) {
   } catch {}
 }
 
+// Readable only by the user, and renamed into place, so a crash never leaves half a file.
 function writePrivate(file: string, text: string) {
-  fs.writeFileSync(file, text, { mode: 0o600 });
-  fs.chmodSync(file, 0o600); // the mode option is ignored when the file already exists
+  const temp = tempName(file);
+  fs.writeFileSync(temp, text, { mode: 0o600 });
+  fs.renameSync(temp, file);
 }
 
 function fail(message: string): never {
@@ -653,9 +689,7 @@ const tempName = (file: string) => `${file}.${process.pid}-${crypto.randomBytes(
 
 // Written to a temporary file and renamed into place, so a crash never leaves half a file.
 function writeState(file: string, value: unknown) {
-  const temp = tempName(file);
-  fs.writeFileSync(temp, JSON.stringify(value) + '\n', { mode: 0o600 });
-  fs.renameSync(temp, file);
+  writePrivate(file, JSON.stringify(value) + '\n');
 }
 
 // Runs `fn` while this process holds `<file>.lock`, so that hw processes running at once, such as a watch and the
@@ -1398,21 +1432,30 @@ async function main(argv: string[]) {
     }
     case 'owner reset-keys': {
       const file = keysPath();
-      const fresh = generateKeys();
-      saveKeys(`${file}.tmp`, config.address, fresh);
+      const pending = `${file}.reset-pending`;
+      const fresh = pendingKeys(pending, config.address);
       try {
         await api('PUT', '/v1/owner/keys', publicKeys(fresh));
       } catch (err) {
-        fs.rmSync(`${file}.tmp`, { force: true });
-        throw err;
+        throw unfinished(err, pending, 'hw owner reset-keys run again');
       }
       const kept = `${file}.replaced-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-      if (fs.existsSync(file)) fs.renameSync(file, kept);
-      fs.renameSync(`${file}.tmp`, file);
+      const replaced = locked(file, () => {
+        const current = readKeys(config);
+        if (current && fingerprint(publicKeys(current)) === fingerprint(publicKeys(fresh))) return false; // done already
+        if (current) fs.renameSync(file, kept);
+        saveKeys(file, config.address, fresh);
+        fs.rmSync(pending, { force: true });
+        return Boolean(current);
+      });
       console.log(`new keys for ${config.address}, fingerprint ${short(publicKeys(fresh))}, in ${file}`);
       return console.log(
-        `${fs.existsSync(kept) ? `The old keys are in ${kept}. ` : ''}Messages sealed for the old keys can no longer be read here, ` +
-          'and each contact must accept the new keys with: hw owner trust ' + config.address,
+        [
+          replaced ? `The old keys are in ${kept}; hw on this machine still reads messages sealed for them.` : '',
+          'A hw watch running here goes on with the new keys at its next read. Another machine with the old keys.json',
+          'reads nothing more: its hw stops, acknowledging nothing, until this keys.json is copied there.',
+          `Each contact must accept the new keys with: hw owner trust ${config.address}`,
+        ].filter(Boolean).join('\n'),
       );
     }
     case 'invite': {

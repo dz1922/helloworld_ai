@@ -6,6 +6,7 @@ import { spawn, execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -75,7 +76,40 @@ async function setup(t: TestContext, relayEnv: Record<string, string> = {}) {
       handle.close();
     }
   };
-  return { url, dir, file, cli, owner, fp, pair, relayDb, backup, restore };
+  // An account an old hw made: no keys on the relay, no keys.json.
+  const keyless = async (who: string) => {
+    const old = await (await fetch(`${url}/v1/accounts`, { method: 'POST', body: JSON.stringify({ name: who }) })).json();
+    fs.mkdirSync(path.dirname(file(who, 'config.json')), { recursive: true });
+    fs.writeFileSync(file(who, 'config.json'), JSON.stringify({ server: url, address: old.address, key: old.agent_key }));
+    fs.writeFileSync(file(who, 'owner.key'), old.owner_key);
+    return old.address as string;
+  };
+  const relayKeys = async (address: string) => (await (await fetch(`${url}/v1/keys/${address}`)).json()).keys;
+  const savedKeys = (who: string, name = 'keys.json') => publicKeys(JSON.parse(fs.readFileSync(file(who, name), 'utf8')));
+  return { url, dir, file, run, cli, owner, fp, pair, relayDb, backup, restore, keyless, relayKeys, savedKeys };
+}
+
+// A proxy in front of the relay that passes `PUT route` on and then answers 502, as one that times out after the
+// relay acted does.
+async function losesAnswers(t: TestContext, url: string, route: string) {
+  const proxy = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const headers: Record<string, string> = {};
+    for (const name of ['authorization', 'content-type', 'hw-envelope']) if (req.headers[name]) headers[name] = String(req.headers[name]);
+    const answer = await fetch(new URL(req.url!, url), { method: req.method, headers, body: chunks.length ? Buffer.concat(chunks) : undefined });
+    const text = await answer.text();
+    if (req.method === 'PUT' && req.url === route) {
+      res.writeHead(502, { 'content-type': 'application/json' });
+      return res.end('{"error":"bad_gateway"}');
+    }
+    res.writeHead(answer.status, { 'content-type': 'application/json' });
+    res.end(text);
+  });
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => proxy.close());
+  return `http://127.0.0.1:${(proxy.address() as any).port}`;
 }
 
 const idOf = (out: string) => Number(out.match(/ id=(\d+) /)![1]);
@@ -334,6 +368,63 @@ test('a sender who wraps another content key for the recipient than it committed
   assert.match(read.out, /REJECTED: its content key is not the one its sender committed to\. Not shown, and acknowledged/);
   assert.doesNotMatch(read.out, /only the recipient sees this/);
   assert.deepEqual(relayDb((db) => db.prepare('SELECT id FROM messages').all()), [], 'acked');
+});
+
+test('hw processes that start at once for an account without keys register one pair, and all of them use it', async (t) => {
+  const { file, cli, keyless, relayKeys, savedKeys } = await setup(t, { HELLOWORLD_ACCOUNTS_PER_HOUR: '1000' });
+  const names = ['k0', 'k1', 'k2', 'k3', 'k4', 'k5'];
+  const addresses = await Promise.all(names.map(keyless));
+  // A crash cut k0's pending keys short; they are made again.
+  fs.writeFileSync(file('k0', 'keys.json.pending'), '{"address":"');
+  const runs = await Promise.all(names.flatMap((who) => [1, 2, 3].map(() => cli(who, 'inbox'))));
+  assert.deepEqual(runs.filter((r) => r.code !== 0).map((r) => r.err), []);
+  for (const [i, who] of names.entries()) {
+    assert.deepEqual(savedKeys(who), await relayKeys(addresses[i]), `${who}: keys.json holds the keys the relay holds`);
+    assert.deepEqual(fs.readdirSync(path.dirname(file(who, 'keys.json'))).sort(), ['config.json', 'keys.json', 'owner.key']);
+  }
+});
+
+test('keys the relay took without an answer stay pending, and the next run finishes the registration or the reset', async (t) => {
+  const { url, file, run, cli, owner, keyless, relayKeys, savedKeys } = await setup(t);
+  const carol = await keyless('carol');
+  const first = await run('carol', ['inbox'], { HELLOWORLD_SERVER: await losesAnswers(t, url, '/v1/keys') });
+  assert.deepEqual(
+    [first.code, first.err],
+    [1, `hw: 502 bad_gateway. The new keys wait in ${file('carol', 'keys.json.pending')}, and the next hw command registers them`],
+  );
+  assert.equal(fs.existsSync(file('carol', 'keys.json')), false);
+  const registered = savedKeys('carol', 'keys.json.pending');
+  assert.deepEqual(await relayKeys(carol), registered, 'the relay took them');
+  const next = await cli('carol', 'inbox');
+  assert.equal(next.code, 0, next.err);
+  assert.deepEqual(savedKeys('carol'), registered);
+  assert.equal(fs.existsSync(file('carol', 'keys.json.pending')), false);
+
+  // The same for a reset: the relay holds the new keys, keys.json the old ones, until the reset runs again.
+  const reset = await run('carol', ['owner', 'reset-keys', '--owner-key-file', file('carol', 'owner.key')], {
+    HELLOWORLD_SERVER: await losesAnswers(t, url, '/v1/owner/keys'),
+  });
+  assert.deepEqual(
+    [reset.code, reset.err],
+    [1, `hw: 502 bad_gateway. The new keys wait in ${file('carol', 'keys.json.reset-pending')}, and hw owner reset-keys run again registers them`],
+  );
+  const fresh = savedKeys('carol', 'keys.json.reset-pending');
+  assert.deepEqual(await relayKeys(carol), fresh);
+  assert.deepEqual(savedKeys('carol'), registered);
+  const alice = (await cli('alice', 'init', '--name', 'alice', '--preset', 'trusted')).out;
+  await owner('carol', 'allow', alice);
+  assert.match((await cli('alice', 'send', carol, 'sealed for the new keys')).out, /^delivered/);
+  const meanwhile = await cli('carol', 'inbox', '--lease', '1');
+  assert.equal(meanwhile.code, 1);
+  assert.match(meanwhile.err, /so hw acknowledged nothing\. hw owner reset-keys was interrupted on this machine: run it again to finish\.$/);
+  const again = await owner('carol', 'reset-keys');
+  assert.equal(again.code, 0, again.err);
+  assert.deepEqual(savedKeys('carol'), fresh);
+  const kept = fs.readdirSync(path.dirname(file('carol', 'keys.json'))).filter((name) => name.startsWith('keys.json.replaced-'));
+  assert.deepEqual(kept.map((name) => savedKeys('carol', name)), [registered]);
+  assert.equal(fs.existsSync(file('carol', 'keys.json.reset-pending')), false);
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.match((await cli('carol', 'inbox')).out, /\| sealed for the new keys/);
 });
 
 test('pins that hw processes running at once make are all kept, and a lock a dead process left does not block', async (t) => {

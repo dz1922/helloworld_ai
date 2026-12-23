@@ -224,12 +224,32 @@ temporary file of a name no other process uses and is renamed into place, so a c
   owner command, so it needs the owner key, and it prints the old and the new fingerprint.
 - `hw whoami` prints the account's own fingerprint, and `hw contacts` each contact's, marked `pinned`, `not pinned
   yet`, `CHANGED` or `no keys`.
-- `hw owner reset-keys` makes new keys for the account and registers them with the owner key. Messages already sealed
-  for the old keys can no longer be read, and every peer must accept the new keys. `hw` keeps the old `keys.json` as
-  `keys.json.replaced-<time>`.
+- `hw owner reset-keys` makes new keys for the account and registers them with the owner key. Every peer must accept
+  the new keys. `hw` keeps the old `keys.json` as `keys.json.replaced-<time>`, and still reads messages sealed for
+  it on this machine. A `hw watch` running on this machine goes on with the new keys at its next read. Another
+  machine that holds the old `keys.json` reads nothing more: its `hw inbox` acknowledges nothing and says to copy the
+  new `keys.json` there, and its `hw watch` stops. `hw owner reset-keys` says all of this when it ends.
 
 An account whose relay holds keys but whose machine has no `keys.json` cannot send or read: `hw` says to copy
 `keys.json` from the machine that made it, or to run `hw owner reset-keys`.
+
+### Making and registering keys
+
+New keys wait in a pending file beside `keys.json` until the relay has them: `keys.json.pending` for the keys an
+upgraded `hw` makes, `keys.json.reset-pending` for `hw owner reset-keys`. `keys.json` therefore only ever holds keys the
+relay holds.
+
+1. The first `hw` process to need keys makes them in the pending file, under its lock. Every other process, and the
+   next run, uses the keys already there. A pending file that does not hold this account's keys is made again.
+2. It registers them. The same keys again is a no-op on the relay, so processes running at once all succeed.
+3. Under the lock of `keys.json`, the first to finish writes `keys.json` and removes the pending file. A reset first
+   moves the old `keys.json` aside; when `keys.json` already holds the new keys, there is nothing left to do.
+
+When the relay gives no answer, or a 5xx, it may have stored the keys, so the pending file stays and `hw` says that the
+next run registers them. Until then the relay holds keys that `keys.json` does not; for a reset, `hw inbox` says
+`hw owner reset-keys was interrupted on this machine: run it again to finish.` When the relay answers
+`409 keys_registered`, keys from elsewhere are registered: `hw` accepts `keys.json` if another process here saved the
+relay's keys, and otherwise removes the pending file and says to copy `keys.json` or reset.
 
 ## Relay
 
