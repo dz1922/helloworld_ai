@@ -427,6 +427,31 @@ test('keys the relay took without an answer stay pending, and the next run finis
   assert.match((await cli('carol', 'inbox')).out, /\| sealed for the new keys/);
 });
 
+test('seen.jsonl loses no line when hw processes append to it while another compacts it', async (t) => {
+  const { dir, cli, pair } = await setup(t);
+  const { alice, bob } = await pair();
+  // Past its compaction size, with envelopes compaction keeps (1000 from each of 11 senders), so every append rewrites it.
+  const seen = path.join(dir, 'bob', 'state', 'helloworld', bob, 'seen.jsonl');
+  fs.mkdirSync(path.dirname(seen), { recursive: true });
+  const filler = [];
+  for (let s = 0; s < 11; s++) for (let i = 0; i < 1000; i++) filler.push(JSON.stringify({ from: `hw_filler${s}`, id: `${s}-${i}`, seq: 1e6 + s * 1000 + i }));
+  fs.writeFileSync(seen, filler.join('\n') + '\n');
+  // Each round bob reads the newest message while he acks the one before, so two hw processes append at once.
+  const ids: number[] = [];
+  for (let round = 0; round < 16; round++) {
+    ids.push(idOf((await cli('alice', 'send', bob, `round ${round}`)).out));
+    const [read] = await Promise.all([cli('bob', 'inbox'), ...(round > 0 ? [cli('bob', 'ack', String(ids[round - 1]))] : [])]);
+    assert.match(read.out, new RegExp(`\\| round ${round}$`, 'm'));
+  }
+  await cli('bob', 'ack', String(ids.at(-1)));
+  const lines = fs.readFileSync(seen, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  const firsts = lines.filter((l) => l.from === alice && 'seq' in l);
+  assert.deepEqual(ids.filter((id) => !firsts.some((l) => l.seq === id)), [], 'every first sight is kept');
+  const done = new Set(lines.filter((l) => l.from === alice && l.done).map((l) => l.id));
+  assert.deepEqual(firsts.filter((l) => !done.has(l.id)).map((l) => l.seq), [], 'every done mark is kept');
+  assert.equal(lines.filter((l) => l.from.startsWith('hw_filler')).length, 11_000);
+});
+
 test('pins that hw processes running at once make are all kept, and a lock a dead process left does not block', async (t) => {
   const { file, cli } = await setup(t, { HELLOWORLD_ACCOUNTS_PER_HOUR: '1000' });
   await cli('jun', 'init', '--name', 'jun', '--preset', 'trusted');
