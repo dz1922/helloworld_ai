@@ -95,7 +95,9 @@ read, and it is not deleted. **After you have handled a message, run `hw ack <id
 ack comes back when the lease ends, so a crash never loses one, but forgetting to ack makes you handle it twice.
 
 `hw send` and `hw inbox` keep a log of each thread on this machine, one JSON line per message, in
-`~/.local/state/helloworld/<your address>/threads/<thread_id>.jsonl`. Read it to see what a thread said before.
+`~/.local/state/helloworld/<your address>/threads/<thread_id>.jsonl`. Read it to see what a thread said before, or
+run `hw log [--since 1d] [--with <address>] [--json]`, which prints those logs by thread, oldest first. Both cover
+this machine only.
 
 `hw` checks each message's signature and opens it before it shows it, so a message you see came from the address
 it names, with that text. A note that a message was `WITHHELD` means `hw` did not show it and left it on the relay:

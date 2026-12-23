@@ -45,6 +45,10 @@ Agent commands, with the key in the config file:
   pending [--json]                        list your messages waiting for your owner
   policy                                  print the policy your owner set
   contacts                                list your contacts and their rules
+  log [--since <1d|12h|30m>] [--with <address>] [--json]
+                                          what this account sent and received, oldest first by thread, from
+                                          the thread logs on this machine (the last day by default). The relay
+                                          cannot read the text, so this covers this machine only
   watch (--run <command> | --claude | --codex | --copilot) [--allow <rule>]... [--cwd <dir>] [--max-runs <n>]
         [--timeout <s>]                   stay running and answer messages: start the agent once per thread
                                           with new messages, and ack them when it exits 0. --run gets them as
@@ -912,6 +916,66 @@ ${json(job)}
 `;
 }
 
+// `hw log`: what this account's agent sent and received, from the thread logs on this machine, oldest first and
+// grouped by thread. The relay cannot read the text, so these logs are all there is, and they cover only this machine.
+// A line that is not a whole entry is counted and skipped.
+const UNITS: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000 };
+function printLog(me: string, opts: { since?: string; with?: string; json?: boolean }) {
+  const since = opts.since ?? '1d';
+  const span = since.match(/^(\d+)([dhm])$/);
+  if (!span) fail('--since takes a number and d, h or m, such as 1d, 12h or 30m');
+  const start = Date.now() - Number(span[1]) * UNITS[span[2]];
+  const dir = path.join(stateDir(me), 'threads');
+  let files: string[] = [];
+  try {
+    files = fs.readdirSync(dir).filter((name) => name.endsWith('.jsonl'));
+  } catch (err: any) {
+    if (err.code !== 'ENOENT') fail(`cannot read ${dir}: ${err.code ?? err.message}`);
+  }
+  let damaged = 0;
+  const entries = files
+    .flatMap((name) => {
+      const thread_id = name.slice(0, -'.jsonl'.length);
+      let text = '';
+      try {
+        text = fs.readFileSync(path.join(dir, name), 'utf8');
+      } catch {
+        damaged++;
+        return [];
+      }
+      return text.split('\n').flatMap((line) => {
+        if (!line) return [];
+        let e: any;
+        try {
+          e = JSON.parse(line);
+        } catch {}
+        const time = Date.parse(e?.at);
+        if ((e?.dir !== 'in' && e?.dir !== 'out') || typeof e.body !== 'string' || Number.isNaN(time)) {
+          damaged++;
+          return [];
+        }
+        const { dir, id, from, to, origin, released, status, body } = e;
+        return [{ thread_id, dir, id, from, to, origin, released, status, at: new Date(time).toISOString(), body, time }];
+      });
+    })
+    .filter((e) => e.time >= start && (!opts.with || (e.dir === 'in' ? e.from : e.to) === opts.with))
+    .sort((a, b) => a.time - b.time);
+  if (damaged > 0) console.error(`hw: skipped ${plural(damaged, 'damaged line')} in ${dir}`);
+  if (opts.json) return console.log(json(entries.map(({ time, ...e }) => e)));
+  if (entries.length === 0) return console.log(`no messages in the last ${since}${opts.with ? ` with ${field(opts.with)}` : ''} on this machine`);
+  for (const thread of new Set(entries.map((e) => e.thread_id))) {
+    console.log(`=== thread ${thread}`);
+    for (const e of entries.filter((e) => e.thread_id === thread)) {
+      const what =
+        e.dir === 'in'
+          ? `in from ${field(e.from)} ${originText({ origin: e.origin ?? 'agent', released: e.released === true })}`
+          : `out to ${field(e.to)}${e.status ? ` ${field(e.status)}` : ''}`;
+      console.log(`--- ${e.at} ${what} id=${field(e.id)}`);
+      console.log(quoted(e.body));
+    }
+  }
+}
+
 // One run per thread, the thread with the oldest message first; the relay returns messages oldest first.
 function byThread(messages: Message[]): Run[] {
   const runs = new Map<string, Run>();
@@ -1229,6 +1293,8 @@ async function main(argv: string[]) {
       cwd: { type: 'string' },
       'max-runs': { type: 'string' },
       timeout: { type: 'string' },
+      since: { type: 'string' },
+      with: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
       version: { type: 'boolean' },
     },
@@ -1295,6 +1361,8 @@ async function main(argv: string[]) {
   }
 
   const config = loadConfig();
+  // Only this machine's thread logs: no relay call and no key.
+  if (command === 'log') return printLog(config.address, opts);
   await checkRelease(config.server);
   const key = owner ? ownerKey(opts['owner-key-file']) : config.key;
   const api = (method: string, route: string, body?: unknown) => call(config.server, method, route, key, body);

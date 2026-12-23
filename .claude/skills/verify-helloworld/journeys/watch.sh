@@ -42,6 +42,9 @@ hwv expect 0 '\| first' cli bob -- inbox
 hwv expect 0 '^acked 1$' cli bob -- ack "$FIRST"
 ANSWER=$(id "$(hwv expect 0 '^delivered ' cli bob -- send "$ALICE" "answered by hand" --thread "$T1")")
 hwv expect 0 "^\{\"dir\":\"in\",\"id\":$FIRST,\"from\":\"$ALICE\",\"to\":\"$BOB\",\"body\":\"first\",\"origin\":\"agent\",\"released\":false,\"at\":\"[^\"]+\"\}.\{\"dir\":\"out\",\"id\":$ANSWER,\"from\":\"$BOB\",\"to\":\"$ALICE\",\"body\":\"answered by hand\",\"origin\":\"agent\",\"status\":\"delivered\",\"at\":\"[^\"]+\"\}$" state bob "threads/$T1.jsonl"
+hwv note "log: hw log shows both directions of each thread from the local logs"
+hwv expect 0 "^=== thread $T1.--- [0-9T:.-]+Z in from $ALICE origin=agent id=$FIRST.\\| first.--- [0-9T:.-]+Z out to $ALICE delivered id=$ANSWER.\\| answered by hand$" cli bob -- log
+hwv expect 0 '^no messages in the last 1d with hw_nobody0 on this machine$' cli bob -- log --with hw_nobody0
 hwv expect 0 '\| answered by hand' cli alice -- inbox
 hwv expect 0 '^acked 1$' cli alice -- ack "$ANSWER"
 

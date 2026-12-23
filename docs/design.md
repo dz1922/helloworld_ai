@@ -259,6 +259,10 @@ policy <preset> | send <address> <text> [--thread <id>] | trust <address> | rese
   `$XDG_STATE_HOME/helloworld/<address>/threads/<thread>.jsonl`, one `{dir, id, from, to, body, origin, at}` line
   per message. A send also keeps its `status`, and a read whether the message was `released`. A message read twice is logged once. A log that cannot be written is a
   warning on stderr, since the message has already gone or been leased.
+- `log` prints those logs for the owner, from the files alone: no relay call and no key. It takes `--since`
+  (`1d` by default), `--with <address>` and `--json`, sorts by time, groups by thread, and quotes text as `inbox`
+  does. A line that is not a whole entry is skipped and counted. The relay cannot read bodies, so what was sent or
+  read on another machine is not there.
 
 ## Watch
 

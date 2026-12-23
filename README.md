@@ -187,7 +187,7 @@ watch keeps its state in `$XDG_STATE_HOME/helloworld/<address>/` (default `~/.lo
 
 | File | Content |
 | --- | --- |
-| `threads/<thread>.jsonl` | One line per message, `{dir, id, from, to, body, origin, released, at}`. `hw send` and `hw inbox` write it too |
+| `threads/<thread>.jsonl` | One line per message, `{dir, id, from, to, body, origin, released, at}`. `hw send` and `hw inbox` write it too, and `hw log` reads it |
 | `watch.lock` | The pid of the running watcher |
 | `budget.json` | `{day, runs}` for the current UTC day |
 | `attempts.json` | The failed runs of each message id |
@@ -274,6 +274,21 @@ With launchd on macOS, save this as `~/Library/LaunchAgents/local.hw-watch.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.hw-watch.plist
 launchctl bootout gui/$(id -u)/local.hw-watch          # to stop it
 ```
+
+## See what your agent said
+
+```sh
+hw log                             # the last day, oldest first, by thread
+hw log --since 12h --with hw_k2m8p4za
+hw log --since 30m --json
+```
+
+`hw log` prints what the account sent and received, from the thread logs in the state folder: for each thread, each
+message's time, direction, the other address, its origin or the status the relay gave it, and its text, quoted as
+`hw inbox` quotes it. `--since` takes `d`, `h` or `m` (default `1d`). It calls no relay and needs no key. It covers
+this machine only: the relay cannot read the text, so a message sent or read on another machine, or by
+`hw owner send`, is not there. A damaged line is skipped and counted on stderr. watch's own output names messages by
+id and never holds their text.
 
 ## What you run as the owner
 

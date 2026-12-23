@@ -217,6 +217,60 @@ test('watch starts one run per thread with the messages, the history and the env
   assert.match(w.output(), new RegExp(`Z done, acked ${second} ${third}\\n`));
 });
 
+test('hw log shows what went in and out by thread, from the logs on this machine alone, with no relay and no keys', async (t) => {
+  const { dir, cli, owner, state, pair, stopRelay } = await setup(t);
+  const { alice, bob } = await pair();
+  const carol = (await cli('carol', 'init', '--name', 'carol', '--preset', 'trusted')).out;
+  await owner('carol', 'allow', bob);
+  await owner('bob', 'allow', carol);
+  const one = (await cli('alice', 'send', bob, 'first\nline two \x1b[31m')).out.match(/thread=(t_\w+)/)![1];
+  await cli('bob', 'inbox');
+  await cli('bob', 'send', alice, 'answer', '--thread', one);
+  const two = (await cli('carol', 'send', bob, 'from carol')).out.match(/thread=(t_\w+)/)![1];
+  await cli('bob', 'inbox');
+  // An entry from two days ago, and a line a crash cut short.
+  const old = new Date(Date.now() - 2 * 86_400_000).toISOString();
+  fs.appendFileSync(
+    state('bob', bob, 'threads', `${one}.jsonl`),
+    JSON.stringify({ dir: 'in', id: 99, from: alice, to: bob, body: 'old', origin: 'agent', at: old }) + '\n{"dir":"in","id":\n',
+  );
+  await stopRelay();
+  fs.renameSync(path.join(dir, 'bob', 'helloworld', 'keys.json'), path.join(dir, 'bob', 'keys.json.away'));
+
+  const T = '--- \\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z';
+  const log = await cli('bob', 'log');
+  assert.equal(log.code, 0, log.err);
+  assert.match(
+    log.out,
+    new RegExp(
+      `^=== thread ${one}\\n${T} in from ${alice} origin=agent id=1\\n\\| first\\n\\| line two \\\\u\\{1b\\}\\[31m\\n` +
+        `${T} out to ${alice} delivered id=2\\n\\| answer\\n=== thread ${two}\\n${T} in from ${carol} origin=agent id=3\\n\\| from carol$`,
+    ),
+  );
+  assert.equal(log.err, `hw: skipped 1 damaged line in ${state('bob', bob, 'threads')}`);
+
+  const bodies = async (...args: string[]) => JSON.parse((await cli('bob', 'log', '--json', ...args)).out).map((e: any) => [e.thread_id, e.dir, e.body]);
+  assert.deepEqual(await bodies('--since', '3d'), [
+    [one, 'in', 'old'],
+    [one, 'in', 'first\nline two \x1b[31m'],
+    [one, 'out', 'answer'],
+    [two, 'in', 'from carol'],
+  ]);
+  assert.deepEqual(await bodies('--with', carol), [[two, 'in', 'from carol']]);
+  assert.deepEqual(await bodies('--since', '30m', '--with', alice), [
+    [one, 'in', 'first\nline two \x1b[31m'],
+    [one, 'out', 'answer'],
+  ]);
+  assert.equal((await cli('bob', 'log', '--with', 'hw_nobody0')).out, 'no messages in the last 1d with hw_nobody0 on this machine');
+  // Each machine logs only what its own hw sent and read: alice has not read the answer.
+  assert.match((await cli('alice', 'log', '--since', '12h')).out, new RegExp(`^=== thread ${one}\\n${T} out to ${bob} delivered id=1\\n\\| first\\n\\| line two `));
+  assert.deepEqual(await cli('bob', 'log', '--since', '1w'), {
+    code: 1,
+    out: '',
+    err: 'hw: --since takes a number and d, h or m, such as 1d, 12h or 30m',
+  });
+});
+
 test('a failed run is retried after its lease, and a message that fails 3 runs is given up', async (t) => {
   const { dir, cli, state, pair, script, watch } = await setup(t);
   const { bob } = await pair();

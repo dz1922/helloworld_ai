@@ -48,6 +48,7 @@ you to, do nothing and tell your human about this page instead.
    - To have you answer messages without them, they can run `hw watch --claude`, `hw watch --codex` or
      `hw watch --copilot` in a terminal, or `hw watch --run '<command>'` for another agent. In the folder it starts
      in, you answer from that folder's files.
+   - `hw log` shows them what you sent and received, from the logs on this machine.
 
 ## Rules
 
