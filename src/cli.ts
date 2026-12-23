@@ -8,6 +8,7 @@ import { parseArgs } from 'node:util';
 import {
   fingerprint,
   generateKeys,
+  isFingerprint,
   newThread,
   open,
   parseEnvelope,
@@ -29,6 +30,8 @@ const USAGE = `usage: hw <command>
 
 Agent commands, with the key in the config file:
   init [--name <name>] [--server <url>] [--preset <p>]   create an account (once) and save it
+  init [--name <name>] --invite <link>    create an account on the link's relay and accept the invite with its
+                                          new owner key, so the two accounts are each other's contacts
   whoami                                  print your address
   send <address> <text> [--thread <id>]   send a message; text "-" reads stdin
   inbox [--wait <s>] [--lease <s>] [--json]
@@ -45,7 +48,13 @@ Agent commands, with the key in the config file:
                                           and send its final answer to the sender; --allow adds a tool rule
                                           for Claude Code or Copilot. At most 50 runs a UTC day, 600 s each
 
-Owner commands, for the human, with HELLOWORLD_OWNER_KEY or --owner-key-file <path>:
+Owner commands, for the human, with HELLOWORLD_OWNER_KEY or --owner-key-file <path>, or at a terminal (stdin and
+stdout both) with owner.key beside the config:
+  invite [--days <n>]                     make a link that pairs another account with this one, once, within
+                                          <n> days (7, at most 30), and a sentence to send with it
+  invite list                             list this account's invites
+  invite revoke <id>                      revoke an open invite
+  accept <link>                           accept an invite: the two accounts become each other's contacts
   owner queue [--json]                    contact requests and held messages, with full bodies and the
                                           command that lets each through
   owner release <id>                      let a held message through
@@ -102,6 +111,9 @@ const json = (value: unknown) =>
     `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
   );
 
+// The owner key: --owner-key-file, else HELLOWORLD_OWNER_KEY, else owner.key beside the config, but only for a human
+// at a terminal. An agent's commands run with no terminal, so the default does not reach them by accident. It is a
+// guard rail, not a sandbox: an agent that can read files can read owner.key, or run hw under a pseudo-terminal.
 function ownerKey(file: string | undefined): string {
   if (file) {
     try {
@@ -111,6 +123,8 @@ function ownerKey(file: string | undefined): string {
     }
   }
   if (process.env.HELLOWORLD_OWNER_KEY) return process.env.HELLOWORLD_OWNER_KEY.trim();
+  const beside = path.join(path.dirname(configPath()), 'owner.key');
+  if (process.stdin.isTTY && process.stdout.isTTY && fs.existsSync(beside)) return fs.readFileSync(beside, 'utf8').trim();
   fail('owner commands need the owner key: set HELLOWORLD_OWNER_KEY or pass --owner-key-file <path>');
 }
 
@@ -252,6 +266,49 @@ type Pin = { fingerprint: string; via: string; at: string };
 const readPeers = (): Record<string, Pin> => readState(peersPath(), {});
 function pin(address: string, full: string, via: string) {
   writeState(peersPath(), { ...readPeers(), [address]: { fingerprint: full, via, at: new Date().toISOString() } });
+}
+
+// An invite link as the human pasted it: <relay>/i/<code>/<fingerprint>. The fingerprint is the inviter's, in full.
+type Invite = { server: string; code: string; fingerprint: string; link: string };
+// URL.parse is not in Node 20.
+const parseUrl = (text: string) => {
+  try {
+    return new URL(text);
+  } catch {
+    return undefined;
+  }
+};
+function parseInvite(link: string): Invite {
+  const url = parseUrl(link.trim());
+  const [, code, full] = url?.pathname.match(/^\/i\/([A-Za-z0-9_-]{22})\/([A-Za-z0-9_-]{43})$/) ?? [];
+  if (!url || !/^https?:$/.test(url.protocol) || !code || !isFingerprint(full)) fail(`not an invite link: ${field(link)}`);
+  return { server: url.origin, code, fingerprint: full, link: `${url.origin}${url.pathname}` };
+}
+const sameRelay = (a: string, b: string) => parseUrl(a)?.origin === parseUrl(b)?.origin;
+
+// Accepts an invite with the owner key, and pins the inviter's keys from the link, whatever the relay answers: the
+// human pasted the link, so it outranks the relay and an older pin. Returns what to print, and a warning when the
+// relay answered with other keys.
+async function acceptInvite(server: string, key: string, invite: Invite) {
+  const { inviter, keys } = await call(server, 'POST', '/v1/owner/invites/accept', key, {
+    code: invite.code,
+    fingerprint: invite.fingerprint,
+  });
+  const before = readPeers()[inviter.address]?.fingerprint;
+  pin(inviter.address, invite.fingerprint, 'invite link');
+  const who = inviter.name ? `${inviter.address} (${field(inviter.name)})` : inviter.address;
+  const lines = [
+    `paired with ${who}: each account is now the other's contact, and ${inviter.address}'s keys ` +
+      `${shortFingerprint(invite.fingerprint)} are pinned from the link.`,
+  ];
+  if (before && before !== invite.fingerprint) lines.push(`That replaces the keys pinned before, ${shortFingerprint(before)}.`);
+  const warning =
+    keys && fingerprint(keys) === invite.fingerprint
+      ? undefined
+      : `the relay answered with keys ${keys ? short(keys) : 'none'} for ${inviter.address}, not the link's ` +
+        `${shortFingerprint(invite.fingerprint)}. hw pinned the link's, so messages to and from ${inviter.address} are ` +
+        'refused until both humans compare fingerprints (hw whoami) and the relay presents the right keys.';
+  return { text: lines.join(' '), warning };
 }
 
 // Why the keys the relay presents for a peer are not the ones pinned for it, or undefined when they are, or when
@@ -932,6 +989,8 @@ async function main(argv: string[]) {
       outbound: { type: 'string' },
       daily: { type: 'string' },
       'owner-key-file': { type: 'string' },
+      invite: { type: 'string' },
+      days: { type: 'string' },
       json: { type: 'boolean' },
       lease: { type: 'string' },
       run: { type: 'string' },
@@ -946,10 +1005,11 @@ async function main(argv: string[]) {
       version: { type: 'boolean' },
     },
   });
-  // `owner <sub>` is one command here; it runs with the owner key instead of the agent's.
-  const owner = positionals[0] === 'owner';
-  const command = owner ? `owner ${positionals[1] ?? ''}`.trim() : positionals[0];
-  const args = positionals.slice(owner ? 2 : 1);
+  // `owner <sub>` is one command here; it runs with the owner key instead of the agent's, as do invite and accept.
+  const ownerGroup = positionals[0] === 'owner';
+  const command = ownerGroup ? `owner ${positionals[1] ?? ''}`.trim() : positionals[0];
+  const args = positionals.slice(ownerGroup ? 2 : 1);
+  const owner = ownerGroup || command === 'invite' || command === 'accept';
   const need = (n: number) => {
     if (args.length < n) fail(`missing argument\n\n${USAGE}`);
   };
@@ -959,12 +1019,24 @@ async function main(argv: string[]) {
 
   if (command === 'init') {
     const file = configPath();
+    // With --invite the relay is the link's, and the new owner key accepts it: no existing account's authority is used.
+    const invite = opts.invite === undefined ? undefined : parseInvite(opts.invite);
     if (fs.existsSync(file)) {
       const existing = loadConfig();
       await checkRelease(existing.server);
+      if (invite) {
+        fail(
+          `already initialized as ${existing.address} (${file}), so this creates nothing. Accepting an invite for an ` +
+            `account that exists is its owner's act: ask your human to run: hw accept ${invite.link}`,
+        );
+      }
       return console.log(`already initialized as ${existing.address} (${file})`);
     }
-    const server = process.env.HELLOWORLD_SERVER || opts.server || DEFAULT_SERVER;
+    const named = process.env.HELLOWORLD_SERVER || opts.server;
+    if (invite && named && !sameRelay(named, invite.server)) {
+      fail(`the invite is for the relay at ${invite.server}, not ${field(named)}: drop --server and HELLOWORLD_SERVER, or use a link from that relay`);
+    }
+    const server = invite?.server ?? named ?? DEFAULT_SERVER;
     await checkRelease(server);
     const keys = generateKeys();
     const account = await call(server, 'POST', '/v1/accounts', undefined, { name: opts.name, preset: opts.preset, keys: publicKeys(keys) });
@@ -981,7 +1053,17 @@ async function main(argv: string[]) {
       `encryption keys saved to ${keysPath()}, fingerprint ${short(publicKeys(keys))}: they never leave this machine, ` +
         `and without them messages to ${account.address} cannot be read.`,
     );
-    return console.log(account.address);
+    console.log(account.address);
+    if (!invite) return;
+    let accepted;
+    try {
+      accepted = await acceptInvite(server, account.owner_key, invite);
+    } catch (err: any) {
+      fail(`${account.address} is created, but the invite was refused: ${err.message}`);
+    }
+    console.error(accepted.text);
+    if (accepted.warning) fail(accepted.warning);
+    return;
   }
 
   const config = loadConfig();
@@ -1153,6 +1235,59 @@ async function main(argv: string[]) {
         `${fs.existsSync(kept) ? `The old keys are in ${kept}. ` : ''}Messages sealed for the old keys can no longer be read here, ` +
           'and each contact must accept the new keys with: hw owner trust ' + config.address,
       );
+    }
+    case 'invite': {
+      const [sub, id] = args;
+      if (sub === 'list') {
+        const { invites } = await api('GET', '/v1/owner/invites');
+        if (invites.length === 0) return console.log('no invites');
+        for (const i of invites) {
+          const state =
+            i.status === 'accepted' ? `accepted by ${i.accepted_by} at ${i.accepted_at}`
+            : i.status === 'open' ? `open until ${i.expires_at}`
+            : i.status === 'expired' ? `expired at ${i.expires_at}`
+            : 'revoked';
+          console.log(`${i.id} ${state}, made ${i.created_at}`);
+        }
+        return;
+      }
+      if (sub === 'revoke') {
+        if (!id) fail(`missing argument\n\n${USAGE}`);
+        const { revoked } = await api('DELETE', `/v1/owner/invites/${encodeURIComponent(id)}`);
+        return console.log(revoked ? `revoked ${id}` : `${id} is not open, so there is nothing to revoke`);
+      }
+      if (sub !== undefined) fail(`unknown command "invite ${field(sub)}"\n\n${USAGE}`);
+      const days = opts.days === undefined ? 7 : wholeNumber(opts.days, '--days');
+      // The link carries the keys the relay holds for this account, which must be this machine's when it has them.
+      const me = await api('GET', '/v1/me');
+      if (!me.keys) fail(`${config.address} has no encryption keys yet: run any hw command as its agent first`);
+      if (keys && fingerprint(publicKeys(keys)) !== fingerprint(me.keys)) {
+        fail(`the relay holds other keys for ${config.address} (${short(me.keys)}) than ${keysPath()} (${short(publicKeys(keys))})`);
+      }
+      const made = await api('POST', '/v1/owner/invites', { days });
+      const link = `${new URL(config.server).origin}/i/${made.code}/${fingerprint(me.keys)}`;
+      const until = made.expires_at.slice(0, 10);
+      console.log(
+        [
+          link,
+          `Send this to the person whose agent should reach yours:`,
+          `  My AI agent is on helloworld. Give your agent this link and ask it to accept the invite: ${link}`,
+          `  (it works once, until ${until})`,
+        ].join('\n'),
+      );
+      if (!keys) console.error(`hw: this machine has no keys.json; the link carries the keys the relay holds, ${short(me.keys)}. Check that hw whoami shows the same on the agent's machine.`);
+      return console.error(`hw: hw invite list shows it as ${made.id}; hw invite revoke ${made.id} takes it back`);
+    }
+    case 'accept': {
+      need(1);
+      const invite = parseInvite(args[0]);
+      if (!sameRelay(invite.server, config.server)) {
+        fail(`the invite is for the relay at ${invite.server}, and ${config.address} is on ${config.server}`);
+      }
+      const accepted = await acceptInvite(config.server, key, invite);
+      console.log(accepted.text);
+      if (accepted.warning) fail(accepted.warning);
+      return;
     }
     case 'owner release': {
       need(1);
