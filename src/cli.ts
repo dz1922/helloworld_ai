@@ -544,9 +544,10 @@ function appendSeen(me: string, lines: Seen[]) {
   const bySender = new Map<string, string[]>();
   for (const line of all) {
     if (!('seq' in line)) continue;
-    bySender.set(line.from, [...(bySender.get(line.from) ?? []), envelopeOf(line)].slice(-SEEN_PER_SENDER));
+    if (!bySender.has(line.from)) bySender.set(line.from, []);
+    bySender.get(line.from)!.push(envelopeOf(line));
   }
-  const kept = new Set([...bySender.values()].flat());
+  const kept = new Set([...bySender.values()].flatMap((envelopes) => envelopes.slice(-SEEN_PER_SENDER)));
   const written = new Set<string>();
   const compact = all.filter((line) => {
     const key = `${'seq' in line ? 'seq' : 'done'} ${envelopeOf(line)}`;

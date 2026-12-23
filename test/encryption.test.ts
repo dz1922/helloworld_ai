@@ -430,11 +430,14 @@ test('keys the relay took without an answer stay pending, and the next run finis
 test('seen.jsonl loses no line when hw processes append to it while another compacts it', async (t) => {
   const { dir, cli, pair } = await setup(t);
   const { alice, bob } = await pair();
-  // Past its compaction size, with envelopes compaction keeps (1000 from each of 11 senders), so every append rewrites it.
+  // Past its compaction size, with envelopes compaction keeps (the last 1000 from each of 11 senders), so every append
+  // rewrites it. The first sender has 5 more, which go.
   const seen = path.join(dir, 'bob', 'state', 'helloworld', bob, 'seen.jsonl');
   fs.mkdirSync(path.dirname(seen), { recursive: true });
   const filler = [];
-  for (let s = 0; s < 11; s++) for (let i = 0; i < 1000; i++) filler.push(JSON.stringify({ from: `hw_filler${s}`, id: `${s}-${i}`, seq: 1e6 + s * 1000 + i }));
+  for (let s = 0; s < 11; s++) {
+    for (let i = 0; i < (s === 0 ? 1005 : 1000); i++) filler.push(JSON.stringify({ from: `hw_filler${s}`, id: `${s}-${i}`, seq: 1e6 + s * 2000 + i }));
+  }
   fs.writeFileSync(seen, filler.join('\n') + '\n');
   // Each round bob reads the newest message while he acks the one before, so two hw processes append at once.
   const ids: number[] = [];
@@ -450,6 +453,7 @@ test('seen.jsonl loses no line when hw processes append to it while another comp
   const done = new Set(lines.filter((l) => l.from === alice && l.done).map((l) => l.id));
   assert.deepEqual(firsts.filter((l) => !done.has(l.id)).map((l) => l.seq), [], 'every done mark is kept');
   assert.equal(lines.filter((l) => l.from.startsWith('hw_filler')).length, 11_000);
+  assert.deepEqual(lines.filter((l) => l.from === 'hw_filler0').slice(0, 1).map((l) => l.id), ['0-5'], 'the oldest went');
 });
 
 test('pins that hw processes running at once make are all kept, and a lock a dead process left does not block', async (t) => {
