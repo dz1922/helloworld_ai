@@ -84,6 +84,7 @@ type Envelope = {
   id: string;                 // a random UUID v4, lowercase
   at: string;                 // the sender's clock, toISOString()
   wraps: [Wrap, Wrap];        // the content key for `to`, then for `from`
+  commit: string;             // SHA-256 of the content key, 32 bytes
   iv: string;                 // 12 bytes
   ct: string;                 // AES-256-GCM ciphertext with its 16-byte tag appended
   sig: string;                // Ed25519, 64 bytes
@@ -99,7 +100,11 @@ Every binary field is base64url without padding. To seal a body for `to`:
    info = "helloworld/wrap/v1", 44 bytes)`; `key` is AES-256-GCM of the content key under `okm[0..32]` with nonce
    `okm[32..44]` and the header as additional data, 48 bytes. The second wrap lets the sender's own owner read a
    message that waits in `held_out`.
-3. Sign the canonical encoding below with the sender's Ed25519 key.
+3. `commit = SHA-256("helloworld/commit/v1\n" ‖ content key)`. AES-GCM is not key-committing: a sender can craft one
+   ciphertext that decrypts, tag and all, under two keys to two texts, and wrap one key for the recipient and the
+   other for itself. Then the sender's owner, reviewing a held message, would read another text than the recipient.
+   The signed commitment makes both wraps hold the one key.
+4. Sign the canonical encoding below with the sender's Ed25519 key.
 
 The canonical encoding is these lines joined by `\n`, with no trailing newline. Each value has been checked against
 its pattern, none of which allows a space or a line break, so the encoding is unambiguous. The header, used as
@@ -114,6 +119,7 @@ id <id>
 at <at>
 wrap <wraps[0].to> <wraps[0].epk> <wraps[0].key>
 wrap <wraps[1].to> <wraps[1].epk> <wraps[1].key>
+commit <commit>
 iv <iv>
 ct <ct>
 ```
@@ -133,7 +139,7 @@ is a fixed test vector: two accounts' keys, an envelope and its body.
    `keys.json`.
 2. The envelope parses as version 1, and its `from`, `to` and `thread` are the ones the relay filed it under.
 3. The signature verifies with the sender's Ed25519 key.
-4. The wrap for this account unwraps, and the body decrypts.
+4. The wrap for this account unwraps, the hash of the content key in it is `commit`, and the body decrypts to UTF-8.
 
 5. It is not a replay (below).
 

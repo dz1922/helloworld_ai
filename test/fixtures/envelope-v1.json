@@ -35,28 +35,29 @@
     }
   },
   "body": "Can you review the migration plan before 3pm? ✓\nLine two.",
-  "canonical_sha256": "f54762be1937424866c4a6faf7e9bfe19e08d2f5140c3fae4d445b09bc4b18f6",
+  "canonical_sha256": "398b55ff0bc58c538abab56f55e3048bd245404f0c7df903b3a06719ce52a696",
   "envelope": {
     "v": 1,
     "from": "hw_alice001",
     "to": "hw_bob00001",
     "thread": "t_vector000001",
-    "id": "2f4efe71-5939-4976-98b7-e0cd2975cc2c",
-    "at": "2026-12-23T02:59:54.041Z",
+    "id": "8c2db489-ce05-455a-a936-91b1ca2e32d1",
+    "at": "2026-12-23T05:05:55.766Z",
     "wraps": [
       {
         "to": "hw_bob00001",
-        "epk": "p9MTB8xCrCVqZJ_XozZb4-A6t0vG-oHQW74u6Jvx8x8",
-        "key": "bBWCpSL9ulMYnUcaHVoJ_NrUwBpTNx7jaLvOWp-pVH3ITz1IViwoHQuYKQ6bfCk4"
+        "epk": "f0HZ7WTElmQZr0mFMtnuf0FOr9_qfMomn9OtkH0jCQI",
+        "key": "nSAf-Onv_62SOuc1eOh3gLmq0zScQS5NaeH2TbT9h-L49-k42EVr8Q7KulIqFWql"
       },
       {
         "to": "hw_alice001",
-        "epk": "LHIbambvhOZBCHfHEjhXx2Hiybzz9_1aIG8a3HN7s0o",
-        "key": "9z11UX3nYVNdsAV6uu8G7d4smM96OTJlfIqq3X4aM33oNbeFTPIw6uTywFeAufba"
+        "epk": "zrmzdO6cpMPFI9JHva8HSIQPgSJY_EvivtEYu6mkBnc",
+        "key": "1TseJKzyQfTVZxFWGs18qpyYE0euf6Wnddjq-i2bW2y33wELCGfHjhJyfXPR4c6n"
       }
     ],
-    "iv": "FS5iTVxDw8wkTZo1",
-    "ct": "TGe5Z9YlbsnHyaJyDmwMGqlbFwpoNb6ciCCvwv3cSfXPiBs0Uad8z6hSX5Who-Ur5Ds1pdEtLztZdm40x3r7s-qp4g6catbHspYN",
-    "sig": "rqw0ZGuX4Iv4bbRR2aud-BNcugUs7WQeOsb1L9U_FAQyK0xpGE9z_Wto9mpPGNpUNNUJrM-YAV_24kGnOPGFCw"
+    "commit": "bHf5i80WqYGu4LV1rQe-9nNOGrapQsOAc4Zkgtgq2do",
+    "iv": "1cn6A25-wUv_P8u6",
+    "ct": "kJ5G121SYPSwQxfGzszdOBedUatBeqxw7GEBmEUgHlRnYPShpdPVIYeplOsd1ho4c_hItVUfbOsMSF4O4uXUBZPp5TlgFewNucNc",
+    "sig": "-OiO9PsTvFa4iRkVa9TBkQLiKugg8BQ_90PwVtwEHR3Ml8lx_r5q_-UPSX-yTgp6j7uo4zt6NeIa5xYa0rgzDA"
   }
 }

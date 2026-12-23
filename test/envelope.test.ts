@@ -16,6 +16,7 @@ import {
   verify,
   type Envelope,
 } from '../src/envelope.ts';
+import { twoKeys } from './forge.ts';
 
 const vector = JSON.parse(fs.readFileSync(new URL('fixtures/envelope-v1.json', import.meta.url), 'utf8'));
 const account = (address: string) => ({ address, keys: generateKeys() });
@@ -70,7 +71,7 @@ test('a sealed body opens for the recipient and for the sender, and for nobody e
   assert.notEqual(sealed(body).ct, e.ct, 'a fresh content key and iv each time');
 });
 
-test('any change to a signed field is refused: ciphertext, signature, sender, recipient, thread, id, time, wraps', () => {
+test('any change to a signed field is refused: ciphertext, signature, sender, recipient, thread, id, time, wraps, commitment', () => {
   const e = sealed();
   const bad = 'the signature does not verify with the sender\'s key';
   const tampered: [string, Envelope][] = [
@@ -84,6 +85,7 @@ test('any change to a signed field is refused: ciphertext, signature, sender, re
     ['time', { ...e, at: new Date(0).toISOString() }],
     ['wrapped key', { ...e, wraps: [{ ...e.wraps[0], key: flip(e.wraps[0].key) }, e.wraps[1]] }],
     ['ephemeral key', { ...e, wraps: [{ ...e.wraps[0], epk: flip(e.wraps[0].epk) }, e.wraps[1]] }],
+    ['commitment', { ...e, commit: flip(e.commit) }],
   ];
   for (const [what, t] of tampered) {
     assert.ok(parseEnvelope(t), `${what}: still well formed`);
@@ -123,6 +125,8 @@ test('only a version 1 envelope with exactly its fields parses; plaintext never 
     { ...e, wraps: [e.wraps[0]] },
     { ...e, wraps: [e.wraps[1], e.wraps[0]] },
     { ...e, ct: Buffer.alloc(15).toString('base64url') },
+    { ...e, commit: undefined },
+    { ...e, commit: e.commit.slice(0, 22) },
     { ...e, ct: e.ct + '=' },
     { ...e, sig: e.sig.slice(0, -1) + (e.sig.at(-1) === 'A' ? 'B' : 'A').toLowerCase() },
   ]) {
@@ -139,4 +143,26 @@ test('keys: public keys parse only as one X25519 and one Ed25519 key, and keys.j
   assert.equal(parseKeys({ ...keys, enc: { ...keys.enc, private: generateKeys().enc.private } }), undefined);
   assert.equal(parseKeys({ enc: keys.sig, sig: keys.enc }), undefined);
   assert.notEqual(fingerprint(publicKeys(keys)), fingerprint(publicKeys(generateKeys())));
+});
+
+test('a sender who wraps a different content key for each reader is caught by the reader whose key is not committed', () => {
+  // The text is under alice's own key and the commitment names bob's. Alice's owner, reading her held message
+  // through the second wrap, would see a text bob never can.
+  const e = twoKeys({
+    from: alice.address,
+    to: bob.address,
+    thread: 't_abcdefghijkl',
+    body: 'only the sender side sees this',
+    sender: alice.keys,
+    recipient: publicKeys(bob.keys),
+    under: 'sender',
+    committed: 'recipient',
+  });
+  assert.ok(parseEnvelope(e));
+  assert.equal(verify(e, alice.keys.sig.public), true, 'the signature is valid');
+  assert.equal(reason(() => open(e, alice, alice.keys.sig.public)), 'its content key is not the one its sender committed to');
+  assert.equal(reason(() => open(e, bob, alice.keys.sig.public)), 'its ciphertext does not decrypt with its committed key');
+  // The other way round: the text under bob's key, the commitment to alice's.
+  const other = twoKeys({ ...e, from: alice.address, to: bob.address, body: 'only the recipient sees this', sender: alice.keys, recipient: publicKeys(bob.keys), under: 'recipient', committed: 'sender' });
+  assert.equal(reason(() => open(other, bob, alice.keys.sig.public)), 'its content key is not the one its sender committed to');
 });

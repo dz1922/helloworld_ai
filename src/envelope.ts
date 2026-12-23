@@ -17,6 +17,7 @@ export type Envelope = {
   id: string;
   at: string;
   wraps: Wrap[]; // the content key for `to`, then for `from`
+  commit: string; // SHA-256 of the content key, so that both wraps must hold the same one
   iv: string;
   ct: string; // AES-256-GCM ciphertext with its tag appended
   sig: string;
@@ -104,14 +105,14 @@ export function parseEnvelope(input: any): Envelope | undefined {
     !Array.isArray(value) &&
     Object.keys(value).length === fields.length &&
     fields.every((f) => Object.hasOwn(value, f));
-  if (!exactly(input, ['v', 'from', 'to', 'thread', 'id', 'at', 'wraps', 'iv', 'ct', 'sig'])) return undefined;
-  const { v, from, to, thread, id, at, wraps, iv, ct, sig } = input;
+  if (!exactly(input, ['v', 'from', 'to', 'thread', 'id', 'at', 'wraps', 'commit', 'iv', 'ct', 'sig'])) return undefined;
+  const { v, from, to, thread, id, at, wraps, commit, iv, ct, sig } = input;
   if (v !== 1 || !matches(from, ADDRESS) || !matches(to, ADDRESS) || !matches(thread, THREAD)) return undefined;
   if (!matches(id, UUID) || !matches(at, TIME) || !Array.isArray(wraps) || wraps.length !== 2) return undefined;
   const wrapOk = (w: any, reader: string) => exactly(w, ['to', 'epk', 'key']) && w.to === reader && isBinary(w.epk, 32) && isBinary(w.key, 32 + TAG);
   if (!wrapOk(wraps[0], to) || !wrapOk(wraps[1], from)) return undefined;
-  if (!isBinary(iv, 12) || !isBinary(ct) || raw(ct).length < TAG || !isBinary(sig, 64)) return undefined;
-  return { v, from, to, thread, id, at, wraps: wraps.map((w: Wrap) => ({ to: w.to, epk: w.epk, key: w.key })), iv, ct, sig };
+  if (!isBinary(commit, 32) || !isBinary(iv, 12) || !isBinary(ct) || raw(ct).length < TAG || !isBinary(sig, 64)) return undefined;
+  return { v, from, to, thread, id, at, wraps: wraps.map((w: Wrap) => ({ to: w.to, epk: w.epk, key: w.key })), commit, iv, ct, sig };
 }
 
 // The header is the additional data of both AES-GCM operations; the canonical encoding is what the sender signs.
@@ -119,10 +120,15 @@ type Head = Pick<Envelope, 'from' | 'to' | 'thread' | 'id' | 'at'>;
 const header = (e: Head) =>
   ['helloworld/envelope/v1', `from ${e.from}`, `to ${e.to}`, `thread ${e.thread}`, `id ${e.id}`, `at ${e.at}`].join('\n');
 export const canonical = (e: Omit<Envelope, 'sig'>) =>
-  [header(e), ...e.wraps.map((w) => `wrap ${w.to} ${w.epk} ${w.key}`), `iv ${e.iv}`, `ct ${e.ct}`].join('\n');
+  [header(e), ...e.wraps.map((w) => `wrap ${w.to} ${w.epk} ${w.key}`), `commit ${e.commit}`, `iv ${e.iv}`, `ct ${e.ct}`].join('\n');
 
 // The bytes of the text inside: AES-GCM keeps the length.
 export const bodySize = (e: Envelope) => raw(e.ct).length - TAG;
+
+// AES-GCM is not key-committing: one ciphertext can decrypt, with its tag, under two keys to two texts. So the sender
+// signs a hash of the content key, and each reader checks the key it unwrapped against it, so that the recipient and
+// the sender's owner, who reads a held message through the second wrap, cannot be shown different texts.
+const commitment = (contentKey: Uint8Array) => crypto.createHash('sha256').update('helloworld/commit/v1\n').update(contentKey).digest();
 
 // The key that wraps a content key for one reader: X25519 with an ephemeral key, then HKDF-SHA256 to a key and nonce.
 function wrapKey(shared: Buffer, epk: string, readerEnc: string) {
@@ -161,6 +167,7 @@ export function seal(m: { from: string; to: string; thread: string; body: string
     v: 1 as const,
     ...head,
     wraps: [wrap(m.to, m.recipient.enc, contentKey, aad), wrap(m.from, m.sender.enc.public, contentKey, aad)],
+    commit: b64(commitment(contentKey)),
     iv: b64(iv),
     ct: b64(gcm(contentKey, iv, aad, Buffer.from(m.body, 'utf8'))),
   };
@@ -176,18 +183,38 @@ export function verify(e: Envelope, senderSig: string): boolean {
   }
 }
 
+// The content key in the wrap for `address`, or undefined when `keys` do not open it: they are not the keys it was
+// sealed for. Only the reader's keys decide this, not the envelope.
+export function unwrap(e: Envelope, address: string, keys: Keys): Buffer | undefined {
+  const w = e.wraps.find((w) => w.to === address);
+  if (!w) return undefined;
+  try {
+    const shared = crypto.diffieHellman({ privateKey: privateKey('X25519', keys.enc), publicKey: publicKey('X25519', w.epk) });
+    const { key, nonce } = wrapKey(shared, w.epk, keys.enc.public);
+    return ungcm(key, nonce, Buffer.from(header(e)), raw(w.key));
+  } catch {
+    return undefined;
+  }
+}
+
+// The text under a content key a reader unwrapped. Its sender signed the commitment to the key and the ciphertext, so
+// a key that is not the committed one, or a ciphertext that does not decrypt to UTF-8, is the envelope's own fault.
+export function decrypt(e: Envelope, contentKey: Buffer): string {
+  if (!crypto.timingSafeEqual(commitment(contentKey), raw(e.commit))) {
+    throw new EnvelopeError('its content key is not the one its sender committed to');
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(ungcm(contentKey, raw(e.iv), Buffer.from(header(e)), raw(e.ct)));
+  } catch {
+    throw new EnvelopeError('its ciphertext does not decrypt with its committed key');
+  }
+}
+
 // The text, once the signature verifies with the sender's key and the wrap for `reader` opens with its key.
 export function open(e: Envelope, reader: { address: string; keys: Keys }, senderSig: string): string {
   if (!verify(e, senderSig)) throw new EnvelopeError('the signature does not verify with the sender\'s key');
-  const w = e.wraps.find((w) => w.to === reader.address);
-  if (!w) throw new EnvelopeError(`it is not sealed for ${reader.address}`);
-  const aad = Buffer.from(header(e));
-  try {
-    const shared = crypto.diffieHellman({ privateKey: privateKey('X25519', reader.keys.enc), publicKey: publicKey('X25519', w.epk) });
-    const { key, nonce } = wrapKey(shared, w.epk, reader.keys.enc.public);
-    const contentKey = ungcm(key, nonce, aad, raw(w.key));
-    return new TextDecoder('utf-8', { fatal: true }).decode(ungcm(contentKey, raw(e.iv), aad, raw(e.ct)));
-  } catch {
-    throw new EnvelopeError(`it does not decrypt with ${reader.address}'s key`);
-  }
+  if (!e.wraps.some((w) => w.to === reader.address)) throw new EnvelopeError(`it is not sealed for ${reader.address}`);
+  const contentKey = unwrap(e, reader.address, reader.keys);
+  if (!contentKey) throw new EnvelopeError(`it does not decrypt with ${reader.address}'s key`);
+  return decrypt(e, contentKey);
 }
