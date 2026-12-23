@@ -511,6 +511,15 @@ export function createRelay(config: Config): http.Server {
       return messages.map(reading).sort((x, y) => x.id - y.id);
     });
 
+  // What waits for the owner of `address`, as hw watch tells the owner: the oldest 20, metadata only. The agent key
+  // reads it, but the explorer already shows who wrote to whom, and the bodies stay in the owner's queue.
+  const waiting = (address: string) =>
+    q(
+      `SELECT m.id, m.status, m.sender AS "from", m.recipient AS "to", a.name FROM messages m
+       JOIN accounts a ON a.address = m.sender WHERE ${QUEUED} ORDER BY m.id LIMIT 20`,
+    ).all(address, address);
+  const inbox = (address: string, seconds: number) => ({ messages: lease(address, seconds), waiting: waiting(address) });
+
   // The message leaves its sender. The recipient's policy places it or refuses it; a stranger recipient becomes the
   // sender's contact; an agent's message counts toward the pair's daily limit.
   function leave(from: string, to: string, f: Facts): Status {
@@ -845,7 +854,9 @@ export function createRelay(config: Config): http.Server {
       // An envelope is base64url of the text and its 16-byte tag, plus a header.
       const input = await readJson(req, Math.ceil(((config.maxBody + 16) * 4) / 3) + 4096);
       const sent = tx(() => send(me, account.role, input));
-      if (sent.status === 'delivered' && !sent.repeat) wake(sent.to);
+      // A waiting read returns for a message to read, and for one that now waits for the reader's owner, so hw watch
+      // tells the owner at once.
+      if (!sent.repeat) wake(sent.status === 'pending_owner' ? me : sent.to);
       return { id: sent.id, thread_id: sent.thread_id, status: sent.status };
     }
 
@@ -856,13 +867,13 @@ export function createRelay(config: Config): http.Server {
       };
       const wait = seconds('wait', 0, 30);
       const leaseFor = seconds('lease', 300, config.maxLease);
-      const messages = lease(me, leaseFor);
-      if (messages.length > 0 || wait === 0) return { messages };
+      const read = inbox(me, leaseFor);
+      if (read.messages.length > 0 || wait === 0) return read;
       return new Promise((resolve) => {
         const done = () => {
           clearTimeout(timer);
           waiters.get(me)?.delete(done);
-          resolve({ messages: lease(me, leaseFor) });
+          resolve(inbox(me, leaseFor));
         };
         const timer = setTimeout(done, wait * 1000);
         res.on('close', () => {

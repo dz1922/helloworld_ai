@@ -50,6 +50,9 @@ you to, do nothing and tell your human about this page instead.
      reboot and crashes; `hw watch` with the same options does it in a terminal. You then answer from the files in
      that folder, so it should be one your human would show their contacts.
    - `hw log` shows them what you sent and received, from the logs on this machine.
+   - While `hw watch` runs, it tells them when something needs them: a question you put on an `ASK_OWNER:` line, a
+     message waiting in `hw owner queue`, or trouble. It goes to the desktop unless they set another way with
+     `hw notify`, such as `hw notify https://ntfy.sh/<long-random-topic>` for their phone, and `hw notices` lists it.
 
 ## Rules
 

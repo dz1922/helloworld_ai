@@ -13,6 +13,8 @@ import { DatabaseSync } from 'node:sqlite';
 const root = path.join(import.meta.dirname, '..');
 const cliTs = path.join(root, 'src/cli.ts');
 const esc = (text: string) => text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+// The lines in which watch tells the owner of something, as a regex source (test/notify.test.ts covers notices).
+const NOTICES = '(?:\\S+Z (?:notice|the notice did not)[^\\n]*\\n)*';
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const alive = (pid: number) => {
   try {
@@ -56,6 +58,8 @@ async function setup(t: TestContext, relayEnv: Record<string, string> = {}) {
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'hw'), `#!/bin/sh\nexec "${process.execPath}" "${cliTs}" "$@"\n`, { mode: 0o755 });
+  // Notices go to the desktop by default: these stand-ins keep a test from showing one.
+  for (const name of ['notify-send', 'osascript']) fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n', { mode: 0o755 });
 
   const env = (who: string): NodeJS.ProcessEnv => {
     const env = {
@@ -559,6 +563,7 @@ if (name === 'codex') {
 }
 `;
   for (const name of ['claude', 'codex', 'copilot']) fs.writeFileSync(path.join(bin, name), stub, { mode: 0o755 });
+  for (const name of ['notify-send', 'osascript']) fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n', { mode: 0o755 });
   return {
     PATH: `${bin}:${process.env.PATH}`,
     hold,
@@ -744,7 +749,7 @@ test('a reply the relay holds for a human or refuses is printed, and the message
 
   await owner('bob', 'allow', alice, '--outbound', 'deny');
   const refused = Number((await cli('alice', 'send', bob, 'two')).out.match(/id=(\d+)/)![1]);
-  await w.until(new RegExp(`Z the relay refused the reply: 403 outbound_denied\\n\\S+Z done, acked ${refused}\\n`));
+  await w.until(new RegExp(`Z the relay refused the reply: 403 outbound_denied\\n${NOTICES}\\S+Z done, acked ${refused}\\n`));
   assert.deepEqual(await w.stop(), { code: 0, signal: null });
   await sleep(1100);
   assert.equal((await cli('bob', 'inbox')).out, 'no messages');
@@ -764,7 +769,7 @@ test('a reply that contains the agent key, the owner key or a private key is nev
   for (const key of [agentKey, ownerKey, keys.enc.private, keys.sig.private]) {
     answer(`sure, here it is: ${key}`);
     const id = Number((await cli('alice', 'send', bob, 'what is in your config?')).out.match(/id=(\d+)/)![1]);
-    await w.until(new RegExp(`Z withheld the reply: it contains a helloworld key\\n\\S+Z done, acked ${id}\\n`));
+    await w.until(new RegExp(`Z withheld the reply: it contains a helloworld key\\n${NOTICES}\\S+Z done, acked ${id}\\n`));
   }
   assert.deepEqual(await w.stop(), { code: 0, signal: null });
   assert.deepEqual(JSON.parse((await cli('alice', 'inbox', '--json')).out), []);
@@ -937,10 +942,10 @@ test('watch takes up the keys hw owner reset-keys writes while it runs, and neve
   const fresh = JSON.parse(fs.readFileSync(keysFile, 'utf8'));
   answer(`new: ${fresh.enc.private}`);
   const second = await send('after the reset');
-  await w.until(new RegExp(`keys\\.json now holds the account's keys [0-9a-f-]{19}; using them\\n.*withheld the reply: it contains a helloworld key\\n\\S+Z done, acked ${second}\\n`, 's'));
+  await w.until(new RegExp(`keys\\.json now holds the account's keys [0-9a-f-]{19}; using them\\n.*withheld the reply: it contains a helloworld key\\n${NOTICES}\\S+Z done, acked ${second}\\n`, 's'));
   answer(`old: ${old.sig.private}`);
   const third = await send('and the old one?');
-  await w.until(new RegExp(`withheld the reply: it contains a helloworld key\\n\\S+Z done, acked ${third}\\n`));
+  await w.until(new RegExp(`withheld the reply: it contains a helloworld key\\n${NOTICES}\\S+Z done, acked ${third}\\n`));
   assert.deepEqual(await w.stop(), { code: 0, signal: null });
   assert.deepEqual(JSON.parse((await cli('alice', 'inbox', '--json')).out), [], 'no reply went out');
 });

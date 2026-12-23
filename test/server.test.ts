@@ -315,6 +315,26 @@ test("a stranger's first message is one contact request for the recipient's owne
   assert.equal((await a.send(b.address, 'now direct')).data.status, 'delivered');
 });
 
+test("an inbox read lists what waits for the owner, metadata only, and a new item ends a waiting read", async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const a = await relay.account('alice', 'trusted');
+  const b = await relay.account('bob');
+  const read = (wait = 0) => relay.call('GET', `/v1/inbox?wait=${wait}`, b.key);
+  assert.deepEqual((await read()).data, { messages: [], waiting: [] });
+  const started = Date.now();
+  const waiting = read(10);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const request = (await a.send(b.address, 'a secret request')).data.id;
+  const { data } = await waiting;
+  assert.ok(Date.now() - started < 5000, 'the read ended when the request came');
+  assert.deepEqual(data, { messages: [], waiting: [{ id: request, status: 'request', from: a.address, to: b.address, name: 'alice' }] });
+  // The agent's own held message waits for its owner too.
+  await b.owner.allow(a.address, { outbound: 'ask' });
+  const held = (await b.send(a.address, 'held reply')).data.id;
+  assert.deepEqual((await read()).data.waiting.map((w: any) => [w.id, w.status, w.from, w.to]), [[held, 'held_out', b.address, a.address]]);
+});
+
 test('cautious: each owner approves a stranger once, then the agents write directly up to 20 a day', async (t) => {
   const relay = await start();
   t.after(relay.close);

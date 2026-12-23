@@ -33,6 +33,8 @@ ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice -- init --name 
 BOB=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli bob -- init --name bob --preset trusted)
 hwv expect 0 "^allowed $BOB$" owner alice -- allow "$BOB"
 hwv expect 0 "^allowed $ALICE$" owner bob -- allow "$ALICE"
+# Notices go to the desktop by default: stand-ins record what a real notify-send or osascript would show.
+for name in notify-send osascript; do hwv script "$name" <<< 'printf "%s\n" "$@" >> "$(dirname "$0")/desktop.log"' > /dev/null; done
 
 hwv note "thread-log: send and inbox log each thread, both directions, each message once"
 sent=$(hwv expect 0 '^delivered ' cli alice -- send "$BOB" "first")
@@ -94,6 +96,8 @@ POISON=$(id "$(hwv expect 0 '^delivered ' cli alice -- send "$BOB" "poison")")
 hwv expect 0 "failed \(exit 1\); $POISON comes back after its lease \(failed 1 of 3 runs\).*failed \(exit 1\); $POISON comes back after its lease \(failed 2 of 3 runs\).*failed \(exit 1\); gave up on $POISON after 3 failed runs; see .*/helloworld/$BOB/failed\.jsonl" watchlog bob --until "gave up on $POISON" --within 20
 hwv expect 0 "^\{\"at\":\"[^\"]+\",\"reason\":\"exit 1\",\"runs\":3,\"message\":\{\"id\":$POISON,\"from\":\"$ALICE\",[^}]*\"body\":\"poison\"[^}]*\}\}$" state bob failed.jsonl
 hwv expect 0 '^\{\}$' state bob attempts.json
+hwv expect 0 "notice: hw watch gave up on message $POISON from $ALICE in thread t_[a-z0-9]+ after 3 failed runs \(exit 1\); hw log shows it" watchlog bob --until 'notice: hw watch gave up'
+hwv expect 0 "trouble, delivered.hw watch gave up on message $POISON from $ALICE .*.to act: hw owner send $ALICE \"<your answer>\" --thread t_[a-z0-9]+$" cli bob -- notices
 hwv expect 0 'stopped$' stop bob
 sleep 1.1
 hwv expect 0 '^no messages$' cli bob -- inbox
@@ -138,6 +142,7 @@ TWO=$(id "$(hwv expect 0 '^delivered ' cli alice -- send "$CAROL" "two")")
 TOMORROW=$(date -u -d tomorrow +%F)
 hwv expect 0 "today's budget of 1 run is spent; waiting until ${TOMORROW}T00:00:00\.000Z" watchlog carol --until 'budget of 1 run is spent'
 hwv expect 0 "^\{\"day\":\"$(date -u +%F)\",\"runs\":1\}$" state carol budget.json
+hwv expect 0 "notice: hw watch for $CAROL spent today's budget of 1 run, and answers again at ${TOMORROW}T00:00:00\.000Z; --max-runs sets it" watchlog carol --until 'notice: hw watch for'
 hwv expect 0 'stopped$' stop carol
 sleep 1.1
 hwv expect 0 "\"id\": $TWO,.*\"body\": \"two\"" cli carol -- inbox --json
@@ -182,6 +187,7 @@ echo "CLAUDE_CODE_PLUGIN_DIRS=${CLAUDE_CODE_PLUGIN_DIRS:-unset}" >> "$name.env"
 answer="$name answers $HW_MESSAGE_IDS"
 grep -qF '"body": "thanks!"' "$name.stdin" && answer=NO_REPLY
 grep -qF '"body": "think aloud"' "$name.stdin" && answer=$(printf 'NO_REPLY\n\nmy private reasoning')
+grep -qF '"body": "ask your owner"' "$name.stdin" && answer=$(printf 'I have asked my owner.\nASK_OWNER: Alice wants the roadmap; may I share it?')
 case $name in
   codex)
     for arg in "$@"; do [ "${prev:-}" = --output-last-message ] && printf '%s\n' "$answer" > "$arg"; prev=$arg; done
@@ -242,13 +248,34 @@ hwv expect 0 '^\[\]$' cli alice -- inbox --json
 sleep 1.1
 hwv expect 0 '^no messages$' cli bob -- inbox
 
+hwv note "ask-owner: an ASK_OWNER line goes to the owner, not the sender; the notice's command answers the sender, and hw notices shows it answered"
+hwv expect 0 '^notices go to: the command .*.sent a test notice$' cli bob -- notify --run "cat >> '$WORK/notices.jsonl'"
+sent=$(hwv expect 0 '^delivered ' cli alice -- send "$BOB" "ask your owner")
+ASK=$(id "$sent") T=$(thread "$sent")
+hwv expect 0 ' watching ' watch bob -- --claude --cwd "$WORK" --timeout 5
+hwv expect 0 "replied delivered id=[0-9]+ thread=$T.*notice: your agent asks you about a message from $ALICE in thread $T; hw notices shows the question.*done, acked $ASK" watchlog bob --until "done, acked $ASK"
+hwv expect 0 'stopped$' stop bob
+replies=$(hwv expect 0 "\"thread_id\": \"$T\",.*\"body\": \"I have asked my owner.\"" cli alice -- inbox --json)
+hwv assert "alice got the reply without the question" bash -c '! grep -q ASK_OWNER <<< "$1"' _ "$replies"
+ack_all alice "$replies"
+hwv assert "the --run command got the question as JSON" grep -qF '"kind":"question","key":"question '"$T $ASK"'","text":"your agent asks you' "$WORK/notices.jsonl"
+hwv expect 0 "question not answered, delivered.your agent asks you about a message from $ALICE in thread $T; hw notices shows the question.\\| Alice wants the roadmap; may I share it\?.to act: hw owner send $ALICE \"<your answer>\" --thread $T$" cli bob -- notices
+hwv expect 0 '^delivered ' owner bob -- send "$ALICE" "Yes, share it." --thread "$T"
+replies=$(hwv expect 0 "\"thread_id\": \"$T\",.*\"origin\": \"owner\",.*\"body\": \"Yes, share it.\"" cli alice -- inbox --json)
+ack_all alice "$replies"
+hwv expect 0 "question answered, delivered" cli bob -- notices
+
 hwv note "held-reply: a reply that waits for bob's owner is printed and logged with its status, and the message is still acked"
 hwv expect 0 "^allowed $ALICE$" owner bob -- allow "$ALICE" --outbound ask
 sent=$(hwv expect 0 '^delivered ' cli alice -- send "$BOB" "hold this")
 HELD=$(id "$sent") T=$(thread "$sent")
 hwv expect 0 ' watching ' watch bob -- --copilot --cwd "$WORK" --timeout 5
-hwv expect 0 "replied pending_owner id=[0-9]+ thread=$T \(held until your owner releases it\).*done, acked $HELD" watchlog bob --until "done, acked $HELD"
+log=$(hwv expect 0 "replied pending_owner id=[0-9]+ thread=$T \(held until your owner releases it\).*done, acked $HELD" watchlog bob --until "done, acked $HELD")
+HELDOUT=$(id "$(grep -o 'replied pending_owner id=[0-9]*' <<< "$log")")
+hwv note "held-notice: the next read tells bob's owner that the reply waits for them, with the command that sends it"
+hwv expect 0 "notice: your agent's message to $ALICE waits for you; hw owner queue shows it" watchlog bob --until "notice: your agent's message"
 hwv expect 0 'stopped$' stop bob
+hwv expect 0 "held, delivered.your agent's message to $ALICE waits for you; hw owner queue shows it.to act: hw owner release $HELDOUT$" cli bob -- notices
 hwv expect 0 "\{\"dir\":\"out\",[^}]*\"body\":\"copilot answers $HELD\",[^}]*\"status\":\"pending_owner\"[^}]*\}$" state bob "threads/$T.jsonl"
 hwv expect 0 "^--- held_out [0-9]+ from $BOB \(bob\) to $ALICE thread=$T origin=agent .*\| copilot answers $HELD$" owner bob -- queue
 sleep 1.1
