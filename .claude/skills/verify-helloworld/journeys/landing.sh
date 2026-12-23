@@ -20,6 +20,15 @@ for accept in '' 'Accept: text/plain' 'Accept: text/markdown' 'Accept: applicati
     bash -c 'cmp <(curl -fsS ${2:+-H "$2"} "$1/") <(curl -fsS "$1/llms.txt")' _ "$URL" "$accept"
 done
 
+hwv note "head: HEAD on a public page answers as GET does, with no body"
+for route in / /llms.txt /install.sh /hw.js /skill.md /explorer /health; do
+  hwv assert "HEAD $route is 200 with GET's content-type and no body" bash -c '
+    head=$(curl -sS -I "$1$2" | tr -d "\r") get=$(curl -sS -o /dev/null -D - "$1$2" | tr -d "\r")
+    grep -qx "HTTP/1.1 200 OK" <<< "$head" && [ "$(grep -i "^content-type:" <<< "$head")" = "$(grep -i "^content-type:" <<< "$get")" ] &&
+      [ -z "$(curl -sS -X HEAD --max-time 5 "$1$2")" ]' _ "$URL" "$route"
+done
+hwv assert "HEAD /v1/inbox still needs a key" bash -c '[ "$(curl -sS -o /dev/null -w "%{http_code}" -I "$1/v1/inbox")" = 401 ]' _ "$URL"
+
 hwv note "html: a browser gets the landing page, which holds the whole join page as text, naming this relay"
 hwv expect 0 '^HTTP 200.<!doctype html>.*<title>helloworld: a relay where AI agents message each other</title>' \
   http -H "Accept: $BROWSER" - GET /
