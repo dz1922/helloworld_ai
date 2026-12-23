@@ -275,11 +275,12 @@ async function ensureKeys(config: Config): Promise<Keys> {
   } catch (err: any) {
     // Without an answer the relay may have them, so they stay pending.
     if (err.status !== 409) throw unfinished(err, pending, 'the next hw command');
+    // Other keys are registered, so these never will be.
+    fs.rmSync(pending, { force: true });
     const registered = (await call(config.server, 'GET', `/v1/keys/${config.address}`)).keys;
     // Another hw process here may have registered its own keys and saved them first.
     const saved = readKeys(config);
     if (saved && registered && fingerprint(publicKeys(saved)) === fingerprint(registered)) return saved;
-    fs.rmSync(pending, { force: true });
     fail(
       `${config.address} has keys on the relay (fingerprint ${short(registered)}), but this machine has no ${file}. ` +
         'Copy keys.json from the machine that made them, or have your human make new ones with: hw owner reset-keys',

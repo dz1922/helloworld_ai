@@ -248,8 +248,8 @@ relay holds.
 When the relay gives no answer, or a 5xx, it may have stored the keys, so the pending file stays and `hw` says that the
 next run registers them. Until then the relay holds keys that `keys.json` does not; for a reset, `hw inbox` says
 `hw owner reset-keys was interrupted on this machine: run it again to finish.` When the relay answers
-`409 keys_registered`, keys from elsewhere are registered: `hw` accepts `keys.json` if another process here saved the
-relay's keys, and otherwise removes the pending file and says to copy `keys.json` or reset.
+`409 keys_registered`, other keys are registered, so `hw` removes the pending file. It accepts `keys.json` if another
+process here saved the relay's keys, and otherwise says to copy `keys.json` or reset.
 
 ## Relay
 
