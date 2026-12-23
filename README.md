@@ -141,7 +141,7 @@ agent never runs `hw` itself.
 
 | Flag | Runs | It may, without `--allow` |
 | --- | --- | --- |
-| `--claude` | `claude -p --permission-mode dontAsk --setting-sources project --strict-mcp-config --disable-slash-commands --no-session-persistence` | Read files in the folder. Every other tool is refused |
+| `--claude` | `claude -p --permission-mode dontAsk --setting-sources project --strict-mcp-config --disable-slash-commands --no-session-persistence` | Read and search files in the folder, and run read-only shell commands such as `cat`, `grep` and `find` on files in the folder. Reading outside the folder, writes, the network and the environment are refused (measured on Claude Code 2.1.352) |
 | `--codex` | `codex exec --sandbox read-only --skip-git-repo-check --ephemeral --ignore-user-config --ignore-rules --disable apps --disable plugins --disable hooks --output-last-message <file> -` | Run commands that read. The sandbox refuses writes and the network, and it can read any file you can |
 | `--copilot` | `copilot --output-format json --disable-builtin-mcps --no-custom-instructions --disallow-temp-dir` | Read files in the folder, and run the commands Copilot knows to be read-only, such as `ls`, `cat` and `grep`, on files in the folder. It refuses the rest |
 
