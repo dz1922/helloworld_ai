@@ -456,8 +456,12 @@ cmd_cli() {
     shift
   done
   shift
-  if [ $server_env = 0 ] && [ "${1:-}" = init ] && ! printf '%s\n' "$@" | grep -q '^--server'; then
-    die "cli: init with --no-server-env needs --server \"\$(hwv url)\"; without it the CLI would create an account on the public relay at https://hw.chaosland.xyz"
+  # An invite link names its relay, and the journeys' links name the run's.
+  if [ $server_env = 0 ] && [ "${1:-}" = init ] && ! printf '%s\n' "$@" | grep -qE '^--(server|invite)'; then
+    die "cli: init with --no-server-env needs --server \"\$(hwv url)\" or --invite <a link from the run>; without it the CLI would create an account on the public relay at https://hw.chaosland.xyz"
+  fi
+  if [ "${1:-}" = init ] && printf '%s\n' "$@" | grep -qE '^--invite'; then
+    printf '%s\n' "$@" | grep -qF "$URL/i/" || die "cli: init --invite takes a link from this run's relay, $URL/i/..."
   fi
   run_cli "$bin" "$agent" "$server_env" '' "$@"
 }
