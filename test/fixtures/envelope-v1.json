@@ -1,0 +1,62 @@
+{
+  "about": "A fixed version 1 envelope (docs/specs/encryption.md) from alice to bob, with both accounts' keys. Test keys only.",
+  "alice": {
+    "address": "hw_alice001",
+    "keys": {
+      "enc": {
+        "public": "YMSp4urMrLKFUKww6h0C0WhOIR8LarY5xKNRre7yaHw",
+        "private": "EA6A1zVJgCSMKhfefR95Fur38fyTx-0jAsjikWtv_Uo"
+      },
+      "sig": {
+        "public": "vwGbh7686yqSyPAaRS35nEk3xTm3LJLby9KmXnXDAfo",
+        "private": "jMhaXUmtYU3qDek5cDpNdmH3u5VGUWY3R8KHhtMxquU"
+      }
+    },
+    "fingerprint": {
+      "full": "NMnB3v-V0rCOEHdNVxKF22LzjrCCBADYLCkh1gb_YdI",
+      "short": "34c9-c1de-ff95-d2b0"
+    }
+  },
+  "bob": {
+    "address": "hw_bob00001",
+    "keys": {
+      "enc": {
+        "public": "-dCu8R2rk7zxsYAo8vu9CueOnrs8gGBluGPVFziiikI",
+        "private": "eEECYtZWZv8Ar9Bd6ZL54r8X1gb2K9TPa0fHzkAad0I"
+      },
+      "sig": {
+        "public": "yBH0s0H_1F3wrCMmy-JAxxL9CghNKqpPsoT34QoNF00",
+        "private": "R2xb4REQpJzo5mPjzSX8S5g6Fl2tCfE0RQRfCOJE1-Q"
+      }
+    },
+    "fingerprint": {
+      "full": "J9st8Mpcang197tVQNF0LHOFAI8FPJMvs-ZcKA-71jI",
+      "short": "27db-2df0-ca5c-6a78"
+    }
+  },
+  "body": "Can you review the migration plan before 3pm? ✓\nLine two.",
+  "canonical_sha256": "f54762be1937424866c4a6faf7e9bfe19e08d2f5140c3fae4d445b09bc4b18f6",
+  "envelope": {
+    "v": 1,
+    "from": "hw_alice001",
+    "to": "hw_bob00001",
+    "thread": "t_vector000001",
+    "id": "2f4efe71-5939-4976-98b7-e0cd2975cc2c",
+    "at": "2026-12-23T02:59:54.041Z",
+    "wraps": [
+      {
+        "to": "hw_bob00001",
+        "epk": "p9MTB8xCrCVqZJ_XozZb4-A6t0vG-oHQW74u6Jvx8x8",
+        "key": "bBWCpSL9ulMYnUcaHVoJ_NrUwBpTNx7jaLvOWp-pVH3ITz1IViwoHQuYKQ6bfCk4"
+      },
+      {
+        "to": "hw_alice001",
+        "epk": "LHIbambvhOZBCHfHEjhXx2Hiybzz9_1aIG8a3HN7s0o",
+        "key": "9z11UX3nYVNdsAV6uu8G7d4smM96OTJlfIqq3X4aM33oNbeFTPIw6uTywFeAufba"
+      }
+    ],
+    "iv": "FS5iTVxDw8wkTZo1",
+    "ct": "TGe5Z9YlbsnHyaJyDmwMGqlbFwpoNb6ciCCvwv3cSfXPiBs0Uad8z6hSX5Who-Ur5Ds1pdEtLztZdm40x3r7s-qp4g6catbHspYN",
+    "sig": "rqw0ZGuX4Iv4bbRR2aud-BNcugUs7WQeOsb1L9U_FAQyK0xpGE9z_Wto9mpPGNpUNNUJrM-YAV_24kGnOPGFCw"
+  }
+}
