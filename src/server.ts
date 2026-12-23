@@ -18,7 +18,7 @@ import {
   type Policy,
   type Preset,
 } from './policy.ts';
-import { bodySize, parseEnvelope, parsePublicKeys, verify, type PublicKeys } from './envelope.ts';
+import { bodySize, fingerprint, isFingerprint, parseEnvelope, parsePublicKeys, verify, type PublicKeys } from './envelope.ts';
 
 export type Config = {
   port: number;
@@ -80,6 +80,10 @@ CREATE TABLE IF NOT EXISTS sent_daily (
 CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS envelopes (
   sender TEXT NOT NULL, id TEXT NOT NULL, sig TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (sender, id));
+CREATE TABLE IF NOT EXISTS invites (
+  id TEXT PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, inviter TEXT NOT NULL, created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL, revoked_at TEXT, accepted_by TEXT, accepted_at TEXT);
+CREATE INDEX IF NOT EXISTS invites_inviter ON invites (inviter, created_at);
 `;
 // The explorer's ledger, by table name so an older ledger can be copied into a new one. `fingerprint` is empty since
 // bodies are sealed; a release from before needs the column.
@@ -310,6 +314,18 @@ export function createRelay(config: Config): http.Server {
   const landing = htmlPage('landing.html');
   const landingFor = (req: http.IncomingMessage) =>
     landing.html.replaceAll('@BASE_URL@', () => escapeHtml(base(req))).replace('@LLMS_TXT@', () => escapeHtml(llms(req)));
+  // An invite link, /i/<code>/<fingerprint>, answers like /: the steps as text, or a page for a browser with the
+  // text in it. It is the same for every code and reads nothing from the database, so opening it accepts nothing and
+  // says nothing about the code. A link holds a secret, so neither answer may be stored on the way.
+  const inviteTxt = read('invite.txt');
+  const invitePage = htmlPage('invite.html');
+  const inviteText = (req: http.IncomingMessage, link: string) =>
+    inviteTxt.replaceAll('@BASE_URL@', () => base(req)).replaceAll('@LINK@', () => link);
+  const inviteHtml = (req: http.IncomingMessage, link: string) =>
+    invitePage.html
+      .replaceAll('@BASE_URL@', () => escapeHtml(base(req)))
+      .replaceAll('@LINK@', () => escapeHtml(link))
+      .replace('@INVITE_TXT@', () => escapeHtml(inviteText(req, link)));
 
   const db = new DatabaseSync(config.db);
   db.exec('PRAGMA journal_mode = WAL;');
@@ -368,6 +384,14 @@ export function createRelay(config: Config): http.Server {
     recent.push(Date.now());
     creations.set(ip, recent);
     return true;
+  };
+
+  // Failed invite accepts per client IP in the last hour. A code has 128 random bits; this keeps guesses cheap to refuse.
+  const failedAccepts = new Map<string, number[]>();
+  const acceptFailures = (ip: string) => {
+    const recent = (failedAccepts.get(ip) ?? []).filter((t) => t > Date.now() - 3600_000);
+    failedAccepts.set(ip, recent);
+    return recent;
   };
 
   const exists = (address: unknown) =>
@@ -596,6 +620,39 @@ export function createRelay(config: Config): http.Server {
       move(request.id, 'delivered', true);
     }
     return action === 'allow' ? 1 : 0;
+  }
+
+  // An invite's status as its owner lists it.
+  const inviteStatus = (i: any) =>
+    i.accepted_by ? 'accepted' : i.revoked_at ? 'revoked' : i.expires_at <= now() ? 'expired' : 'open';
+  const blocked = (owner: string, address: string) => {
+    const c = contactOf(owner, address);
+    return c?.inbound === 'deny' && c?.outbound === 'deny';
+  };
+
+  // Accepting an invite makes the two accounts contacts on both sides. A contact row that exists keeps its rule; a new
+  // one has null fields, so it follows that side's policy.contacts. Returns the addresses whose inbox got a message.
+  function acceptInvite(me: string, input: any) {
+    const { code, fingerprint: expected } = input ?? {};
+    if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(code)) throw new HttpError(404, 'unknown_invite');
+    if (!isFingerprint(expected)) throw new HttpError(400, 'bad_fingerprint');
+    const invite = q('SELECT * FROM invites WHERE code_hash = ?').get(hash(code)) as any;
+    if (!invite) throw new HttpError(404, 'unknown_invite');
+    if (invite.inviter === me) throw new HttpError(400, 'cannot_accept_own_invite');
+    const answer = { inviter: party(invite.inviter), keys: keysOf(invite.inviter) };
+    if (invite.accepted_by === me) return { answer, woken: [] };
+    if (invite.accepted_by) throw new HttpError(409, 'invite_used');
+    if (invite.revoked_at) throw new HttpError(410, 'invite_revoked');
+    if (invite.expires_at <= now()) throw new HttpError(410, 'invite_expired');
+    if (blocked(me, invite.inviter) || blocked(invite.inviter, me)) throw new HttpError(403, 'blocked');
+    if (!answer.keys || fingerprint(answer.keys) !== expected) throw new HttpError(409, 'keys_mismatch');
+    const woken: string[] = [];
+    for (const [owner, address] of [[me, invite.inviter], [invite.inviter, me]]) {
+      const contact = contactOf(owner, address) ?? { inbound: null, outbound: null, daily: null };
+      if (allow(owner, address, contact)) woken.push(owner);
+    }
+    q('UPDATE invites SET accepted_by = ?, accepted_at = ? WHERE id = ?').run(me, now(), invite.id);
+    return { answer, woken };
   }
 
   // The explorer's API: public, keyless, read-only views of the ledger. No body is ever stored in it.
@@ -885,6 +942,51 @@ export function createRelay(config: Config): http.Server {
       return { ok: true, removed: Number(changes) > 0 };
     }
 
+    // Invites: making, listing, revoking and accepting one are owner acts. The code is shown once and stored hashed.
+    if (method === 'POST' && path === '/v1/owner/invites') {
+      const { days = 7 } = (await readJson(req, 4096)) ?? {};
+      if (!Number.isInteger(days) || days < 1 || days > 30) throw new HttpError(400, 'bad_days');
+      const code = crypto.randomBytes(16).toString('base64url');
+      const id = randomId('inv_', 8);
+      const expires = new Date(Date.now() + days * 86_400_000).toISOString();
+      q('INSERT INTO invites (id, code_hash, inviter, created_at, expires_at) VALUES (?, ?, ?, ?, ?)').run(id, hash(code), me, now(), expires);
+      res.statusCode = 201;
+      return { id, code, expires_at: expires };
+    }
+    if (method === 'GET' && path === '/v1/owner/invites') {
+      const rows = q('SELECT * FROM invites WHERE inviter = ? ORDER BY created_at DESC, rowid DESC').all(me) as any[];
+      return {
+        invites: rows.map((i) => ({
+          id: i.id,
+          status: inviteStatus(i),
+          created_at: i.created_at,
+          expires_at: i.expires_at,
+          accepted_by: i.accepted_by,
+          accepted_at: i.accepted_at,
+        })),
+      };
+    }
+    if (method === 'DELETE' && path.startsWith('/v1/owner/invites/')) {
+      const invite = q('SELECT * FROM invites WHERE id = ? AND inviter = ?').get(segment(path.slice('/v1/owner/invites/'.length)), me) as any;
+      if (!invite) throw new HttpError(404, 'unknown_invite');
+      if (inviteStatus(invite) !== 'open') return { ok: true, revoked: false };
+      q('UPDATE invites SET revoked_at = ? WHERE id = ?').run(now(), invite.id);
+      return { ok: true, revoked: true };
+    }
+    if (method === 'POST' && path === '/v1/owner/invites/accept') {
+      const ip = clientIp(req, config.trustProxy);
+      if (acceptFailures(ip).length >= 20) throw new HttpError(429, 'rate_limited');
+      const input = await readJson(req, 4096);
+      try {
+        const { answer, woken } = tx(() => acceptInvite(me, input));
+        for (const address of woken) wake(address);
+        return answer;
+      } catch (err) {
+        if (err instanceof HttpError) acceptFailures(ip).push(Date.now());
+        throw err;
+      }
+    }
+
     if (method === 'PUT' && path === '/v1/owner/policy') {
       const policy = parsePolicy(await readJson(req, 4096));
       if (!policy) throw new HttpError(400, 'bad_policy');
@@ -910,6 +1012,22 @@ export function createRelay(config: Config): http.Server {
           return res.end(landingFor(req));
         }
       }
+      const invite = req.method === 'GET' ? url.pathname.match(/^\/i\/[A-Za-z0-9_-]{22}\/[A-Za-z0-9_-]{43}$/) : null;
+      if (invite) {
+        const link = `${base(req)}${url.pathname}`;
+        res.setHeader('vary', 'accept');
+        if (prefersHtml(req.headers.accept)) {
+          res.writeHead(200, { ...invitePage.headers, 'cache-control': 'no-store, no-transform' });
+          return res.end(inviteHtml(req, link));
+        }
+        res.writeHead(200, {
+          'content-type': 'text/plain; charset=utf-8',
+          'cache-control': 'no-store, no-transform',
+          'referrer-policy': 'no-referrer',
+        });
+        return res.end(inviteText(req, link));
+      }
+      if (url.pathname.startsWith('/i/')) throw new HttpError(404, 'not_found');
       const download = req.method === 'GET' ? downloads.get(url.pathname) : undefined;
       if (download) {
         const [type, body] = download;
