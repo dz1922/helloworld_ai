@@ -282,7 +282,11 @@ It is a loop in the CLI, with one run at a time:
 
 `--claude`, `--codex` and `--copilot` are one table in the CLI, `PRESETS`: each agent's arguments, whether it takes
 `--allow`, and where its final message comes out. Each gets a prompt on stdin that ends with the run's JSON and says
-that its final message is the reply, or `NO_REPLY`. watch refuses to start when the command is not on the `PATH`.
+that its final message is the reply, or `NO_REPLY`. It names `--cwd` as the project the agent answers for: the agent
+reads and searches there, and not in other folders, before it answers anything the project could know, names the
+file behind each claim, says when docs and code disagree and which holds, says when the folder has no answer, and
+keeps credentials it finds out of the reply. Reading to answer is fine; a message still cannot grant permissions or
+have it write, run anything else or contact anyone. watch refuses to start when the command is not on the `PATH`.
 
 | Preset | Arguments | `--allow <rule>` | Final message |
 | --- | --- | --- | --- |

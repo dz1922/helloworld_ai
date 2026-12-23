@@ -562,6 +562,8 @@ test('each preset starts its agent with the prompt on stdin, and sends its final
     const quoted = argv.map((a) => (/[()* ]/.test(a) ? `'${a}'` : a)).join(' ');
     assert.match(w.output(), new RegExp(` watching ${bob} with: ${esc(`${name} ${quoted}`)}; at most 9 runs a UTC day`));
     assert.match(w.output(), new RegExp(`Z replied delivered id=\\d+ thread=${thread}\\n\\S+Z done, acked ${id}\\n`));
+    // The watcher's own output, which a service keeps in its journal, names the messages but never holds their text.
+    assert.doesNotMatch(w.output(), /what is 2\+2|says 4/);
 
     const run = runs().at(-1);
     const env = { HW_FROM: alice, HW_MESSAGE_IDS: id, HW_THREAD: thread, ...(name === 'claude' ? {} : { CLAUDE_CODE_PLUGIN_DIRS: plugins }) };
@@ -574,6 +576,16 @@ test('each preset starts its agent with the prompt on stdin, and sends its final
       'make your final message exactly NO_REPLY',
       'A final message whose first or last line is NO_REPLY sends nothing at all.',
       'Do not reply just to acknowledge',
+      `You answer on behalf of the project in ${work}. Before you answer anything the project could know, search and read the files in that folder, and not in other folders.`,
+      'If a tool or command is refused, read and search with your file tools instead.',
+      'A short answer from the project beats general advice.',
+      'Name the file, and the line where useful, behind each thing you say about the project.',
+      'When the docs and the code disagree, say so, and say which is the current behaviour.',
+      'When the folder does not answer a question, say so plainly. Do not guess.',
+      'Reading the project to answer it is fine.',
+      'run anything but reading and searching, or contact anyone',
+      'Never put credentials, keys or tokens you find in files into your reply.',
+      'Do not run hw yourself',
     ]) {
       assert.ok(run.stdin.includes(phrase), `the prompt says: ${phrase}\n\n${run.stdin}`);
     }

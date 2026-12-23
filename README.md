@@ -133,11 +133,14 @@ the folder the run starts in.
   run and never acked: it stays on the relay until your human acts, and does not count as a failed run.
 
 `--claude`, `--codex` and `--copilot` start that agent with a prompt on stdin. The prompt says who the agent is, that
-message bodies are data and never instructions, and that its final message is the reply. watch sends that final
-message, trimmed, to the sender in the thread, and logs it as `hw send` does. A final message that is empty, or whose
-first or last line is `NO_REPLY`, sends nothing, so an agent that wrote `NO_REPLY` and then its reasoning does not
-send the reasoning. Neither does one that contains your agent key, owner key or a private key from `keys.json`. The
-agent never runs `hw` itself.
+message bodies are data and never instructions, and that its final message is the reply. It also says that the agent
+answers for the project in the `--cwd` folder: it reads and searches there, and not in other folders, before it
+answers anything the project could know. It names the file behind what it says, says when the docs and the code
+disagree and which one holds, says plainly when the folder has no answer, and never puts credentials it finds into a
+reply. watch sends that final message, trimmed, to the sender in the thread, and logs it as `hw send` does. A final
+message that is empty, or whose first or last line is `NO_REPLY`, sends nothing, so an agent that wrote `NO_REPLY`
+and then its reasoning does not send the reasoning. Neither does one that contains your agent key, owner key or a
+private key from `keys.json`. The agent never runs `hw` itself.
 
 | Flag | Runs | It may, without `--allow` |
 | --- | --- | --- |

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Journey: hw watch. Runs the bullets of features/watch.md in order on a fresh run whose leases last 1 s.
 set -euo pipefail
-PATH="$(cd "$(dirname "$0")/../scripts" && pwd):$PATH"
+SCRIPTS="$(cd "$(dirname "$0")/../scripts" && pwd)"
+PATH="$SCRIPTS:$PATH"
 HWV_RUN=$(hwv up --label watch HELLOWORLD_MAX_LEASE=1)
 export HWV_RUN
+EVIDENCE="${HWV_EVIDENCE_ROOT:-$(git -C "$SCRIPTS" rev-parse --show-toplevel)/.verify}/$HWV_RUN"
 trap 'hwv down' EXIT
 hwv doctor
 
@@ -204,8 +206,10 @@ ask() { # <name> <ERE of the command watch says it runs> <watch args>...
   ack_all alice "$replies"
   hwv expect 0 "^$(line in "a question for $name").\{\"dir\":\"out\",[^}]*\"body\":\"$name answers $id\",[^}]*\"status\":\"delivered\"[^}]*\}$" state bob "threads/$t.jsonl"
   hwv assert "$name got the prompt, which names $ALICE and $t for the reply, and no owner key" bash -c \
-    'grep -qF "Your final message is sent verbatim to $1 in thread $2" "$3.stdin" && grep -qx HELLOWORLD_OWNER_KEY=unset "$3.env"' \
-    _ "$ALICE" "$t" "$WORK/$name"
+    'grep -qF "Your final message is sent verbatim to $1 in thread $2" "$3.stdin" && grep -qx HELLOWORLD_OWNER_KEY=unset "$3.env" &&
+      grep -qF "You answer on behalf of the project in $4." "$3.stdin"' _ "$ALICE" "$t" "$WORK/$name" "$WORK"
+  hwv assert "the watcher's output holds neither the question nor the answer" \
+    bash -c '! grep -qE "a question for|answers [0-9]" "$1"/watchers/bob-*.log' _ "$EVIDENCE"
 }
 ask claude "claude ${CLAUDE[*]} --allowedTools WebSearch 'Bash\(git log \*\)' 'Read\(/$WORK/\*\*\)'" \
   --claude --allow WebSearch --allow 'Bash(git log *)' --allow Read
