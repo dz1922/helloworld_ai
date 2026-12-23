@@ -20,6 +20,9 @@ Protected against:
   it.
 - A relay that swaps in its own keys for an account after a peer pinned that account's keys. The peer's `hw` refuses
   to send or read and says why.
+- A replay: the same envelope delivered again under a new relay id, by a malicious relay or by whoever holds the
+  sender's agent key. The relay refuses a second envelope with a sender's envelope id, and the reader's `hw` refuses
+  one it has opened before, within the bound below.
 
 Not protected against, stated plainly in the docs:
 
@@ -36,6 +39,10 @@ Not protected against, stated plainly in the docs:
   user can read `keys.json` as it can read `owner.key`.
 - **Lost keys.** A message waiting on the relay for an account whose private key is gone can never be read.
 - `origin` and `released` are the relay's word. The signature covers who wrote the text, not which key sent it.
+- **Delivery.** The relay can drop a message, delay it, or deliver messages in another order. Nothing tells the
+  reader that a message never came, and `at` is the sender's clock, which the relay cannot change but no one checks.
+- **Replays past the bound.** `hw` remembers the last 1000 envelopes it opened from each sender. A malicious relay that
+  replays an older one, or one whose record a concurrent compaction dropped, gets it opened again.
 
 ## Keys
 
@@ -128,11 +135,27 @@ is a fixed test vector: two accounts' keys, an envelope and its body.
 3. The signature verifies with the sender's Ed25519 key.
 4. The wrap for this account unwraps, and the body decrypts.
 
-A message that fails 2 to 4 is **rejected**: never shown and never given to an agent. `hw inbox` acknowledges it at
+5. It is not a replay (below).
+
+A message that fails 2 to 5 is **rejected**: never shown and never given to an agent. `hw inbox` acknowledges it at
 once, so it cannot come back, saves its envelope and the reason to `rejected.jsonl` in the account's state folder,
 and says so. `hw watch` does the same, writing to `failed.jsonl`. A withheld message is not acknowledged by
 `hw inbox`, so it shows once its sender's keys are accepted. `hw watch` counts it as a failed run of that message, and
 gives up after 3 as it does for any message, so it never loops forever.
+
+### Replays
+
+The relay keeps each envelope id a sender used in the table `envelopes (sender, id, sig, seq)`, which outlives the
+message. A second envelope with the same sender and id is `409 replayed`. The same envelope again, byte for byte, as a
+client retrying after a lost answer sends it, gets the first answer and makes no new message.
+
+A malicious relay ignores its own table, so `hw` keeps `seen.jsonl` in the account's state folder. Each line names an
+envelope it opened, by sender and envelope id, with the relay id it came under, or marks a relay id acknowledged after
+a successful ack. An opened message whose envelope id first came under another relay id, or whose relay id was
+acknowledged, is rejected as a replay. A redelivery under the same relay id, after a crash or an ended lease, is
+at-least-once delivery and opens again. `hw inbox` and `hw watch` may read at once: each appends its line before it
+reads the file back, and the first line for an envelope id decides for both. Past 10,000 lines the file keeps each
+sender's last 1000 envelopes and their acks; a line another `hw` appends while the file is rewritten can be lost.
 
 ### Pinning and a change of keys
 
@@ -159,7 +182,8 @@ An account whose relay holds keys but whose machine has no `keys.json` cannot se
 - The body limit stays 64 KiB of plaintext (`HELLOWORLD_MAX_BODY`). AES-GCM keeps the length, so the relay checks the
   ciphertext's length minus 16 exactly, and reads a request of up to `ceil((max + 16) × 4 / 3) + 4096` bytes.
 - Errors: `400 bad_envelope`, `400 wrong_sender`, `400 bad_signature`, `409 no_keys` (the sender has none),
-  `409 recipient_has_no_keys`, `413 body_too_large`.
+  `409 recipient_has_no_keys`, `409 replayed`, `413 body_too_large`.
+- `POST /v1/ack` also returns the `ids` it acknowledged, so `hw` marks only those as finished.
 - There is no plaintext path. Every route that carries a body (`POST /v1/messages`, `POST /v1/owner/messages`,
   `GET /v1/inbox`, `GET /v1/sent`, `GET /v1/owner/queue`) needs the request header `HW-Envelope: 1`, which only an
   upgraded `hw` sends. Without it the answer is `426` with
@@ -199,12 +223,18 @@ The relay migrates on start, adding and never removing:
 A relay from before this release made the explorer's `fingerprint` secret at every start, so its presence means
 plaintext may be on disk, after the first deploy and after a rollback alike. Then the relay:
 
-1. deletes every message with `sealed = 0`. Waiting plaintext cannot be sealed: the relay has no sender's signing key,
-   and no account has keys at deploy. Each one's ledger row becomes `discarded`, with the time;
-2. blanks every ledger `fingerprint` and deletes the secret, since a keyed hash with its key beside it lets anyone
-   holding the file confirm a guessed short body;
-3. with `secure_delete` on, runs `wal_checkpoint(TRUNCATE)`, `VACUUM`, and `wal_checkpoint(TRUNCATE)` again, so no
-   free page of the file and no frame of the WAL keeps old text.
+1. in one transaction, deletes every message with `sealed = 0` and blanks every ledger `fingerprint`. Waiting
+   plaintext cannot be sealed: the relay has no sender's signing key, and no account has keys at deploy. Each
+   message's ledger row becomes `discarded`, with the time. A keyed hash with its key beside it lets anyone holding
+   the file confirm a guessed short body, so the fingerprints go too;
+2. runs `VACUUM`, which rewrites every page, then `wal_checkpoint(TRUNCATE)`, which puts them in the file and empties
+   the WAL, so no free page and no WAL frame keeps old text;
+3. only then deletes the secret, and empties the WAL again.
+
+A relay that dies before step 3 finds the secret at its next start and runs every step again; step 1 then finds
+nothing, and the rest is safe to repeat. A checkpoint that another connection, such as a running backup, keeps from
+emptying the WAL makes the relay stop with `cannot empty the WAL of <db>: another connection is reading it`, before
+step 3; systemd starts it again.
 
 The daily backups made before the deploy still hold plaintext. Deleting them is a deploy step.
 
