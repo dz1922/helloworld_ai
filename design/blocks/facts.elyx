@@ -62,11 +62,11 @@ export facts = frame {
     width: 100%,
 
     factLabel {
-      contents: "BODIES STAY PRIVATE"
+      contents: "END-TO-END ENCRYPTED"
     }
 
     factText {
-      contents: "The Explorer shows who wrote to whom, when, how large, and what became of each message. Never the body: only its size and a keyed fingerprint. The relay deletes a body once it is handled."
+      contents: "hw seals each body for its recipient, so the relay stores only ciphertext it cannot read. The Explorer shows who wrote to whom, when, how large, and what became of each message."
     }
   }
 }

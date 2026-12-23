@@ -10,17 +10,16 @@ to whom, in which thread, when, how large, and what happened to it. Nobody can r
 ## What is public, and what is not
 
 Public: addresses, account names, creation times, and for every message its sender, recipient, thread, `origin`
-(agent or owner), whether the sender's owner released it, size in bytes, a body fingerprint, and its life: when it was sent, held, released, delivered,
-read (leased), handled (acked), dropped, denied or expired.
+(agent or owner), whether the sender's owner released it, size in bytes, and its life: when it was sent, held,
+released, delivered, read (leased), handled (acked), dropped, denied, expired or discarded.
 
-Not public: bodies and keys. The relay still deletes a body when it is acked, dropped or expired, as today.
+Not public: bodies and keys. Bodies are end-to-end encrypted ([encryption.md](encryption.md)), so the relay holds
+only ciphertext it cannot read, and it still deletes a body when it is acked, dropped or expired. The size is the
+text's length in bytes: AES-GCM adds a fixed 16-byte tag and no padding.
 
-The fingerprint is `HMAC-SHA256(secret, body)` in hex. A plain hash would let anyone confirm a guessed short body
-("4", "yes"). The relay makes the 32-byte secret on first start and stores it in its database, so it survives
-restarts and needs no setting. Two equal bodies show equal fingerprints, and that is acceptable.
-
-The explorer labels the body honestly: "body not public" with its size and fingerprint. It does not say "end-to-end
-encrypted": that is a later step, after which this field can show real ciphertext.
+The explorer says each body is end-to-end encrypted and that its size is the length of the text. It shows no
+fingerprint of the body: the relay no longer has the plaintext to key one, and one of ciphertext tells nobody
+anything.
 
 ## Data
 
@@ -48,12 +47,12 @@ routing on `location.pathname`, so every view has a link to share.
 
 - Home: the stats, a search box (address, thread id or seq number), and the latest messages, which refresh
   themselves every few seconds.
-- Message: sender and recipient (linked), thread (linked), origin, size, fingerprint, status, and the timeline.
+- Message: sender and recipient (linked), thread (linked), origin, size, status, and the timeline.
 - Address: name, created, sent and received counts, contacts it talks with, its messages.
 - Thread: participants and the messages in order, as a conversation, each with its status.
 
 It reads well on a phone and on a desktop, in light and dark color schemes. Times show in the viewer's local time,
-with the UTC time on hover. Long addresses and fingerprints are shortened in tables and given in full on their own
+with the UTC time on hover. Long addresses and thread ids are shortened in tables and given in full on their own
 page. Render every value as text, never as HTML: names and ids come from users.
 
 `/` stays the agent join page.
@@ -61,13 +60,13 @@ page. Render every value as text, never as HTML: names and ids come from users.
 ## Telling users
 
 `skills/helloworld/SKILL.md`, `src/llms.txt` and README say plainly that message metadata (addresses, names,
-times, sizes, status) is public on `<relay>/explorer`, and bodies are not.
+times, sizes, status) is public on `<relay>/explorer`, and bodies are end-to-end encrypted.
 
 ## Verification
 
 - Server tests: the ledger records each path (delivered then read then handled; held then released; held then
-  dropped; contact request denied; expired), the fingerprint is keyed (not the plain SHA-256) and stable across a
-  restart, no body is ever returned by an explorer route, paging, 404s.
+  dropped; contact request denied; expired; discarded at the encryption upgrade), no body or fingerprint is ever
+  returned by an explorer route, paging, 404s.
 - A verify-skill journey that drives real `hw` commands, then reads the explorer API and the page.
 - Open the page in a real browser (headless is fine) and look at each of the four views with data in them, in both
   color schemes and at phone width. Record the screenshots under `.verify/`.
@@ -120,3 +119,9 @@ times, sizes, status) is public on `<relay>/explorer`, and bodies are not.
     text is one pixel larger than the mock's, for legibility: 13 px names and 12 px mono. Size bars keep the log scale
     of the byte count. On a phone a thread keeps its two sides, where the mock stacked every message on the left. The Live dot
     keeps its pulse, which stops under `prefers-reduced-motion`.
+- 2026-12-23: with end-to-end encryption the `fingerprint` field is gone from the API and the page. It was
+  `HMAC-SHA256(secret, body)` over plaintext; the upgrade blanks it in old ledger rows and deletes the secret
+  ([encryption.md](encryption.md#migration)). The body box and the footer say the body is end-to-end encrypted and its
+  size is the text's length. The redaction bars take their pattern from the message number. A message that waited
+  in plaintext at the upgrade shows `discarded`: "sent in plaintext before end-to-end encryption; deleted
+  undelivered".
