@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
+import { generateKeys, newThread, publicKeys, seal } from '../src/envelope.ts';
 
 const root = path.join(import.meta.dirname, '..');
 const run = promisify(execFile);
@@ -31,12 +32,15 @@ async function setup(t: TestContext) {
   const call = async (route: string, key?: string, body?: unknown) => {
     const res = await fetch(url + route, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...(key && { authorization: `Bearer ${key}` }) },
+      headers: { 'content-type': 'application/json', 'hw-envelope': '1', ...(key && { authorization: `Bearer ${key}` }) },
       body: JSON.stringify(body ?? {}),
     });
     return { status: res.status, data: (await res.json()) as any };
   };
-  const account = async (name: string) => (await call('/v1/accounts', undefined, { name, preset: 'trusted' })).data;
+  const account = async (name: string) => {
+    const keys = generateKeys();
+    return { keys, ...(await call('/v1/accounts', undefined, { name, preset: 'trusted', keys: publicKeys(keys) })).data };
+  };
   const a = await account('alice');
   const b = await account('bob');
   await call('/v1/owner/contacts', a.owner_key, { address: b.address });
@@ -44,7 +48,8 @@ async function setup(t: TestContext) {
   let sent = 0;
   const send = async () => {
     const [from, to] = sent % 2 ? [b, a] : [a, b];
-    const { status, data } = await call('/v1/messages', from.agent_key, { to: to.address, body: `message ${sent}` });
+    const envelope = seal({ from: from.address, to: to.address, thread: newThread(), body: `message ${sent}`, sender: from.keys, recipient: publicKeys(to.keys) });
+    const { status, data } = await call('/v1/messages', from.agent_key, { envelope });
     assert.deepEqual([status, data.status], [200, 'delivered']);
     sent++;
   };

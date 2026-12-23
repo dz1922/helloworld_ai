@@ -18,6 +18,7 @@ import {
   type Policy,
   type Preset,
 } from './policy.ts';
+import { bodySize, parseEnvelope, parsePublicKeys, verify, type PublicKeys } from './envelope.ts';
 
 export type Config = {
   port: number;
@@ -76,13 +77,19 @@ CREATE TABLE IF NOT EXISTS sent_daily (
   sender TEXT NOT NULL, recipient TEXT NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL,
   PRIMARY KEY (sender, recipient, day));
 CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS ledger (
+`;
+// The explorer's ledger, by table name so an older ledger can be copied into a new one. `fingerprint` is empty since
+// bodies are sealed; a release from before needs the column.
+const LEDGER = (table: string) => `
+CREATE TABLE IF NOT EXISTS ${table} (
   seq INTEGER PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, thread_id TEXT NOT NULL,
   origin TEXT NOT NULL CHECK (origin IN ('agent', 'owner')), size INTEGER NOT NULL, fingerprint TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN (
-    'request', 'held_in', 'held_out', 'delivered', 'read', 'handled', 'dropped', 'denied', 'expired')),
+    'request', 'held_in', 'held_out', 'delivered', 'read', 'handled', 'dropped', 'denied', 'expired', 'discarded')),
   sent_at TEXT NOT NULL, held_at TEXT, released_at TEXT, delivered_at TEXT, read_at TEXT,
-  handled_at TEXT, dropped_at TEXT, denied_at TEXT, expired_at TEXT);
+  handled_at TEXT, dropped_at TEXT, denied_at TEXT, expired_at TEXT, discarded_at TEXT,
+  released INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1)));`;
+const LEDGER_INDEXES = `
 CREATE INDEX IF NOT EXISTS ledger_sender ON ledger (sender, seq);
 CREATE INDEX IF NOT EXISTS ledger_recipient ON ledger (recipient, seq);
 CREATE INDEX IF NOT EXISTS ledger_thread ON ledger (thread_id, seq);
@@ -92,16 +99,22 @@ CREATE INDEX IF NOT EXISTS ledger_sent ON ledger (sent_at);
 // adds the ones a database lacks, and the rows already there take the default.
 // `released`: the sender's owner let the agent's held_out message out. The agent wrote it, so its origin stays agent.
 // The ledger's `released_at` is a step, stamped by either owner's release.
+// `enc_key`, `sig_key`: the account's public keys, null until registered. `sealed`: the body is an envelope; a row an
+// older relay wrote holds plaintext and gets 0.
 const ADDED = [
   ['messages', 'released', 'INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1))'],
   ['ledger', 'released', 'INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1))'],
+  ['accounts', 'enc_key', 'TEXT'],
+  ['accounts', 'sig_key', 'TEXT'],
+  ['messages', 'sealed', 'INTEGER NOT NULL DEFAULT 0 CHECK (sealed IN (0, 1))'],
 ];
 
 type Status = 'request' | 'held_in' | 'held_out' | 'delivered' | 'leased';
 // The explorer's public record of a message: one ledger row, written in the transaction of each change to the
 // message and never deleted. `seq` is the message id. Its status shows a lease as `read`, and how a deleted message
-// ended; each status stamps its step's time once, at the first time the message reached that step.
-type Ending = 'handled' | 'dropped' | 'denied' | 'expired';
+// ended; each status stamps its step's time once, at the first time the message reached that step. `discarded`: the
+// relay deleted a plaintext message from before end-to-end encryption.
+type Ending = 'handled' | 'dropped' | 'denied' | 'expired' | 'discarded';
 type Shown = Exclude<Status, 'leased'> | 'read' | Ending;
 const STEP: Record<Shown, string> = {
   request: 'held',
@@ -113,9 +126,10 @@ const STEP: Record<Shown, string> = {
   dropped: 'dropped',
   denied: 'denied',
   expired: 'expired',
+  discarded: 'discarded',
 };
 // Every step in the order a message can reach them, each with its `<step>_at` column.
-const STEPS = ['sent', 'held', 'released', 'delivered', 'read', 'handled', 'dropped', 'denied', 'expired'];
+const STEPS = ['sent', 'held', 'released', 'delivered', 'read', 'handled', 'dropped', 'denied', 'expired', 'discarded'];
 // What a sender is told: whether its own owner holds the message, not how the recipient's side handles it.
 const SEEN: Record<Exclude<Status, 'leased'>, string> = {
   delivered: 'delivered',
@@ -125,6 +139,9 @@ const SEEN: Record<Exclude<Status, 'leased'>, string> = {
 };
 // The messages waiting for the owner of the account bound twice, as `?, ?`.
 const QUEUED = "((m.recipient = ? AND m.status IN ('request', 'held_in')) OR (m.sender = ? AND m.status = 'held_out'))";
+// The routes that carry a body. Only a hw that seals and opens envelopes sends `HW-Envelope: 1`; any other client
+// gets 426 with the command that updates it, the one text an old hw prints in full.
+const SEALED_ROUTES = ['POST /v1/messages', 'POST /v1/owner/messages', 'GET /v1/inbox', 'GET /v1/sent', 'GET /v1/owner/queue'];
 
 class HttpError extends Error {
   status: number;
@@ -144,8 +161,6 @@ function segment(encoded: string): string {
 }
 
 const hash = (key: string) => crypto.createHash('sha256').update(key).digest('hex');
-// SQLite stores `released` as 0 or 1, and the API gives a boolean.
-const marked = <T extends { released: number }>(m: T) => ({ ...m, released: m.released === 1 });
 const now = () => new Date().toISOString();
 const today = () => now().slice(0, 10);
 const randomId = (prefix: string, length: number) => {
@@ -198,22 +213,30 @@ const escapeHtml = (text: string) =>
   text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
 // src/cli.ts as plain JavaScript in CommonJS: Node 20 runs an extensionless file without a package.json as CommonJS,
-// and only from 20.19 and 22.12 would it detect ES module syntax instead.
-function cliScript(ts: string): string {
-  const emitWarning = process.emitWarning;
-  process.emitWarning = ((warning: string | Error, ...rest: any[]) => {
-    if (!String(warning).startsWith('stripTypeScriptTypes is an experimental feature')) {
-      emitWarning.call(process, warning, ...rest);
+// and only from 20.19 and 22.12 would it detect ES module syntax instead. The CLI imports node: built-ins and
+// ./envelope.ts, which goes inline in a function of its own, so hw.js stays one file.
+function cliScript(ts: string, envelopeTs: string): string {
+  const strip = (code: string) => {
+    const emitWarning = process.emitWarning;
+    process.emitWarning = ((warning: string | Error, ...rest: any[]) => {
+      if (!String(warning).startsWith('stripTypeScriptTypes is an experimental feature')) {
+        emitWarning.call(process, warning, ...rest);
+      }
+    }) as typeof process.emitWarning;
+    try {
+      return stripTypeScriptTypes(code).replace(/^import (\w+|\{[\w\s,]+\}) from ('node:\w+');$/gm, 'const $1 = require($2);');
+    } finally {
+      process.emitWarning = emitWarning;
     }
-  }) as typeof process.emitWarning;
-  let js: string;
-  try {
-    js = stripTypeScriptTypes(ts);
-  } finally {
-    process.emitWarning = emitWarning;
+  };
+  const envelope = strip(envelopeTs).replace(/^export /gm, '');
+  const js = strip(ts).replace(
+    /^import \{([\w\s,]+)\} from '\.\/envelope\.ts';$/m,
+    (_, names: string) => `const {${names}} = (() => {\n${envelope}\nreturn {${names}};\n})();`,
+  );
+  if (/^\s*(import|export)\b/m.test(js)) {
+    throw new Error('src/cli.ts may only import node: built-ins and ./envelope.ts, and export nothing');
   }
-  js = js.replace(/^import (\w+|\{[\w\s,]+\}) from ('node:\w+');$/gm, 'const $1 = require($2);');
-  if (/^\s*(import|export)\b/m.test(js)) throw new Error('src/cli.ts may only import node: built-ins, and export nothing');
   return js;
 }
 
@@ -235,7 +258,7 @@ export function createRelay(config: Config): http.Server {
   const read = (file: string) => fs.readFileSync(new URL(file, import.meta.url), 'utf8');
   const installSh = read('install.sh');
   const cliTs = read('cli.ts');
-  const hwJs = cliScript(cliTs);
+  const hwJs = cliScript(cliTs, read('envelope.ts'));
   const health = { ok: true, ...releaseOf(cliTs) };
   const skillMd = read('../skills/helloworld/SKILL.md');
   const llmsTxt = read('llms.txt');
@@ -287,17 +310,11 @@ export function createRelay(config: Config): http.Server {
 
   const db = new DatabaseSync(config.db);
   db.exec('PRAGMA journal_mode = WAL;');
+  // A deleted row is zeroed in the file, not only unlinked.
+  db.exec('PRAGMA secure_delete = ON;');
   db.exec(SCHEMA);
+  db.exec(LEDGER('ledger'));
   const q = (sql: string) => db.prepare(sql);
-  for (const [table, column, definition] of ADDED) {
-    const columns = q(`PRAGMA table_info(${table})`).all() as { name: string }[];
-    if (!columns.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-  }
-  // A body's public fingerprint is keyed, so nobody can confirm a guess at a short body by hashing it.
-  q("INSERT OR IGNORE INTO secrets (name, value) VALUES ('fingerprint', ?)").run(crypto.randomBytes(32));
-  const fingerprintKey = (q("SELECT value FROM secrets WHERE name = 'fingerprint'").get() as { value: Uint8Array }).value;
-  const fingerprint = (body: string) => crypto.createHmac('sha256', fingerprintKey).update(body).digest('hex');
-
   const tx = <T>(fn: () => T): T => {
     db.exec('BEGIN');
     try {
@@ -309,6 +326,22 @@ export function createRelay(config: Config): http.Server {
       throw err;
     }
   };
+  // The ledger's status gained `discarded`. SQLite cannot widen a CHECK in place, so an older ledger is copied into a
+  // new one in one transaction.
+  const ledgerSql = q("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ledger'").get() as { sql: string };
+  if (!ledgerSql.sql.includes("'discarded'")) {
+    tx(() => {
+      db.exec(LEDGER('ledger_new'));
+      const columns = (q('PRAGMA table_info(ledger)').all() as { name: string }[]).map((c) => c.name).join(', ');
+      db.exec(`INSERT INTO ledger_new (${columns}) SELECT ${columns} FROM ledger;
+        DROP TABLE ledger; ALTER TABLE ledger_new RENAME TO ledger;`);
+    });
+  }
+  for (const [table, column, definition] of ADDED) {
+    const columns = q(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!columns.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+  db.exec(LEDGER_INDEXES);
 
   // Long-poll waiters per recipient address; each is called once when something is delivered.
   const waiters = new Map<string, Set<() => void>>();
@@ -330,6 +363,20 @@ export function createRelay(config: Config): http.Server {
 
   const exists = (address: unknown) =>
     typeof address === 'string' && q('SELECT 1 FROM accounts WHERE address = ?').get(address) !== undefined;
+  const keysOf = (address: string): PublicKeys | null => {
+    const row = q('SELECT enc_key, sig_key FROM accounts WHERE address = ?').get(address) as any;
+    return row?.enc_key ? { enc: row.enc_key, sig: row.sig_key } : null;
+  };
+  // A stored message as its reader gets it: the envelope in place of the stored text, `released` as a boolean (SQLite
+  // stores 0 or 1), and in `from_keys` the keys the relay holds for the sender, which the reader checks against its pin.
+  const reading = ({ body, ...m }: any) => ({
+    ...m,
+    ...(m.released === undefined ? {} : { released: m.released === 1 }),
+    envelope: JSON.parse(body),
+    ...(m.from === undefined ? {} : { from_keys: keysOf(m.from) }),
+  });
+  const setKeys = (address: string, keys: PublicKeys) =>
+    q('UPDATE accounts SET enc_key = ?, sig_key = ? WHERE address = ?').run(keys.enc, keys.sig, address);
   const policyOf = (address: string): Policy =>
     JSON.parse((q('SELECT policy FROM accounts WHERE address = ?').get(address) as { policy: string }).policy);
   const contactOf = (owner: string, address: string) =>
@@ -390,15 +437,33 @@ export function createRelay(config: Config): http.Server {
     });
     back.forEach(wake);
   };
+
+  // A relay from before end-to-end encryption kept bodies in plaintext and made the explorer's fingerprint secret at
+  // every start, so the secret means plaintext may be in the file: after the first upgrade, and after a rollback.
+  // Its messages are deleted, each ledger row saying discarded, and so are the fingerprints, a keyed hash of each body
+  // with the key beside them. Then the file and its WAL are rewritten, so no free page or WAL frame keeps the text.
+  if (q("SELECT 1 FROM secrets WHERE name = 'fingerprint'").get()) {
+    const discarded = tx(() => {
+      const plain = q('SELECT id FROM messages WHERE sealed = 0').all() as { id: number }[];
+      for (const { id } of plain) remove(id, 'discarded');
+      q("UPDATE ledger SET fingerprint = ''").run();
+      q("DELETE FROM secrets WHERE name = 'fingerprint'").run();
+      return plain.length;
+    });
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    db.exec('VACUUM;');
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    console.log(`helloworld relay: discarded ${discarded} plaintext messages from before end-to-end encryption, and rewrote ${config.db}`);
+  }
   // Leases every delivered message of `address` for `seconds` and returns them, oldest first.
   const lease = (address: string, seconds: number) =>
     tx(() => {
       const messages = q(
         `UPDATE messages SET status = 'leased', expires_at = ? WHERE recipient = ? AND status = 'delivered'
          RETURNING id, sender AS "from", thread_id, origin, released, body, created_at`,
-      ).all(new Date(Date.now() + seconds * 1000).toISOString(), address) as { id: number; released: number }[];
+      ).all(new Date(Date.now() + seconds * 1000).toISOString(), address) as { id: number }[];
       for (const { id } of messages) track(id, 'read');
-      return messages.map(marked).sort((x, y) => x.id - y.id);
+      return messages.map(reading).sort((x, y) => x.id - y.id);
     });
 
   // The message leaves its sender. The recipient's policy places it or refuses it; a stranger recipient becomes the
@@ -422,23 +487,26 @@ export function createRelay(config: Config): http.Server {
     return status;
   }
 
+  // The relay reads only the envelope's addresses and thread, and checks its signature with the sender's key.
   function send(from: string, origin: Origin, input: any) {
-    const { to, body, thread_id } = input ?? {};
-    if (typeof body !== 'string' || body.length === 0) throw new HttpError(400, 'body_required');
-    if (Buffer.byteLength(body) > config.maxBody) throw new HttpError(413, 'body_too_large');
+    const envelope = parseEnvelope(input?.envelope);
+    if (!envelope) throw new HttpError(400, 'bad_envelope');
+    if (envelope.from !== from) throw new HttpError(400, 'wrong_sender');
+    const { to, thread: threadId } = envelope;
     if (to === from) throw new HttpError(400, 'cannot_send_to_self');
     if (!exists(to)) throw new HttpError(404, 'unknown_address');
+    const senderKeys = keysOf(from);
+    if (!senderKeys) throw new HttpError(409, 'no_keys');
+    if (!keysOf(to)) throw new HttpError(409, 'recipient_has_no_keys');
+    if (!verify(envelope, senderKeys.sig)) throw new HttpError(400, 'bad_signature');
+    const size = bodySize(envelope);
+    if (size === 0) throw new HttpError(400, 'body_required');
+    if (size > config.maxBody) throw new HttpError(413, 'body_too_large');
 
-    let threadId: string;
-    if (thread_id === undefined || thread_id === null) {
-      threadId = randomId('t_', 12);
-      q('INSERT INTO threads (id, a, b) VALUES (?, ?, ?)').run(threadId, from, to);
-    } else {
-      const thread = q('SELECT a, b FROM threads WHERE id = ?').get(String(thread_id)) as any;
-      const members = thread && [thread.a, thread.b].sort().join() === [from, to].sort().join();
-      if (!members) throw new HttpError(404, 'unknown_thread');
-      threadId = String(thread_id);
-    }
+    // The sender makes the id of a new thread, since its signature covers it.
+    const thread = q('SELECT a, b FROM threads WHERE id = ?').get(threadId) as any;
+    if (!thread) q('INSERT INTO threads (id, a, b) VALUES (?, ?, ?)').run(threadId, from, to);
+    else if ([thread.a, thread.b].sort().join() !== [from, to].sort().join()) throw new HttpError(404, 'unknown_thread');
 
     const f = facts(from, to, origin);
     const verdict = outbound(policyOf(from), contactOf(from, to), f);
@@ -447,16 +515,16 @@ export function createRelay(config: Config): http.Server {
     const sentAt = now();
     const id = Number(
       q(
-        `INSERT INTO messages (sender, recipient, thread_id, body, origin, status, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(from, to, threadId, body, origin, status, expiry(status), sentAt).lastInsertRowid,
+        `INSERT INTO messages (sender, recipient, thread_id, body, sealed, origin, status, expires_at, created_at)
+         VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+      ).run(from, to, threadId, JSON.stringify(envelope), origin, status, expiry(status), sentAt).lastInsertRowid,
     );
     q(
       `INSERT INTO ledger (seq, sender, recipient, thread_id, origin, size, fingerprint, status, sent_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(id, from, to, threadId, origin, Buffer.byteLength(body), fingerprint(body), status, sentAt);
+       VALUES (?, ?, ?, ?, ?, ?, '', ?, ?)`,
+    ).run(id, from, to, threadId, origin, size, status, sentAt);
     track(id, status);
-    return { id, thread_id: threadId, to: to as string, status };
+    return { id, thread_id: threadId, to, status };
   }
 
   // An owner releases one message from their queue.
@@ -514,7 +582,6 @@ export function createRelay(config: Config): http.Server {
     origin: m.origin,
     released: m.released === 1,
     size: m.size,
-    fingerprint: m.fingerprint,
     status: m.status,
     sent_at: m.sent_at,
   });
@@ -607,6 +674,12 @@ export function createRelay(config: Config): http.Server {
     if (method === 'GET' && path === '/health') return health;
     expire();
     if (method === 'GET' && path.startsWith('/v1/explorer/')) return explore(path, url);
+    // The directory of public keys. A reader checks what it returns against the fingerprint it pinned.
+    if (method === 'GET' && path.startsWith('/v1/keys/')) {
+      const address = segment(path.slice('/v1/keys/'.length));
+      if (!exists(address)) throw new HttpError(404, 'unknown_address');
+      return { address, keys: keysOf(address) };
+    }
 
     if (method === 'POST' && path === '/v1/accounts') {
       const input = await readJson(req, 4096);
@@ -614,6 +687,8 @@ export function createRelay(config: Config): http.Server {
       if (name !== undefined && (typeof name !== 'string' || name.length > 64)) throw new HttpError(400, 'bad_name');
       const policy = parsePolicy({ preset });
       if (!policy) throw new HttpError(400, 'bad_preset');
+      const keys = input?.keys === undefined ? null : parsePublicKeys(input.keys);
+      if (keys === undefined) throw new HttpError(400, 'bad_keys');
       if (!allowCreation(clientIp(req, config.trustProxy))) throw new HttpError(429, 'rate_limited');
       const agentKey = 'hwk_' + crypto.randomBytes(24).toString('base64url');
       const ownerKey = 'hwo_' + crypto.randomBytes(24).toString('base64url');
@@ -630,6 +705,7 @@ export function createRelay(config: Config): http.Server {
         const key = q('INSERT INTO keys (key_hash, address, role) VALUES (?, ?, ?)');
         key.run(hash(agentKey), address, 'agent');
         key.run(hash(ownerKey), address, 'owner');
+        if (keys) setKeys(address, keys);
       });
       res.statusCode = 201;
       return { address, agent_key: agentKey, owner_key: ownerKey };
@@ -650,13 +726,29 @@ export function createRelay(config: Config): http.Server {
       return address as string;
     };
 
-    if (method === 'GET' && path === '/v1/me') return { address: me, name: account.name };
+    if (method === 'GET' && path === '/v1/me') return { address: me, name: account.name, role: account.role, keys: keysOf(me) };
     const ownerRoute = path.startsWith('/v1/owner/');
     if (ownerRoute && account.role !== 'owner') throw new HttpError(403, 'owner_only');
     if (!ownerRoute && account.role !== 'agent') throw new HttpError(403, 'agent_only');
+    if (SEALED_ROUTES.includes(`${method} ${path}`) && req.headers['hw-envelope'] !== '1') {
+      throw new HttpError(426, `upgrade_required: messages are end-to-end encrypted now; update hw with: curl -fsSL ${base(req)}/install.sh | sh`);
+    }
+
+    // The agent key registers keys only where there are none, as an upgraded hw does for an account made before
+    // encryption. Replacing them is a rotation, which needs the owner key.
+    if (method === 'PUT' && (path === '/v1/keys' || path === '/v1/owner/keys')) {
+      const keys = parsePublicKeys(await readJson(req, 4096));
+      if (!keys) throw new HttpError(400, 'bad_keys');
+      const current = keysOf(me);
+      const same = current?.enc === keys.enc && current?.sig === keys.sig;
+      if (current && !same && account.role !== 'owner') throw new HttpError(409, 'keys_registered');
+      setKeys(me, keys);
+      return { address: me, keys, replaced: Boolean(current && !same) };
+    }
 
     if (method === 'POST' && (path === '/v1/messages' || path === '/v1/owner/messages')) {
-      const input = await readJson(req, config.maxBody * 8 + 4096);
+      // An envelope is base64url of the text and its 16-byte tag, plus a header.
+      const input = await readJson(req, Math.ceil(((config.maxBody + 16) * 4) / 3) + 4096);
       const sent = tx(() => send(me, account.role, input));
       if (sent.status === 'delivered') wake(sent.to);
       return { id: sent.id, thread_id: sent.thread_id, status: SEEN[sent.status] };
@@ -704,7 +796,7 @@ export function createRelay(config: Config): http.Server {
     if (method === 'GET' && path === '/v1/contacts') {
       const policy = policyOf(me);
       const rows = q('SELECT address, inbound, outbound, daily FROM contacts WHERE owner = ? ORDER BY address').all(me) as any[];
-      return { contacts: rows.map((c) => ({ address: c.address, ...rule(policy, c) })) };
+      return { contacts: rows.map((c) => ({ address: c.address, ...rule(policy, c), keys: keysOf(c.address) })) };
     }
 
     if (method === 'GET' && path === '/v1/sent') {
@@ -713,15 +805,15 @@ export function createRelay(config: Config): http.Server {
         `SELECT id, recipient AS "to", thread_id, body, created_at, expires_at FROM messages
          WHERE sender = ? AND status = 'held_out' ORDER BY id`,
       ).all(me);
-      return { messages };
+      return { messages: messages.map(reading) };
     }
 
     if (method === 'GET' && path === '/v1/owner/queue') {
       const queue = q(
         `SELECT m.id, m.status, m.sender AS "from", a.name, m.recipient AS "to", m.thread_id, m.origin, m.released, m.body,
          m.created_at, m.expires_at FROM messages m JOIN accounts a ON a.address = m.sender WHERE ${QUEUED} ORDER BY m.id`,
-      ).all(me, me) as { released: number }[];
-      return { queue: queue.map(marked) };
+      ).all(me, me);
+      return { queue: queue.map(reading) };
     }
 
     if (method === 'POST' && path === '/v1/owner/release') {

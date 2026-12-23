@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createRelay, configFromEnv, type Config } from '../src/server.ts';
+import { generateKeys, newThread, open, parseEnvelope, publicKeys, seal, type Keys } from '../src/envelope.ts';
 
 type Relay = Awaited<ReturnType<typeof start>>;
 
@@ -25,33 +26,50 @@ async function start(overrides: Partial<Config> = {}) {
   await new Promise<void>((resolve) => server.listen(0, host, resolve));
   const { port } = server.address() as { port: number };
   const url = `http://${host}:${port}`;
+  // As an upgraded hw calls: with `HW-Envelope: 1`.
   const call = async (method: string, route: string, key?: string, body?: unknown, extra: Record<string, string> = {}) => {
-    const headers: Record<string, string> = { 'content-type': 'application/json', ...extra };
+    const headers: Record<string, string> = { 'content-type': 'application/json', 'hw-envelope': '1', ...extra };
     if (key) headers.authorization = `Bearer ${key}`;
     const res = await fetch(url + route, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: res.status, data: (await res.json()) as any };
   };
+  // Keys of every account, by address, as the relay's directory would give them.
+  const directory = new Map<string, Keys>();
   const account = async (name?: string, preset?: string) => {
-    const { status, data } = await call('POST', '/v1/accounts', undefined, { name, preset });
+    const keys = generateKeys();
+    const { status, data } = await call('POST', '/v1/accounts', undefined, { name, preset, keys: publicKeys(keys) });
     assert.equal(status, 201);
+    const address = data.address as string;
+    directory.set(address, keys);
     const key: string = data.agent_key;
     const ownerKey: string = data.owner_key;
     const agent = (method: string, route: string, body?: unknown) => call(method, route, key, body);
     const owner = (method: string, route: string, body?: unknown) => call(method, route, ownerKey, body);
+    // An envelope as hw seals it: to an unknown address, for keys that are not registered, it still seals for some.
+    const envelope = (to: string, body: string, thread = newThread()) =>
+      seal({ from: address, to, thread, body, sender: keys, recipient: publicKeys(directory.get(to) ?? generateKeys()) });
+    // What a reader of this account sees: each envelope opened with its own keys and its sender's.
+    const opened = (m: any) => {
+      const { envelope: e, from_keys, ...rest } = m;
+      const sender = parseEnvelope(e)!.from;
+      return { ...rest, body: open(e, { address, keys }, publicKeys(directory.get(sender)!).sig) };
+    };
     return {
-      address: data.address as string,
+      address,
       key,
       ownerKey,
-      send: (to: string, body: string, thread_id?: string) => agent('POST', '/v1/messages', { to, body, thread_id }),
+      keys,
+      envelope,
+      send: (to: string, body: string, thread_id?: string) => agent('POST', '/v1/messages', { envelope: envelope(to, body, thread_id) }),
       inbox: async (wait = 0, lease = 300) =>
-        (await agent('GET', `/v1/inbox?wait=${wait}&lease=${lease}`)).data.messages as any[],
+        ((await agent('GET', `/v1/inbox?wait=${wait}&lease=${lease}`)).data.messages as any[]).map(opened),
       ack: (ids: number[]) => agent('POST', '/v1/ack', { ids }),
-      sent: async () => (await agent('GET', '/v1/sent?status=pending_owner')).data.messages as any[],
+      sent: async () => ((await agent('GET', '/v1/sent?status=pending_owner')).data.messages as any[]).map(opened),
       policy: async () => (await agent('GET', '/v1/policy')).data,
-      contacts: async () => (await agent('GET', '/v1/contacts')).data.contacts as any[],
+      contacts: async () => ((await agent('GET', '/v1/contacts')).data.contacts as any[]).map(({ keys, ...c }) => c),
       owner: {
-        send: (to: string, body: string) => owner('POST', '/v1/owner/messages', { to, body }),
-        queue: async () => (await owner('GET', '/v1/owner/queue')).data.queue as any[],
+        send: (to: string, body: string) => owner('POST', '/v1/owner/messages', { envelope: envelope(to, body) }),
+        queue: async () => ((await owner('GET', '/v1/owner/queue')).data.queue as any[]).map(opened),
         release: (id: number) => owner('POST', '/v1/owner/release', { id }),
         drop: (id: number) => owner('POST', '/v1/owner/drop', { id }),
         allow: (address: string, rule: object = {}) => owner('POST', '/v1/owner/contacts', { address, ...rule }),
@@ -61,7 +79,7 @@ async function start(overrides: Partial<Config> = {}) {
       },
     };
   };
-  return { url, call, account, close: () => new Promise((resolve) => server.close(resolve)) };
+  return { url, call, account, directory, close: () => new Promise((resolve) => server.close(resolve)) };
 }
 
 // Two accounts on one preset whose owners have added each other as contacts.
@@ -86,8 +104,9 @@ test('health, account creation with a preset, and /v1/me', async (t) => {
   assert.match(a.key, /^hwk_/);
   assert.match(a.ownerKey, /^hwo_/);
   assert.notEqual(a.key.slice(4), a.ownerKey.slice(4));
-  assert.deepEqual((await relay.call('GET', '/v1/me', a.key)).data, { address: a.address, name: 'alice' });
-  assert.deepEqual((await relay.call('GET', '/v1/me', a.ownerKey)).data, { address: a.address, name: 'alice' });
+  const keys = publicKeys(a.keys);
+  assert.deepEqual((await relay.call('GET', '/v1/me', a.key)).data, { address: a.address, name: 'alice', role: 'agent', keys });
+  assert.deepEqual((await relay.call('GET', '/v1/me', a.ownerKey)).data, { address: a.address, name: 'alice', role: 'owner', keys });
   assert.deepEqual(await a.policy(), {
     preset: 'cautious',
     contacts: { inbound: 'allow', outbound: 'allow', daily: 20 },
@@ -164,7 +183,7 @@ test('the relay stamps origin from the key that sent, not from the request body'
   const relay = await start();
   t.after(relay.close);
   const { a, b } = await pair(relay);
-  await relay.call('POST', '/v1/messages', a.key, { to: b.address, body: 'from the agent', origin: 'owner' });
+  await relay.call('POST', '/v1/messages', a.key, { envelope: a.envelope(b.address, 'from the agent'), origin: 'owner' });
   assert.equal((await a.owner.send(b.address, 'from the owner')).data.status, 'delivered');
   assert.deepEqual(
     (await b.inbox()).map((m) => [m.from, m.origin, m.released, m.body]),
@@ -264,14 +283,15 @@ test('a database from before the released mark gets its columns on start, and it
   const again = await start({ db });
   t.after(again.close);
   const inbox = (await again.call('GET', '/v1/inbox', b.key)).data.messages;
+  const text = (m: any) => open(m.envelope, { address: b.address, keys: b.keys }, a.keys.sig.public);
   assert.deepEqual(
-    inbox.map((m: any) => [m.id, m.origin, m.released, m.body]),
+    inbox.map((m: any) => [m.id, m.origin, m.released, text(m)]),
     [[old.data.id, 'agent', false, 'sent before the upgrade']],
   );
   const row = await explore(again, `/messages/${old.data.id}`);
   assert.deepEqual([row.origin, row.released, row.status], ['agent', false, 'read']);
   await again.call('POST', '/v1/owner/contacts', a.ownerKey, { address: b.address, outbound: 'ask' });
-  const held = (await again.call('POST', '/v1/messages', a.key, { to: b.address, body: 'after' })).data;
+  const held = (await again.call('POST', '/v1/messages', a.key, { envelope: a.envelope(b.address, 'after') })).data;
   assert.equal((await again.call('POST', '/v1/owner/release', a.ownerKey, { id: held.id })).data.status, 'delivered');
   assert.equal((await explore(again, `/messages/${held.id}`)).released, true);
 });
@@ -830,7 +850,7 @@ test('the ledger follows a message that is delivered, read, read again after its
     [m.seq, m.from, m.to, m.thread_id, m.origin, m.size],
     [sent.data.id, { address: a.address, name: 'alice' }, { address: b.address, name: 'bob' }, sent.data.thread_id, 'agent', 4],
   );
-  assert.match(m.fingerprint, /^[0-9a-f]{64}$/);
+  assert.equal(m.fingerprint, undefined, 'a fingerprint of ciphertext would tell nobody anything');
   assert.deepEqual(await life(relay, sent.data.id), ['delivered', 'sent delivered']);
   const [read] = await b.inbox(0, 1);
   assert.deepEqual(await life(relay, sent.data.id), ['read', 'sent delivered read']);
@@ -911,36 +931,31 @@ test('the ledger records a hold that expired', async (t) => {
   assert.deepEqual(await a.sent(), []);
 });
 
-test('the body fingerprint is keyed per relay and stays the same across a restart', async (t) => {
+test('the relay keeps only ciphertext: the database, its WAL and a backup never hold a body', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const db = path.join(dir, 'relay.db');
-  const fingerprintOf = async (relay: Relay, from: any, to: any, body: string) =>
-    (await explore(relay, `/messages/${(await from.send(to.address, body)).data.id}`)).fingerprint;
-
-  const first = await start({ db });
-  let a, b, before, no;
-  try {
-    ({ a, b } = await pair(first));
-    before = await fingerprintOf(first, a, b, 'yes');
-    no = await fingerprintOf(first, a, b, 'no');
-  } finally {
-    await first.close();
+  const relay = await start({ db });
+  const { a, b } = await pair(relay, 'cautious');
+  const secrets = ['plaintext-delivered-and-acked', 'plaintext-still-waiting', 'plaintext-held-for-the-owner'];
+  const acked = await a.send(b.address, secrets[0]);
+  await b.inbox();
+  await b.ack([acked.data.id]);
+  await a.send(b.address, secrets[1]);
+  await a.owner.allow(b.address, { outbound: 'ask' });
+  await a.send(b.address, secrets[2]);
+  assert.deepEqual((await b.inbox()).map((m) => m.body), [secrets[1]], 'the relay carried them');
+  const backups = path.join(dir, 'backups');
+  fs.mkdirSync(backups);
+  const { execFileSync } = await import('node:child_process');
+  execFileSync(process.execPath, [path.join(import.meta.dirname, '../deploy/backup.ts'), db, backups]);
+  const files = [db, `${db}-wal`, ...fs.readdirSync(backups).map((f) => path.join(backups, f))];
+  assert.equal(files.length, 3);
+  for (const file of files) {
+    const bytes = fs.readFileSync(file);
+    for (const secret of secrets) assert.equal(bytes.indexOf(secret), -1, `${path.basename(file)} holds ${secret}`);
   }
-  assert.notEqual(before, crypto.createHash('sha256').update('yes').digest('hex'));
-  assert.notEqual(before, no);
-
-  const again = await start({ db });
-  t.after(again.close);
-  const restarted = (await explore(again, '/messages')).messages;
-  assert.equal(restarted.length, 2, 'the ledger outlives a restart');
-  const keyA = { ...a, send: (to: string, body: string) => again.call('POST', '/v1/messages', a.key, { to, body }) };
-  assert.equal(await fingerprintOf(again, keyA, b, 'yes'), before);
-
-  const other = await start();
-  t.after(other.close);
-  const pairs = await pair(other);
-  assert.notEqual(await fingerprintOf(other, pairs.a, pairs.b, 'yes'), before);
+  await relay.close();
 });
 
 test('no explorer route returns a body or a key', async (t) => {
@@ -949,7 +964,8 @@ test('no explorer route returns a body or a key', async (t) => {
   const { a, b } = await pair(relay, 'cautious');
   await a.owner.allow(b.address, { outbound: 'ask' });
   const bodies = ['secret-held-draft', 'secret-delivered', 'secret-handled'];
-  const held = await a.send(b.address, bodies[0]);
+  const envelope = a.envelope(b.address, bodies[0]);
+  const held = await relay.call('POST', '/v1/messages', a.key, { envelope });
   await a.owner.allow(b.address, { outbound: 'allow' });
   const thread = (await a.send(b.address, bodies[1])).data.thread_id;
   const handled = await a.send(b.address, bodies[2], thread);
@@ -970,7 +986,7 @@ test('no explorer route returns a body or a key', async (t) => {
     const res = await fetch(relay.url + route);
     assert.equal(res.status, 200, route);
     const text = await res.text();
-    for (const secret of [...bodies, a.key, a.ownerKey, b.key, b.ownerKey]) {
+    for (const secret of [...bodies, envelope.ct.slice(0, 40), envelope.sig, a.key, a.ownerKey, b.key, b.ownerKey]) {
       assert.ok(!text.includes(secret), `${route} leaks ${secret.slice(0, 8)}`);
     }
   }
@@ -1042,4 +1058,96 @@ test('explorer refusals: unknown things are 404, bad paging is 400, and only GET
   expect(await relay.call('POST', '/v1/explorer/stats'), 401, 'unauthorized');
   expect(await relay.call('POST', '/v1/explorer/stats', a.key), 404, 'not_found');
   assert.deepEqual(await explore(relay, '/stats'), { accounts: 2, messages: 1, threads: 1, messages_24h: 1 });
+});
+
+const UPGRADE = /^upgrade_required: messages are end-to-end encrypted now; update hw with: curl -fsSL http:\/\/127\.0\.0\.1:\d+\/install\.sh \| sh$/;
+
+test('an old hw that sends or reads plaintext gets 426 and the command that updates it; there is no plaintext path', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const { a, b } = await pair(relay);
+  const old = { 'hw-envelope': '' };
+  for (const [method, route, key, body] of [
+    ['POST', '/v1/messages', a.key, { to: b.address, body: 'plain' }],
+    ['POST', '/v1/owner/messages', a.ownerKey, { to: b.address, body: 'plain' }],
+    ['GET', '/v1/inbox', b.key],
+    ['GET', '/v1/sent', a.key],
+    ['GET', '/v1/owner/queue', a.ownerKey],
+  ] as const) {
+    const res = await relay.call(method, route, key, body, old);
+    assert.equal(res.status, 426, route);
+    assert.match(res.data.error, UPGRADE, route);
+  }
+  // The routes without a body still serve an old hw's owner.
+  assert.equal((await relay.call('POST', '/v1/owner/contacts', a.ownerKey, { address: b.address }, old)).status, 200);
+  // With the header, a body that is not an envelope is refused, whatever it looks like.
+  for (const input of [{ to: b.address, body: 'plain' }, { envelope: 'plain' }, { envelope: { ...a.envelope(b.address, 'x'), v: 2 } }]) {
+    expect(await relay.call('POST', '/v1/messages', a.key, input), 400, 'bad_envelope');
+  }
+  assert.deepEqual(await b.inbox(), []);
+});
+
+test("the relay checks an envelope's sender, signature, keys, size and thread before it stores it", async (t) => {
+  const relay = await start({ maxBody: 10 });
+  t.after(relay.close);
+  const { a, b } = await pair(relay);
+  const c = await relay.account('carol', 'trusted');
+  const post = (envelope: unknown, key = a.key) => relay.call('POST', '/v1/messages', key, { envelope });
+  expect(await post(b.envelope(a.address, 'in her name')), 400, 'wrong_sender');
+  // Signed with another account's key, in alice's name.
+  const forged = seal({ from: a.address, to: b.address, thread: newThread(), body: 'forged', sender: c.keys, recipient: publicKeys(b.keys) });
+  expect(await post(forged), 400, 'bad_signature');
+  const e = a.envelope(b.address, 'ok');
+  expect(await post({ ...e, ct: Buffer.from(e.ct, 'base64url').reverse().toString('base64url') }), 400, 'bad_signature');
+  expect(await post(a.envelope(b.address, '')), 400, 'body_required');
+  assert.equal((await post(a.envelope(b.address, '0123456789'))).status, 200, '10 bytes of text is the limit');
+  expect(await post(a.envelope(b.address, '01234567890')), 413, 'body_too_large');
+  expect(await post(a.envelope(a.address, 'me')), 400, 'cannot_send_to_self');
+  expect(await post(a.envelope('hw_nobody00', 'x')), 404, 'unknown_address');
+  const thread = (await a.send(c.address, 'ours')).data.thread_id;
+  expect(await post(a.envelope(b.address, 'theirs', thread)), 404, 'unknown_thread');
+  // A thread the sender names that does not exist yet is the new thread's id.
+  const fresh = newThread();
+  assert.equal((await post(a.envelope(b.address, 'new', fresh))).data.thread_id, fresh);
+
+  // An account without keys can neither send nor be written to.
+  const bare = (await relay.call('POST', '/v1/accounts', undefined, { name: 'bare' })).data;
+  expect(await post(a.envelope(bare.address, 'hi')), 409, 'recipient_has_no_keys');
+  const fromBare = seal({ from: bare.address, to: a.address, thread: newThread(), body: 'hi', sender: generateKeys(), recipient: publicKeys(a.keys) });
+  expect(await post(fromBare, bare.agent_key), 409, 'no_keys');
+});
+
+test('key authority: the agent key registers keys only where there are none, and only the owner key replaces them', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const bare = (await relay.call('POST', '/v1/accounts', undefined, { name: 'old' })).data;
+  assert.deepEqual((await relay.call('GET', `/v1/keys/${bare.address}`)).data, { address: bare.address, keys: null });
+  const first = publicKeys(generateKeys());
+  const second = publicKeys(generateKeys());
+  const put = (key: string, route: string, keys: unknown) => relay.call('PUT', route, key, keys);
+  expect(await put(bare.agent_key, '/v1/keys', { enc: first.enc }), 400, 'bad_keys');
+  assert.deepEqual((await put(bare.agent_key, '/v1/keys', first)).data, { address: bare.address, keys: first, replaced: false });
+  assert.equal((await put(bare.agent_key, '/v1/keys', first)).status, 200, 'the same keys again change nothing');
+  expect(await put(bare.agent_key, '/v1/keys', second), 409, 'keys_registered');
+  expect(await put(bare.agent_key, '/v1/owner/keys', second), 403, 'owner_only');
+  expect(await put(bare.owner_key, '/v1/keys', second), 403, 'agent_only');
+  assert.deepEqual((await relay.call('GET', `/v1/keys/${bare.address}`)).data.keys, first);
+  assert.deepEqual((await put(bare.owner_key, '/v1/owner/keys', second)).data, { address: bare.address, keys: second, replaced: true });
+  assert.deepEqual((await relay.call('GET', '/v1/me', bare.agent_key)).data, { address: bare.address, name: 'old', role: 'agent', keys: second });
+  assert.equal((await relay.call('GET', '/v1/me', bare.owner_key)).data.role, 'owner');
+  expect(await relay.call('GET', '/v1/keys/hw_nobody00'), 404, 'unknown_address');
+  expect(await relay.call('POST', '/v1/accounts', undefined, { keys: { enc: first.sig, sig: 'x' } }), 400, 'bad_keys');
+});
+
+test("reads carry each sender's keys as the relay holds them, so a reader can check its pin", async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const { a, b } = await pair(relay);
+  await a.send(b.address, 'hi');
+  const [m] = (await relay.call('GET', '/v1/inbox', b.key)).data.messages;
+  assert.deepEqual(m.from_keys, publicKeys(a.keys));
+  assert.deepEqual(parseEnvelope(m.envelope)?.from, a.address);
+  assert.equal(m.body, undefined);
+  const [contact] = (await relay.call('GET', '/v1/contacts', b.key)).data.contacts;
+  assert.deepEqual(contact.keys, publicKeys(a.keys));
 });
