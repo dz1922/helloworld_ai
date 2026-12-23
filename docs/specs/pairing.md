@@ -32,6 +32,9 @@ The address-based path stays: send to a stranger, then each owner releases or al
 
 `<relay>/i/<code>/<fingerprint>`:
 
+- `<relay>` is `http` or `https` and a host as the relay checks a `Host` header: a name or a bracketed IP address, and
+  a port. `hw` refuses any other link, so a host never brings shell syntax into a command `hw` prints, and every
+  command it prints quotes the link.
 - `code` is 16 random bytes in base64url, 22 characters. The relay stores only its SHA-256, so neither the database
   nor a backup can rebuild a link.
 - `fingerprint` is the inviter's key fingerprint in full, 43 characters ([encryption.md](encryption.md#keys)). The
@@ -52,6 +55,10 @@ The address-based path stays: send to a stranger, then each owner releases or al
 
 `status` is `open`, `accepted`, `revoked` or `expired`. `id` (`inv_` and 8 characters) names an invite for listing and
 revoking, and cannot accept it.
+
+An account has at most 20 open invites. Making another is `409` with `too_many_invites: 20 invites are open; see them
+with hw invite list, and take one back with hw invite revoke <id>`. An invite that ended, accepted, revoked or
+expired, stays in the list for 30 days and is then deleted; the relay sweeps them at most once an hour.
 
 Accepting, in one transaction:
 

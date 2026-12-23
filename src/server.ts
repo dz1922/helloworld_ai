@@ -458,7 +458,17 @@ export function createRelay(config: Config): http.Server {
     q('DELETE FROM messages WHERE id = ?').run(id);
     track(id, ending);
   };
+  // An account has at most OPEN_INVITES open at once. An invite that ended, accepted, revoked or expired, stays in
+  // hw invite list for INVITE_DAYS_KEPT days, and is then deleted, by a sweep that runs at most once an hour.
+  const OPEN_INVITES = 20;
+  const INVITE_DAYS_KEPT = 30;
+  let invitesSwept = 0;
   const expire = () => {
+    if (Date.now() - invitesSwept >= 3_600_000) {
+      invitesSwept = Date.now();
+      const before = new Date(Date.now() - INVITE_DAYS_KEPT * 86_400_000).toISOString();
+      q('DELETE FROM invites WHERE coalesce(accepted_at, revoked_at, expires_at) <= ?').run(before);
+    }
     const back = tx(() => {
       const held = q("SELECT id FROM messages WHERE status IN ('request', 'held_in', 'held_out') AND expires_at <= ?");
       for (const { id } of held.all(now()) as { id: number }[]) remove(id, 'expired');
@@ -946,6 +956,13 @@ export function createRelay(config: Config): http.Server {
     if (method === 'POST' && path === '/v1/owner/invites') {
       const { days = 7 } = (await readJson(req, 4096)) ?? {};
       if (!Number.isInteger(days) || days < 1 || days > 30) throw new HttpError(400, 'bad_days');
+      const open = q('SELECT count(*) AS n FROM invites WHERE inviter = ? AND accepted_by IS NULL AND revoked_at IS NULL AND expires_at > ?');
+      if ((open.get(me, now()) as { n: number }).n >= OPEN_INVITES) {
+        throw new HttpError(
+          409,
+          `too_many_invites: ${OPEN_INVITES} invites are open; see them with hw invite list, and take one back with hw invite revoke <id>`,
+        );
+      }
       const code = crypto.randomBytes(16).toString('base64url');
       const id = randomId('inv_', 8);
       const expires = new Date(Date.now() + days * 86_400_000).toISOString();

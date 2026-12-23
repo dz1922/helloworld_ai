@@ -1242,6 +1242,43 @@ test('an invite pairs two accounts once: both become contacts on their own rules
   }
 });
 
+test('an account has at most 20 open invites, and an invite that ended is deleted 30 days later', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const db = path.join(dir, 'relay.db');
+  let relay = await start({ db });
+  t.after(() => relay.close());
+  const a = await relay.account('alice');
+  const b = await relay.account('bob');
+  const made = [];
+  for (let i = 0; i < 20; i++) made.push(await invite(a, relay));
+  const full = 'too_many_invites: 20 invites are open; see them with hw invite list, and take one back with hw invite revoke <id>';
+  expect(await relay.call('POST', '/v1/owner/invites', a.ownerKey, {}), 409, full);
+  assert.equal((await relay.call('POST', '/v1/owner/invites', b.ownerKey, {})).status, 201, "another account's limit is its own");
+  await relay.call('DELETE', `/v1/owner/invites/${made[0].id}`, a.ownerKey);
+  assert.equal((await relay.call('POST', '/v1/owner/invites', a.ownerKey, {})).status, 201, 'a revoked invite is not open');
+  const raw = new DatabaseSync(db);
+  raw.prepare('UPDATE invites SET expires_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), made[1].id);
+  raw.close();
+  assert.equal((await relay.call('POST', '/v1/owner/invites', a.ownerKey, {})).status, 201, 'nor is an expired one');
+  expect(await relay.call('POST', '/v1/owner/invites', a.ownerKey, {}), 409, full);
+
+  // Ended 31 days ago, by acceptance, revocation or expiry, it goes; 29 days ago, or open, it stays.
+  const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+  const db2 = new DatabaseSync(db);
+  db2.prepare('UPDATE invites SET accepted_by = ?, accepted_at = ? WHERE id = ?').run(b.address, ago(31), made[2].id);
+  db2.prepare('UPDATE invites SET revoked_at = ? WHERE id = ?').run(ago(31), made[3].id);
+  db2.prepare('UPDATE invites SET expires_at = ? WHERE id = ?').run(ago(31), made[4].id);
+  db2.prepare('UPDATE invites SET expires_at = ? WHERE id = ?').run(ago(29), made[5].id);
+  db2.close();
+  relay.close();
+  relay = await start({ db }); // the sweep runs at the first request, then once an hour
+  const left = (await invites(a, relay)).map((i) => i.id);
+  assert.deepEqual([made[2], made[3], made[4]].filter((m) => left.includes(m.id)), []);
+  for (const kept of [made[0], made[1], made[5], made[6]]) assert.ok(left.includes(kept.id), kept.id);
+  assert.equal(left.length, 22 - 3);
+});
+
 test('invite refusals: unknown, revoked, expired, a block either way, keys that changed, bad days, and guessing', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
