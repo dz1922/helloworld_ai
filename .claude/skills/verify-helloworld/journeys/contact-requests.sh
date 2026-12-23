@@ -38,7 +38,7 @@ hwv expect 0 '"name": "mal\\u001b\[2Klory\\nfake"' owner bob -- queue --json
 hwv note "allow-delivers: the owner's allow moves the held message into the inbox"
 hwv expect 0 "^allowed $ALICE; 1 message moved to the inbox$" owner bob -- allow "$ALICE"
 hwv expect 0 "from $ALICE .*\| hello bob, this is alice" cli bob -- inbox
-hwv expect 0 "^$ALICE inbound=allow outbound=allow daily=20$" cli bob -- contacts
+hwv expect 0 "^$ALICE inbound=allow outbound=allow daily=20 keys=[0-9a-f]{4}(-[0-9a-f]{4}){3} \(pinned\)$" cli bob -- contacts
 
 hwv note "allow-direct: once accepted, bob's cautious agent writes to alice directly"
 hwv expect 0 '^delivered id=[0-9]+ thread=t_[a-z0-9]{12}$' cli bob -- send "$ALICE" "hi alice, bob here"

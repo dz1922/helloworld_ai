@@ -27,7 +27,7 @@ hwv assert "node --no-experimental-detect-module runs the installed hw" node --n
 
 hwv note "install-init: the installed hw creates an account"
 ALICE=$(hwv expect 0 '^hw_[a-z0-9]{8}.owner key saved' cli alice --installed --no-server-env -- init --name alice --server "$URL")
-hwv expect 0 "^$ALICE \(alice\)$" cli alice --installed -- whoami
+hwv expect 0 "^$ALICE \(alice\).keys [0-9a-f]{4}(-[0-9a-f]{4}){3}$" cli alice --installed -- whoami
 hwv expect 0 '^\{"n":1\}$' db "SELECT count(*) AS n FROM accounts"
 
 hwv note "install-update: rerunning replaces a broken hw in place, and with an account, names whoami as the next step"

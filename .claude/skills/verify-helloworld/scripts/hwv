@@ -20,24 +20,35 @@ usage() {
   cat <<'EOF'
 usage: hwv <command>
 
-  up [--label <name>] [--release] [HELLOWORLD_VAR=value ...]
+  up [--label <name>] [--release | --rev <commit>] [HELLOWORLD_VAR=value ...]
                                                   start a run; prints its id on stdout. --release serves a
-                                                  `git archive` of the working tree, stamped as a release is
+                                                  `git archive` of the working tree, stamped as a release is;
+                                                  --rev serves that commit's archive, an older relay to upgrade
+  upgrade                                         stop the run's server and start this checkout's src/server.ts on
+                                                  the same port, DB and settings, as a deploy does
   doctor                                          read-only: is this run's server ours, current, healthy, isolated?
   restart                                         stop this run's server and start it again on the same port, DB
                                                   and settings, as a relay restart does
   install <agent> [--no-skill]                    run `curl -fsSL <url>/install.sh | sh` as <agent>, with HOME,
                                                   HW_INSTALL_DIR and XDG_CONFIG_HOME (the one `hwv cli` gives
                                                   <agent>) in the run's temp folder; record it
-  cli <agent> [--no-server-env] [--installed] -- <args>
+  cli <agent> [--no-server-env] [--installed | --rev] -- <args>
                                                   run `hw <args>` as <agent>; record it. --installed runs the hw
-                                                  that `hwv install <agent>` put in place, not src/cli.ts
-  owner <agent> [--env] -- <args>                 run `hw owner <args>` as <agent>'s human, with the owner
+                                                  that `hwv install <agent>` put in place, not src/cli.ts; --rev
+                                                  runs the src/cli.ts of the commit `up --rev` served, an old hw
+  owner <agent> [--env] [--rev] -- <args>         run `hw owner <args>` as <agent>'s human, with the owner
                                                   key from owner.key (--owner-key-file, or HELLOWORLD_OWNER_KEY)
   http [-H 'Name: value']... <agent|owner:agent|-> <METHOD> <route> [json]
                                                   call the HTTP API with <agent>'s agent or owner key (- = none),
                                                   adding each -H header
   db "<sql>"                                      read-only query on the run's database; record it
+  seal <agent> <address> <text> [--id <uuid>]     print {"envelope": ...}: <text> sealed and signed with <agent>'s
+                                                  keys.json for <address>, in a new thread, for a raw POST with
+                                                  `http -H 'HW-Envelope: 1'`. --id re-signs it under that id
+  backup                                          run deploy/backup.ts on the run's database into the run's temp
+                                                  backups folder; print the backup's path
+  rawgrep <text>                                  search the raw bytes of the run's database, its -wal and -shm,
+                                                  and every backup, for <text>; exit 0 when no file holds it
   script <name> < body                            write body as an executable sh script in the run; print its path
   watch <agent> [--env] -- <watch args>           start `hw watch <args>` as <agent> in the background, with a `hw`
                                                   on its PATH that runs this checkout, then the run's scripts; exit 0
@@ -53,7 +64,8 @@ usage: hwv <command>
   addr <agent>                                    print <agent>'s address (restores $ALICE in a new shell)
   url                                             print the run's server URL
   note "<text>"                                   start a labelled step in the transcript
-  expect <exit> <regex> <hwv command...>          run install/cli/owner/http/db/config/restart, check exit code
+  expect <exit> <regex> <hwv command...>          run install/cli/owner/http/db/config/restart/upgrade/backup/
+                                                  rawgrep, check exit code
                                                   and output; record it
   assert "<what it proves>" <command...>          run any command, PASS when it exits 0; record it
   verdict                                         print PASS/FAIL counts; exit 1 on any FAIL or no checks
@@ -162,12 +174,13 @@ launch() { # <run dir> <state dir> <port> [HELLOWORLD_VAR=value]...
 }
 
 cmd_up() {
-  local label=manual overrides=() arg release=0
+  local label=manual overrides=() arg release=0 rev=''
   while [ $# -gt 0 ]; do
     arg=$1
     case $arg in
       --label) label=${2:?--label needs a name}; shift 2; continue ;;
       --release) release=1 ;;
+      --rev) rev=${2:?--rev needs a commit}; shift 2; continue ;;
       HELLOWORLD_PORT=* | HELLOWORLD_HOST=* | HELLOWORLD_DB=* | HELLOWORLD_SERVER=*)
         die "up: ${arg%%=*} is fixed by hwv so the run stays isolated" ;;
       HELLOWORLD_*=*) overrides+=("$arg") ;;
@@ -176,6 +189,8 @@ cmd_up() {
     shift
   done
   [[ $label =~ ^[a-z0-9-]+$ ]] || die "up: --label is [a-z0-9-]+"
+  [ $release = 1 ] && [ -n "$rev" ] && die "up: --release and --rev are each a release; pick one"
+  [ -z "$rev" ] || git -C "$REPO" rev-parse --verify --quiet "$rev^{commit}" > /dev/null || die "up: no commit $rev"
   check_node
 
   local id state run
@@ -196,9 +211,18 @@ cmd_up() {
     SERVER_TS=$state/release/src/server.ts
     release_line=$(git -C "$REPO" log -1 --format='%h (%cs)' "$commit")
   fi
+  local rev_cli=''
+  if [ -n "$rev" ]; then
+    # An older release, relay and hw both, as a deploy found them: `hwv upgrade` then starts this checkout on its DB.
+    mkdir -p "$state/release"
+    git -C "$REPO" archive "$rev" src skills | tar -x -C "$state/release"
+    SERVER_TS=$state/release/src/server.ts
+    rev_cli=$state/release/src/cli.ts
+    release_line=$(git -C "$REPO" log -1 --format='%h (%cs)' "$rev")
+  fi
   {
     printf '%s=%q\n' RUN_ID "$id" STATE "$state" DB "$state/relay.db" STARTED_AT "$(date -u +%FT%TZ)" \
-      SERVER_TS "$SERVER_TS" RELEASE "$release_line" \
+      SERVER_TS "$SERVER_TS" RELEASE "$release_line" REV_CLI "$rev_cli" \
       REV "$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet HEAD -- src || echo +dirty)" \
       SERVER_SHA "$(fingerprint "$SERVER_TS")" REAL_CONFIG_PRINT "$(fingerprint "$REAL_CONFIG")" \
       REAL_SKILL_PRINT "$(fingerprint "$REAL_SKILL")" REAL_HW_PRINT "$(fingerprint "$REAL_HW")" \
@@ -264,8 +288,8 @@ cmd_doctor() {
   health=$(api - GET /health 2>/dev/null | grep -xE '\{"ok":true,"release":(null|"[^"]*"),"released_at":(null|"[^"]*")\}') \
     && ok "GET $URL/health -> $health" || no "GET $URL/health failed"
 
-  if [ -f "$DB" ] && [ "$(query "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('accounts','keys','contacts','threads','messages','daily','sent_daily','secrets','ledger')" 2>/dev/null)" = '{"n":9}' ]; then
-    ok "database $DB has its 9 tables"
+  if [ -f "$DB" ] && [ "$(query "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('accounts','keys','contacts','threads','messages','daily','sent_daily','secrets','ledger','envelopes')" 2>/dev/null)" = '{"n":10}' ]; then
+    ok "database $DB has its 10 tables"
   else
     no "database $DB is missing or has no schema"
   fi
@@ -312,6 +336,86 @@ cmd_restart() {
   echo "restarted: pid $old stopped, pid $pid listens on $URL"
 }
 
+cmd_upgrade() {
+  [ $# = 0 ] || die "upgrade: takes no arguments"
+  load
+  [ -z "${STOPPED_AT:-}" ] || die "upgrade: run $RUN_ID is down"
+  [ -n "${PID:-}" ] && is_ours "$PID" || die "upgrade: pid ${PID:-?} is not this run's server; left it alone"
+  local old=$PID from=$SERVER_TS pid='' url='' overrides _
+  kill -TERM "$old"
+  for _ in $(seq 50); do kill -0 "$old" 2> /dev/null || break; sleep 0.1; done
+  ! kill -0 "$old" 2> /dev/null || die "upgrade: pid $old did not stop within 5 s"
+  SERVER_TS=$REPO/src/server.ts
+  printf '%s=%q\n' SERVER_TS "$SERVER_TS" SERVER_SHA "$(fingerprint "$SERVER_TS")" RELEASE '' >> "$RUN/run.env"
+  read -ra overrides <<< "${OVERRIDES:-}"
+  local from_line=$(($(wc -l < "$RUN/server.log") + 1))
+  read -r pid url < <(launch "$RUN" "$STATE" "$PORT" ${overrides[@]+"${overrides[@]}"}) || true
+  [ -n "$pid" ] && printf '%s=%q\n' PID "$pid" >> "$RUN/run.env"
+  [ "$url" = "$URL" ] || { sed 's/^/  | /' "$RUN/server.log" >&2; die "upgrade: the server did not listen on $URL again; log: $RUN/server.log"; }
+  # What the new relay said as it started, such as the plaintext it discarded.
+  local said
+  said=$(tail -n +"$from_line" "$RUN/server.log" | grep -v '^helloworld relay listening' || true)
+  record "" "[$(stamp) relay] upgraded: pid $old ($from) stopped, pid $pid ($SERVER_TS) listens on $URL" \
+    ${said:+"$(sed 's/^/  | /' <<< "$said")"}
+  echo "upgraded: pid $old stopped, pid $pid runs $SERVER_TS on $URL"
+  [ -z "$said" ] || echo "$said"
+}
+
+cmd_seal() {
+  [ $# -ge 3 ] || die "seal: usage: hwv seal <agent> <address> <text> [--id <uuid>]"
+  local agent=$1 to=$2 text=$3 id=''
+  shift 3
+  if [ "${1:-}" = --id ]; then id=${2:?--id needs a uuid}; shift 2; fi
+  [ $# = 0 ] || die "seal: unexpected argument '$1'"
+  valid_agent "$agent"
+  load
+  local keys=$STATE/agents/$agent/helloworld/keys.json
+  [ -f "$keys" ] || die "seal: $agent has no keys.json in run $RUN_ID"
+  # The checkout's own envelope code, as hw uses it; the private keys stay in this node process.
+  node --input-type=module -e '
+import fs from "node:fs";
+import crypto from "node:crypto";
+const [module, file, url, to, text, id] = process.argv.slice(1);
+const { seal, canonical, parseKeys, parsePublicKeys, newThread } = await import(module);
+const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+const sender = parseKeys(saved);
+const { keys } = await (await fetch(`${url}/v1/keys/${encodeURIComponent(to)}`)).json();
+let envelope = seal({ from: saved.address, to, thread: newThread(), body: text, sender, recipient: parsePublicKeys(keys) });
+if (id) {
+  const { sig, ...unsigned } = { ...envelope, id };
+  const key = crypto.createPrivateKey({ key: { kty: "OKP", crv: "Ed25519", x: sender.sig.public, d: sender.sig.private }, format: "jwk" });
+  envelope = { ...unsigned, sig: crypto.sign(null, Buffer.from(canonical(unsigned)), key).toString("base64url") };
+}
+console.log(JSON.stringify({ envelope }));' "$REPO/src/envelope.ts" "$keys" "$URL" "$to" "$text" "$id"
+}
+
+cmd_backup() {
+  [ $# = 0 ] || die "backup: takes no arguments"
+  load
+  mkdir -p "$STATE/backups"
+  local out code=0
+  out=$(node "$REPO/deploy/backup.ts" "$DB" "$STATE/backups" 2>&1) || code=$?
+  record "" "[$(stamp) operator] \$ node deploy/backup.ts $DB $STATE/backups" "$(sed 's/^/  | /' <<< "$out")" "exit: $code"
+  [ "$code" = 0 ] || { echo "$out" >&2; return 1; }
+  ls -1t "$STATE/backups"/helloworld-*.db | head -1
+}
+
+cmd_rawgrep() {
+  [ $# = 1 ] && [ -n "$1" ] || die "rawgrep: usage: hwv rawgrep <text>"
+  load
+  local file found=0 out='' n
+  for file in "$DB" "$DB-wal" "$DB-shm" "$STATE"/backups/*.db; do
+    [ -f "$file" ] || continue
+    n=$(grep -caF -- "$1" "$file" || true)
+    out+="$file: $(stat -c %s "$file") bytes, $([ "$n" = 0 ] && echo 'does not hold it' || echo "HOLDS IT")"$'\n'
+    [ "$n" = 0 ] || found=1
+  done
+  record "" "[$(stamp) operator] search the raw database files and backups for: $1" "$(sed 's/^/  | /' <<< "${out%$'\n'}")"
+  printf '%s' "$out"
+  [ $found = 0 ] && echo "no file holds it" || echo "a file holds it"
+  return $found
+}
+
 cmd_install() {
   [ $# -ge 1 ] || die "install: usage: hwv install <agent> [--no-skill]"
   local agent=$1 skill=1
@@ -337,7 +441,7 @@ cmd_install() {
 }
 
 cmd_cli() {
-  [ $# -ge 1 ] || die "cli: usage: hwv cli <agent> [--no-server-env] [--installed] -- <hw args>"
+  [ $# -ge 1 ] || die "cli: usage: hwv cli <agent> [--no-server-env] [--installed | --rev] -- <hw args>"
   local agent=$1 server_env=1 bin=$CLI_TS
   shift
   valid_agent "$agent"
@@ -346,6 +450,7 @@ cmd_cli() {
     case ${1:-} in
       --no-server-env) server_env=0 ;;
       --installed) bin=$STATE/agents/$agent/bin/hw; [ -x "$bin" ] || die "cli: $agent has no installed hw; run hwv install $agent" ;;
+      --rev) bin=${REV_CLI:-}; [ -n "$bin" ] || die "cli: --rev needs a run from hwv up --rev <commit>" ;;
       *) die "cli: put -- before the hw arguments" ;;
     esac
     shift
@@ -358,20 +463,28 @@ cmd_cli() {
 }
 
 cmd_owner() {
-  [ $# -ge 1 ] || die "owner: usage: hwv owner <agent> [--env] -- <owner args>"
-  local agent=$1 via=file
+  [ $# -ge 1 ] || die "owner: usage: hwv owner <agent> [--env] [--rev] -- <owner args>"
+  local agent=$1 via=file rev=0 bin
   shift
-  if [ "${1:-}" = --env ]; then via=env; shift; fi
-  [ "${1:-}" = -- ] || die "owner: put -- before the owner arguments"
+  while [ "${1:-}" != -- ]; do
+    case ${1:-} in
+      --env) via=env ;;
+      --rev) rev=1 ;;
+      *) die "owner: put -- before the owner arguments" ;;
+    esac
+    shift
+  done
   shift
   valid_agent "$agent"
   load
+  bin=$CLI_TS
+  if [ $rev = 1 ]; then bin=${REV_CLI:-}; [ -n "$bin" ] || die "owner: --rev needs a run from hwv up --rev <commit>"; fi
   local keyfile=$STATE/agents/$agent/helloworld/owner.key
   [ -f "$keyfile" ] || die "owner: $agent has no owner.key in run $RUN_ID"
   if [ $via = env ]; then
-    run_cli "$CLI_TS" "$agent" 1 "$keyfile" owner "$@"
+    run_cli "$bin" "$agent" 1 "$keyfile" owner "$@"
   else
-    run_cli "$CLI_TS" "$agent" 1 '' owner "$@" --owner-key-file "$keyfile"
+    run_cli "$bin" "$agent" 1 '' owner "$@" --owner-key-file "$keyfile"
   fi
 }
 
@@ -467,6 +580,14 @@ const c = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
 console.log(`fields ${Object.keys(c).sort().join(",")}\nserver ${c.server}\naddress ${c.address}\nkey ${String(c.key).slice(0, 4)}... (${String(c.key).length} chars, redacted)`);' "$file" 2>/dev/null || echo 'unparsable config')
   else
     out="path $file"$'\n'"no config file"
+  fi
+  local keys=$STATE/agents/$1/helloworld/keys.json
+  if [ -f "$keys" ]; then
+    out+=$'\n'"keys.json mode $(stat -c %a "$keys") $(node -e '
+const k = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+console.log(`fields ${Object.keys(k).sort().join(",")} (private keys redacted)`);' "$keys" 2>/dev/null || echo 'unparsable')"
+  else
+    out+=$'\n'"no keys.json"
   fi
   if [ -f "$owner" ]; then
     out+=$'\n'"owner.key mode $(stat -c %a "$owner") $(node -e '
@@ -648,11 +769,11 @@ cmd_note() {
 }
 
 cmd_expect() {
-  [ $# -ge 3 ] || die "expect: usage: hwv expect <exit> <regex> <install|cli|owner|http|db|config|watch|watchlog|stop|state|restart ...>"
+  [ $# -ge 3 ] || die "expect: usage: hwv expect <exit> <regex> <install|cli|owner|http|db|config|watch|watchlog|stop|state|restart|upgrade|backup|rawgrep ...>"
   local want=$1 re=$2
   shift 2
-  case $1 in install | cli | owner | http | db | config | watch | watchlog | stop | state | restart) ;;
-    *) die "expect: wraps install, cli, owner, http, db, config, watch, watchlog, stop, state or restart, got '$1'" ;; esac
+  case $1 in install | cli | owner | http | db | config | watch | watchlog | stop | state | restart | upgrade | backup | rawgrep) ;;
+    *) die "expect: wraps install, cli, owner, http, db, config, watch, watchlog, stop, state, restart, upgrade, backup or rawgrep, got '$1'" ;; esac
   load
   local out err code=0 text verdict=PASS
   out=$(mktemp "$STATE/out.XXXXXX"); err=$(mktemp "$STATE/err.XXXXXX")
@@ -775,8 +896,8 @@ cmd_journey() {
 command=$1
 shift
 case $command in
-  up | doctor | restart | install | cli | owner | http | db | config | addr | url | note | expect | assert | verdict | down | \
-    journey | script | watch | watchlog | stop | state) "cmd_$command" "$@" ;;
+  up | doctor | restart | upgrade | install | cli | owner | http | db | config | addr | url | note | expect | assert | verdict | \
+    down | journey | script | watch | watchlog | stop | state | seal | backup | rawgrep) "cmd_$command" "$@" ;;
   help | -h | --help) usage ;;
   *) usage >&2; exit 2 ;;
 esac

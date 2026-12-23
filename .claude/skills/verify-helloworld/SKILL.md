@@ -21,6 +21,7 @@ To check a change, start with `hwv journey all`. It runs every feature's journey
 hwv up                     # prints the run id on stdout, and the URL, pid and folders on stderr
 hwv up --label limits HELLOWORLD_DAILY_CAP=4 HELLOWORLD_HOLD_DAYS=0.00005   # settings are read once, at start
 hwv up --release           # serves a `git archive` of the working tree, stamped as a release is
+hwv up --rev 013faca       # serves that commit's relay; `cli --rev` and `owner --rev` run its hw
 ```
 
 `up` starts `node src/server.ts` detached, with `HELLOWORLD_PORT=0` so the OS picks a free port, `HELLOWORLD_HOST=127.0.0.1`, and `HELLOWORLD_DB` in a new temp folder. It waits for `helloworld relay listening on http://127.0.0.1:<port>`, then for `GET /health`. The server creates its schema before it listens, so a ready server is usable. There is no seed data. Agents start uninitialized.
@@ -29,6 +30,7 @@ hwv up --release           # serves a `git archive` of the working tree, stamped
 
 - Commands act on `$HWV_RUN` (a run id or a path) when it is set, else on the latest run. With more than one live run in this checkout, prefix every command with `HWV_RUN=<id>`.
 - The server runs the code it had at `up`. After editing `src/server.ts`, run `hwv down` then `hwv up`, or `hwv doctor` fails. CLI calls always run the current `src/cli.ts`.
+- `hwv up --rev <commit>` serves an older release from its `git archive`, and `hwv cli <name> --rev` and `hwv owner <name> --rev` run that commit's `src/cli.ts`. `hwv upgrade` then stops it and starts this checkout's `src/server.ts` on the same port, DB and settings, as a deploy does, and prints what the new relay logged as it started. `hwv doctor` checks this checkout's tables, so run it after the upgrade.
 - `hwv restart` stops the run's relay with SIGTERM and starts it again on the same port, DB and settings, as a relay restart looks to a client. It refuses when the run is down or `src/server.ts` changed since `up`, and prints `restarted: pid <old> stopped, pid <new> listens on <url>`.
 
 ## Doctor
@@ -40,7 +42,7 @@ Run `hwv doctor` first, and again whenever anything looks off. It is read-only, 
 - That `server.ts` is unchanged since `up`.
 - The pid holds the run's port.
 - `/health` answers `{"ok":true,"release":…,"released_at":…}`: `null` for a checkout, the stamps for `--release`.
-- The DB has its 9 tables.
+- The DB has its 10 tables.
 - Every agent's config points at this run's URL.
 - The real `~/.config/helloworld/config.json` is unchanged.
 - The real `~/.claude/skills/helloworld/SKILL.md` and `~/.local/bin/hw` are unchanged.
@@ -61,7 +63,11 @@ hwv http owner:bob PUT /v1/owner/policy '{"preset":"manual"}'   # HTTP with bob'
 hwv http bob GET /v1/policy                           # HTTP with bob's agent key; use - for no key
 hwv http -H 'CF-Connecting-IP: 203.0.113.1' - POST /v1/accounts '{}'   # add request headers, as a proxy would
 hwv db "SELECT sender, status FROM messages"          # read-only view of the run's DB
-hwv config alice                                      # config.json and owner.key: path, mode, fields, keys redacted
+hwv config alice                                      # config.json, keys.json and owner.key: path, mode, fields, keys redacted
+hwv seal alice "$BOB" "hi"                            # {"envelope": ...} sealed with alice's keys.json, for a raw POST
+hwv http -H 'HW-Envelope: 1' alice POST /v1/messages "$(hwv seal alice "$BOB" "hi")"
+hwv backup                                            # node deploy/backup.ts on the run's DB; prints the backup's path
+hwv rawgrep "a secret"                                # exit 0 when no DB, -wal, -shm or backup file holds the bytes
 BOB=$(hwv addr bob)                                   # restore an address in a new shell call
 REPLY=$(hwv script reply.sh < reply-body.sh)          # an executable sh script in the run; prints its path
 hwv watch bob --env -- --run "$REPLY" --timeout 5      # start `hw watch` as bob in the background
@@ -69,6 +75,7 @@ hwv watchlog bob --until 'done, acked'                # wait until bob's watch o
 hwv state bob budget.json                             # a file of bob's state folder, such as threads/<thread>.jsonl
 hwv stop bob                                          # Ctrl-C bob's watcher; `stop bob INT INT`, `TERM` or `KILL` too
 hwv restart                                           # stop the relay and start it again on the same port and DB
+hwv upgrade                                           # after `up --rev`: start this checkout's relay on that DB
 hwv note "allow-delivers: owner allow moves the request"   # label the checks that follow
 hwv expect 1 '^hw: 403 awaiting_approval$' cli alice -- send "$BOB" "again"
 hwv assert "the waiter is still blocked" kill -0 "$waiter"
@@ -80,9 +87,10 @@ hwv verdict                                           # counts; exit 1 on any FA
 - `hwv owner <name>` is that agent's human. It reads the owner key from the agent's `owner.key` and passes it as `--owner-key-file`, or as `HELLOWORLD_OWNER_KEY` with `--env`. `hwv cli` removes `HELLOWORLD_OWNER_KEY` from the environment, so an agent never inherits the owner key from your shell.
 - `hwv watch <agent>` starts `hw watch` detached, with the agent's config and state folders, and a `hw` first on its `PATH` that runs this checkout's CLI, so a `--run` script can call `hw`. The run's scripts come next on that `PATH`, so a script named `claude`, `codex` or `copilot` stands in for that agent. Never start a preset without one: the real agent calls a model. `--env` also gives the watcher `HELLOWORLD_OWNER_KEY`, to prove the run never sees it. It exits 0 once the watcher prints `watching`, or with the watcher's own exit code, such as 1 when the lock refuses it. The output goes to `.verify/<run-id>/watchers/<agent>-<n>.log`.
 - `hwv watchlog` and `hwv stop` act on the agent's latest watcher that started. `stop` exits with the watcher's exit code. `hwv down` sends SIGTERM to every watcher still going.
-- `init` prints the address on stdout and the owner-key notice on stderr. Match both with `'^hw_[a-z0-9]{8}.owner key saved'`.
+- `init` prints the address on stdout, and on stderr the owner-key notice and then the `keys.json` notice. Match the start with `'^hw_[a-z0-9]{8}.owner key saved'`.
+- Every body route needs `HW-Envelope: 1`, which `hw` sends. A raw `hwv http` call to one gets `426` without `-H 'HW-Envelope: 1'`, and its body must be `{"envelope": ...}` from `hwv seal`.
 - Never verify with a bare `hw` or `node src/cli.ts`. Either one reads the real `~/.config/helloworld` and any `HELLOWORLD_SERVER` in your shell.
-- `hwv expect <exit> '<regex>' <install|cli|owner|http|db|config|watch|watchlog|stop|state|restart ...>` passes when the exit code matches and the POSIX ERE regex matches stdout plus stderr as one string. It passes stdout through, so `$(...)` captures what the command printed.
+- `hwv expect <exit> '<regex>' <install|cli|owner|http|db|config|watch|watchlog|stop|state|restart|upgrade|backup|rawgrep ...>` passes when the exit code matches and the POSIX ERE regex matches stdout plus stderr as one string. It passes stdout through, so `$(...)` captures what the command printed.
 - `cli`, `owner` and `http` exit 0 on success and 1 on a refusal. hwv's own usage errors exit 2.
 - The recipes, with exact commands and expected output, are in [features/README.md](features/README.md) and one file per feature.
 

@@ -39,7 +39,7 @@ hwv note "contact-rule: per-contact overrides, and their validation"
 hwv expect 1 '^hw: --daily takes a whole number$' owner alice -- allow "$BOB" --daily x
 hwv expect 1 '^hw: 400 bad_contact$' owner alice -- allow "$BOB" --inbound maybe
 hwv expect 0 "^allowed $BOB$" owner alice -- allow "$BOB" --outbound deny
-hwv expect 0 "^$BOB inbound=allow outbound=deny daily=20$" cli alice -- contacts
+hwv expect 0 "^$BOB inbound=allow outbound=deny daily=20 keys=[0-9a-f]{4}(-[0-9a-f]{4}){3} \((pinned|not pinned yet)\)$" cli alice -- contacts
 
 hwv note "outbound-deny: the agent cannot write to a contact its owner denied, and nothing is stored"
 hwv expect 1 '^hw: 403 outbound_denied$' cli alice -- send "$BOB" "hi"
@@ -47,13 +47,14 @@ hwv expect 0 '^\{"n":0\}$' db "SELECT count(*) AS n FROM messages WHERE sender =
 
 hwv note "owner-send: the owner's message skips its own side's ask and arrives as origin owner"
 hwv expect 0 "^allowed $BOB$" owner alice -- allow "$BOB" --outbound ask
-hwv expect 0 "^$BOB inbound=allow outbound=ask daily=20$" cli alice -- contacts
+hwv expect 0 "^$BOB inbound=allow outbound=ask daily=20 keys=[0-9a-f]{4}(-[0-9a-f]{4}){3} \((pinned|not pinned yet)\)$" cli alice -- contacts
 hwv expect 0 '^delivered id=[0-9]+ thread=t_[a-z0-9]{12}$' owner alice -- send "$BOB" "from alice's human"
 ID=$(hwv expect 0 '"origin": "owner",.*"released": false,.*"body": "from alice'"'"'s human"' cli bob -- inbox --json | first_id)
 hwv expect 0 '^acked 1$' cli bob -- ack "$ID"
 
 hwv note "origin-stamp: an origin field in the agent's request is ignored"
-hwv expect 0 '^HTTP 200.\{"id":[0-9]+,"thread_id":"t_[a-z0-9]{12}","status":"delivered"\}$' http bob POST /v1/messages "{\"to\":\"$ALICE\",\"body\":\"from bob's agent\",\"origin\":\"owner\"}"
+SEALED=$(hwv seal bob "$ALICE" "from bob's agent" | node -p 'JSON.stringify({ ...JSON.parse(require("node:fs").readFileSync(0, "utf8")), origin: "owner" })')
+hwv expect 0 '^HTTP 200.\{"id":[0-9]+,"thread_id":"t_[a-z0-9]{12}","status":"delivered"\}$' http -H 'HW-Envelope: 1' bob POST /v1/messages "$SEALED"
 hwv expect 0 '"origin": "agent",.*"body": "from bob'"'"'s agent"' cli alice -- inbox --json
 
 hwv note "daily-limit: past the recipient's daily number the message waits for the recipient's owner, past the sender's for the sender's"

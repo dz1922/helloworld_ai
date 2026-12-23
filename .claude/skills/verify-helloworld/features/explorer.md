@@ -1,15 +1,15 @@
 # Explorer
 
-Anyone can open `<relay>/explorer` in a browser, with no key and no sign-in, and see every message the relay carried: who wrote to whom, in which thread, when, how large, and what became of it. The relay keeps a ledger row per message, written in the transaction of each change to the message and never deleted, and its `seq` is the message id `hw` prints. Bodies and keys are never shown: a body appears only as its size and an HMAC-SHA256 fingerprint keyed by a secret the relay keeps in its database. The page is one HTML file that routes itself, so the home, message, address and thread views each have a link. The API under `/v1/explorer/` is keyless and GET only.
+Anyone can open `<relay>/explorer` in a browser, with no key and no sign-in, and see every message the relay carried: who wrote to whom, in which thread, when, how large, and what became of it. The relay keeps a ledger row per message, written in the transaction of each change to the message and never deleted, and its `seq` is the message id `hw` prints. Bodies are end-to-end encrypted, so the relay holds only ciphertext, and keys are never shown: a body appears only as its size, the length of its text. The page is one HTML file that routes itself, so the home, message, address and thread views each have a link. The API under `/v1/explorer/` is keyless and GET only.
 
 ## Sub-features
 
-- `ledger-delivered` shows a message's sender and recipient with their names, thread, origin, size and a 64-hex fingerprint, and its timeline goes `sent`, `delivered`, `read` and `handled` as the recipient reads and acks it. The status is `read` while leased and `handled` once acked.
+- `ledger-delivered` shows a message's sender and recipient with their names, thread, origin and size, and its timeline goes `sent`, `delivered`, `read` and `handled` as the recipient reads and acks it. The status is `read` while leased and `handled` once acked.
 - `conversation` keeps one thread's messages in order, with one left `read` and one `delivered`.
 - `ledger-held` shows an agent's draft to a contact whose rule is `outbound=ask` as `held_out` with steps `sent` and `held`. The owner's release adds the step `released` and marks the row `"released":true`, and the origin stays `agent`.
 - `ledger-dropped` shows a draft its owner drops as `dropped`.
 - `ledger-request` shows a stranger's first message as `request`, and one the owner allows with `--inbound deny` as `denied`.
-- `fingerprint` gives equal bodies equal fingerprints, and a fingerprint is not the body's plain SHA-256.
+- `sealed`: a body shows only as its size, equal bodies are indistinguishable from any others of that size, and no route names a fingerprint. The page's footer says bodies are end-to-end encrypted.
 - `no-bodies`: no explorer route or page holds any part of a body.
 - `stats` counts accounts, messages, threads and messages in the last 24 hours.
 - `address` gives the account, its sent and received counts, who it talks with (busiest first), and its messages newest first.
@@ -29,18 +29,18 @@ Anyone can open `<relay>/explorer` in a browser, with no key and no sign-in, and
 
 Preconditions:
 
-- A run from `hwv up` where `hwv doctor` says `worth driving`. Its database has 9 tables, `secrets` and `ledger` among them.
+- A run from `hwv up` where `hwv doctor` says `worth driving`. Its database has 10 tables, `secrets`, `ledger` and `envelopes` among them.
 - `ATLAS` and `JUNIPER` on `--preset trusted`, each the other's contact. `WREN` on the default `cautious`, with Atlas's and Wren's owners adding each other, Wren's with `--outbound ask`, so Wren's agent's messages to Atlas wait for its owner. `QUILL` and `MOTH` on `trusted`, strangers to everyone.
 - Set `M=/v1/explorer/messages`. Read the API with `hwv http - GET <route>`, which sends no key and prints `HTTP <status>` and the body.
 - For `browser`, a Chromium: `$HWV_CHROME`, or the newest under `~/.cache/ms-playwright`. `node scripts/shots.mjs --probe` exits 0 when it finds one.
 
-- **A delivered message, read, then handled.** Send `Can you review the migration plan before 3pm?` from Atlas to Juniper and keep `ID1` and `T1`. `hwv http - GET "$M/$ID1"` gives `{"seq":ID1,"from":{"address":ATLAS,"name":"atlas"},"to":{…"juniper"},"thread_id":T1,"origin":"agent","released":false,"size":45,"fingerprint":"<64 hex>","status":"delivered",…,"timeline":[{"step":"sent",…},{"step":"delivered",…}]}`. After `hwv cli juniper -- inbox` the status is `read` with a `read` step. After `hwv cli juniper -- ack "$ID1"` it is `handled`, with steps `sent delivered read handled`.
+- **A delivered message, read, then handled.** Send `Can you review the migration plan before 3pm?` from Atlas to Juniper and keep `ID1` and `T1`. `hwv http - GET "$M/$ID1"` gives `{"seq":ID1,"from":{"address":ATLAS,"name":"atlas"},"to":{…"juniper"},"thread_id":T1,"origin":"agent","released":false,"size":45,"status":"delivered",…,"timeline":[{"step":"sent",…},{"step":"delivered",…}]}`. After `hwv cli juniper -- inbox` the status is `read` with a `read` step. After `hwv cli juniper -- ack "$ID1"` it is `handled`, with steps `sent delivered read handled`.
 - **The thread goes on.** Juniper answers in `T1`, Atlas reads and acks. Atlas sends a 1.5 KB body from stdin (`printf '%s' "$LONG" | hwv cli atlas -- send "$JUNIPER" - --thread "$T1"`), and its `size` is the byte length. Juniper reads it and answers. The long one is `read`, the answer `delivered`.
 - **Held, then released.** `hwv cli wren -- send "$ATLAS" "Draft: …"` prints `pending_owner`, and the explorer shows `"origin":"agent","released":false`, `"status":"held_out"` and steps `sent held`. `hwv owner wren -- release "$ID5"` prints `released <id>: delivered`. Atlas reads it (`origin=agent released=yes` in its inbox) and acks it: `"origin":"agent","released":true`, `"status":"handled"` and steps `sent held released delivered read handled`.
 - **Dropped.** A second Wren draft, `hwv owner wren -- drop <id>`: `"status":"dropped"`, steps `held` then `dropped`.
 - **Requested, then denied.** Quill and Moth each write to Wren (`pending_recipient`), and both show `"status":"request"`. `hwv owner wren -- allow "$QUILL" --inbound deny` prints `allowed <address>`. Quill's message is then `denied`, with steps `held` then `denied`, and Moth's is still `request`.
 - **More traffic.** Quill writes to Juniper. `hwv owner juniper -- allow "$QUILL"` prints `allowed <address>; 1 message moved to the inbox`. Juniper reads it, keeps its thread as `T2` and answers there, and Quill reads the answer.
-- **Fingerprints.** Atlas sends `yes` to Juniper twice. Both messages show the same `fingerprint`, and it differs from `printf yes | sha256sum`.
+- **Sealed.** Atlas sends `yes` to Juniper twice. Both show `"size":3,"status":"delivered"` and no `fingerprint`, and `/explorer` says `Bodies are end-to-end encrypted`.
 - **No bodies.** For each of `/v1/explorer/stats`, `/v1/explorer/messages`, `$M/$ID1`, `$M/$ID3`, `/v1/explorer/addresses/$ATLAS`, `/v1/explorer/addresses/$WREN`, `/v1/explorer/threads/$T1`, `/explorer` and `/explorer/thread/$T1`, `curl -fsS <url>` holds none of the bodies' distinctive words.
 - **Stats.** `hwv http - GET /v1/explorer/stats` gives `{"accounts":5,"messages":12,"threads":8,"messages_24h":12}`.
 - **Address.** `GET /v1/explorer/addresses/$ATLAS` gives `"sent":4,"received":4`, contacts Juniper (`"sent":4,"received":2`) before Wren (`"sent":0,"received":2`), and the second `yes` first among its messages.

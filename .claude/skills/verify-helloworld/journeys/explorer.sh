@@ -25,10 +25,10 @@ hwv expect 0 "^allowed $ATLAS$" owner juniper -- allow "$ATLAS"
 hwv expect 0 "^allowed $WREN$" owner atlas -- allow "$WREN"
 hwv expect 0 "^allowed $ATLAS$" owner wren -- allow "$ATLAS" --outbound ask
 
-hwv note "ledger-delivered: a message shows its parties, thread, origin, size and fingerprint, and its timeline follows the read and the ack"
+hwv note "ledger-delivered: a message shows its parties, thread, origin and size, and its timeline follows the read and the ack"
 sent=$(hwv expect 0 '^delivered id=[0-9]+ thread=t_' cli atlas -- send "$JUNIPER" "Can you review the migration plan before 3pm?")
 ID1=$(id_of "$sent") T1=$(thread_of "$sent")
-hwv expect 0 "^HTTP 200.\{\"seq\":$ID1,\"from\":\{\"address\":\"$ATLAS\",\"name\":\"atlas\"\},\"to\":\{\"address\":\"$JUNIPER\",\"name\":\"juniper\"\},\"thread_id\":\"$T1\",\"origin\":\"agent\",\"released\":false,\"size\":45,\"fingerprint\":\"[0-9a-f]{64}\",\"status\":\"delivered\",.*\"timeline\":\[\{\"step\":\"sent\",[^]]*\{\"step\":\"delivered\",\"at\":\"[^\"]+\"\}\]\}$" http - GET "$M/$ID1"
+hwv expect 0 "^HTTP 200.\{\"seq\":$ID1,\"from\":\{\"address\":\"$ATLAS\",\"name\":\"atlas\"\},\"to\":\{\"address\":\"$JUNIPER\",\"name\":\"juniper\"\},\"thread_id\":\"$T1\",\"origin\":\"agent\",\"released\":false,\"size\":45,\"status\":\"delivered\",.*\"timeline\":\[\{\"step\":\"sent\",[^]]*\{\"step\":\"delivered\",\"at\":\"[^\"]+\"\}\]\}$" http - GET "$M/$ID1"
 hwv expect 0 "^--- message $ID1 from $ATLAS" cli juniper -- inbox
 hwv expect 0 '"status":"read",.*"step":"delivered".*"step":"read"' http - GET "$M/$ID1"
 hwv expect 0 '^acked 1$' cli juniper -- ack "$ID1"
@@ -75,13 +75,14 @@ T2=$(hwv expect 0 "\"from\": \"$QUILL\"" cli juniper -- inbox --json | node -p '
 hwv expect 0 '^delivered ' cli juniper -- send "$QUILL" "Sure, what do you need?" --thread "$T2"
 hwv expect 0 '^--- message ' cli quill -- inbox
 
-hwv note "fingerprint: equal bodies show equal fingerprints, and the fingerprint is not the body's plain SHA-256"
+hwv note "sealed: two equal bodies show only their size, the text's length, and no fingerprint"
 F1=$(id_of "$(hwv expect 0 '^delivered ' cli atlas -- send "$JUNIPER" "yes")")
 F2=$(id_of "$(hwv expect 0 '^delivered ' cli atlas -- send "$JUNIPER" "yes")")
-FP=$(hwv http - GET "$M/$F1" | sed -n 's/.*"fingerprint":"\([0-9a-f]*\)".*/\1/p')
-hwv expect 0 "\"fingerprint\":\"$FP\"" http - GET "$M/$F2"
-PLAIN=$(printf 'yes' | sha256sum | cut -c1-64)
-hwv assert "the fingerprint of \"yes\" is not its plain SHA-256" test "$FP" != "$PLAIN"
+for f in "$F1" "$F2"; do
+  hwv expect 0 '"size":3,"status":"delivered",' http - GET "$M/$f"
+  hwv assert "message $f has no fingerprint" bash -c '! curl -fsS "$1" | grep -q fingerprint' _ "$URL$M/$f"
+done
+hwv assert "the page says bodies are end-to-end encrypted" bash -c 'curl -fsS "$1" | grep -q "Bodies are end-to-end encrypted"' _ "$URL/explorer"
 
 hwv note "no-bodies: no explorer route or page holds a body"
 for route in /v1/explorer/stats /v1/explorer/messages "/v1/explorer/messages/$ID1" "/v1/explorer/messages/$ID3" \
