@@ -797,8 +797,12 @@ type Agent = { file: string; args: string[]; input: (job: Job) => string; answer
 const GIVE_UP_AFTER = 3;
 const HISTORY = 20;
 const NO_REPLY = 'NO_REPLY';
-// A line of a preset's final answer that asks its owner, and is not sent.
-const ASK_OWNER = /^\s*ASK_OWNER:([^]*)$/;
+// A line of a preset's final answer that asks its owner, and is not sent. A model may mark it up, or write the colon
+// of a Chinese sentence, and the line must not reach the sender then either.
+const ASK_OWNER = /^[\s>*_`-]*ASK_OWNER[*_`]*\s*[:：][\s*_`]*([^]*)$/;
+// Strangers make items for the owner as fast as they make accounts. Past this many notices of them in an hour, the
+// rest wait and go out as one.
+const HELD_PER_HOUR = 6;
 // What waits for the owner, as the inbox read lists it: metadata only.
 type Waiting = { id: number; status: string; from: string; to: string; name: string | null };
 
@@ -1056,14 +1060,15 @@ function runNotifier(file: string, args: string[], input: string): Promise<void>
 }
 
 // Webhooks that take JSON, by host and path, with the body that carries the text. `coded`: the service answers 200
-// with a non-zero code or errcode when it refuses. Any other URL gets the text as text/plain, which ntfy takes.
+// with a non-zero code or errcode when it refuses. Any other URL gets the text as text/plain, which ntfy takes. Slack,
+// Discord and Feishu read mentions in the text, and an account's name must not call a whole channel.
 const HOOKS: { match: RegExp; body: (text: string) => unknown; coded?: boolean }[] = [
-  { match: /^hooks\.slack\.com\//, body: (text) => ({ text }) },
-  { match: /^(discord|discordapp)\.com\/api\/webhooks\//, body: (text) => ({ content: clip(text, 2000) }) },
-  { match: /^open\.(feishu\.cn|larksuite\.com)\//, body: (text) => ({ msg_type: 'text', content: { text } }), coded: true },
+  { match: /^hooks\.slack\.com\//, body: (text) => ({ text: unmarkup(text) }) },
+  { match: /^(discord|discordapp)\.com\/api\/webhooks\//, body: (text) => ({ content: clip(text, 2000), allowed_mentions: { parse: [] } }) },
+  { match: /^open\.(feishu\.cn|larksuite\.com)\//, body: (text) => ({ msg_type: 'text', content: { text: text.replace(/<(?=\/?at\b)/gi, '< ') } }), coded: true },
   { match: /^(qyapi\.weixin\.qq\.com|oapi\.dingtalk\.com)\//, body: (text) => ({ msgtype: 'text', text: { content: text } }), coded: true },
 ];
-// notify-send renders markup in the body.
+// notify-send and Slack render markup, and both take these three escapes.
 const unmarkup = (text: string) => text.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]!);
 const noticeLines = (n: Notice, detail: boolean) =>
   [n.text, detail && n.detail ? field(clip(n.detail, 1000)) : '', n.act ? `to act: ${n.act}` : ''].filter(Boolean).join('\n');
@@ -1151,6 +1156,15 @@ const describeTarget = (t: Notify) =>
   t.to === 'url' ? `${new URL(t.url).origin}, ${t.with_text ? 'with' : 'without'} the agent's questions and replies`
   : t.to === 'run' ? `the command ${t.command}`
   : t.to;
+
+// The same, for a line of its own, when notify.json may not be readable.
+const notifyText = () => {
+  try {
+    return describeTarget(readNotify());
+  } catch (err: any) {
+    return `nowhere, since ${notifyPath()} cannot be read (${err.code ?? err.message})`;
+  }
+};
 
 // `hw notify`: where notices go, and whether the last delivery worked. With an argument, saves the setting and sends
 // a test notice. Local: no relay call and no key.
@@ -1283,10 +1297,17 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
   const say = (line: string) => console.log(`${new Date().toISOString().slice(0, 19)}Z ${line}`);
   const today = () => new Date().toISOString().slice(0, 10);
 
-  // Tells the owner, and says so here. A delivery that fails is said once for each reason, and never stops watch.
+  // Tells the owner, and says so here. A delivery that fails is said once for each reason. Neither that nor a notice
+  // that cannot be written stops watch.
   const undelivered = new Set<string>();
   async function notice(n: NewNotice) {
-    const { recorded, error } = await tell(me, n);
+    let told: { recorded: boolean; error?: string };
+    try {
+      told = await tell(me, n);
+    } catch (err: any) {
+      return say(`cannot record a notice for your owner: ${err.message}. It says: ${n.text}`);
+    }
+    const { recorded, error } = told;
     if (recorded) say(`notice: ${n.text}`);
     if (error && !undelivered.has(error)) {
       undelivered.add(error);
@@ -1587,10 +1608,17 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
   }
 
   // What waits for the owner, from each inbox read: a notice for an item not told before, or one for all of them when
-  // several arrive at once. heldFile keeps the ids told that still wait, across restarts.
+  // several arrive at once or past HELD_PER_HOUR. heldFile keeps the ids told that still wait, across restarts.
+  const heldAt: number[] = [];
   async function tellWaiting(rows: Waiting[]) {
     const told: number[] = readState(heldFile, []);
     const fresh = rows.filter((row) => !told.includes(row.id));
+    if (fresh.length === 0 && told.length === rows.length) return;
+    if (fresh.length > 0) {
+      while (heldAt.length > 0 && heldAt[0] < Date.now() - UNITS.h) heldAt.shift();
+      if (heldAt.length >= HELD_PER_HOUR) return;
+      heldAt.push(Date.now());
+    }
     const who = (row: Waiting) => `${field(row.from)}${row.name ? ` (${field(clip(row.name, 64))})` : ''}`;
     const what = (row: Waiting) =>
       row.status === 'request' ? `a contact request from ${who(row)}`
@@ -1621,11 +1649,7 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
 
   say(`watching ${me} with: ${describe}; at most ${plural(maxRuns, 'run')} a UTC day, ${timeout} s each`);
   if (preset) say(`the agent answers from the files in ${field(cwd)}, so whoever may write to it can learn what is in them`);
-  try {
-    say(`notices for your owner go to: ${describeTarget(readNotify())}; hw notify changes it`);
-  } catch (err: any) {
-    say(`cannot read ${notifyPath()}: ${err.code ?? err.message}; notices are only listed by hw notices until hw notify sets it again`);
-  }
+  say(`notices for your owner go to: ${notifyText()}; hw notify changes it, and hw notices lists them`);
   let backoff = 1;
   // A read waits only when the one before brought nothing: the first read, and the one after runs, return at once, so
   // what came to wait for the owner before watch started or during a run is told then. The relay ends a waiting read
@@ -1889,6 +1913,7 @@ function service(config: Config, sub: string | undefined, opts: Record<string, a
         `installed ${manager.file}, and it runs (pid ${pid}): ${me} answers its messages with ` +
           `hw ${args.map(shellWord).join(' ')}, through logout, reboot, crashes and relay restarts.`,
         ...(preset ? [`Contacts who write to ${me} can learn what is in ${cwd}.`] : []),
+        `What needs you goes to: ${notifyText()}. hw notify <target> changes that, and hw notices lists it.`,
         'hw service status shows it, and hw log what it said. hw service uninstall removes it.',
       ].join('\n'),
     );

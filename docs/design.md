@@ -329,7 +329,7 @@ can come back up to 30 s after their lease.
 
 Notices tell the owner what needs them: a question the agent put on an `ASK_OWNER:` line (taken out of the reply,
 told once the reply is handled), an item of the owner queue from the inbox read's `waiting` rows (one notice each, or
-one for all that arrive in one read; `held.json` keeps the ids told), and trouble (a message given up, the budget
+one for all that arrive in one read, and at most 6 an hour; `held.json` keeps the ids told), and trouble (a message given up, the budget
 spent, a message withheld for changed keys, a reply withheld or refused, a 4xx or stale keys that stop watch). Each is
 a line of `notices.jsonl` with a `key`, recorded once; a stop's key holds the UTC day. `notify.json` beside the config
 says where it goes, read at each notice: `desktop` (the default; `notify-send` or `osascript` with the text as

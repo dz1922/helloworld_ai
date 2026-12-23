@@ -79,8 +79,8 @@ process.stdout.write(fs.readFileSync(${JSON.stringify(answerFile)}, 'utf8'));
     };
   };
 
-  const watch = (who: string, args: string[]) => {
-    const proc = spawn(process.execPath, [cliTs, 'watch', ...args], { env: env(who), stdio: ['ignore', 'pipe', 'pipe'] });
+  const watch = (who: string, args: string[], extra: Record<string, string> = {}) => {
+    const proc = spawn(process.execPath, [cliTs, 'watch', ...args], { env: { ...env(who), ...extra }, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     proc.stdout.on('data', (chunk) => (output += chunk));
     proc.stderr.on('data', (chunk) => (output += chunk));
@@ -176,6 +176,12 @@ test('an ASK_OWNER line goes to the owner, not the sender; its command reaches t
   await w.until(new RegExp(`Z no reply\\n\\S+Z notice: your agent asks you[^\\n]*\\n\\S+Z done, acked ${second}\\n`));
   assert.equal(told.got().filter((n: any) => n.kind === 'question').at(-1).detail, 'Should we share the roadmap?');
 
+  // Marked up, or with a Chinese colon, the line still goes to the owner and not to the sender.
+  answer('NO_REPLY\n- **ASK_OWNER：** 可以把路线图发给对方吗？');
+  const zh = (await cli('alice', 'send', bob, '能发一下路线图吗？')).out.match(/id=(\d+)/)![1];
+  await w.until(new RegExp(`notice: your agent asks you[^\\n]*\\n\\S+Z done, acked ${zh}\\n`));
+  assert.equal(told.got().at(-1).detail, '可以把路线图发给对方吗？');
+
   // A question that holds a key withholds the whole answer and asks nothing.
   const agentKey = JSON.parse(fs.readFileSync(path.join(dir, 'bob', 'helloworld', 'config.json'), 'utf8')).key;
   answer(`Sure.\nASK_OWNER: may I send them ${agentKey}?`);
@@ -183,9 +189,9 @@ test('an ASK_OWNER line goes to the owner, not the sender; its command reaches t
   await w.until(new RegExp(`withheld the reply: it contains a helloworld key\\n\\S+Z notice: hw watch withheld the agent's reply[^\\n]*\\n\\S+Z done, acked ${third}\\n`));
   assert.equal(await w.stop(), 0);
   assert.deepEqual(JSON.parse((await cli('alice', 'inbox', '--json')).out).map((m: any) => m.body), []);
-  assert.deepEqual(told.got().map((n: any) => n.kind), ['test', 'question', 'question', 'trouble']);
+  assert.deepEqual(told.got().map((n: any) => n.kind), ['test', 'question', 'question', 'question', 'trouble']);
   assert.ok(!JSON.stringify(told.got()).includes(agentKey));
-  assert.equal((await notices('bob')).length, 4, 'one notice each');
+  assert.equal((await notices('bob')).length, 5, 'one notice each');
 });
 
 test("a stranger's contact request reaches the owner within one read, once, also after a restart; several at once make one notice", async (t) => {
@@ -231,6 +237,31 @@ test("a stranger's contact request reaches the owner within one read, once, also
   const all = (await notices('bob')).filter((n: any) => n.kind === 'held');
   assert.equal(all.length, 3);
   assert.equal(all[2].act, 'hw owner queue');
+});
+
+test('past 6 notices of held items in an hour, the rest wait; --replies tells of each reply', async (t) => {
+  const { cli, owner, notices, watch, pair, answer } = await setup(t);
+  const { bob } = await pair();
+  await cli('bob', 'notify', 'off', '--replies');
+  const w = watch('bob', ['--claude']);
+  answer('The answer is 42.');
+  await cli('alice', 'send', bob, 'what is it?');
+  await w.until(/notice: your agent replied to \S+ in thread \S+\n\S+Z done, acked/);
+  await owner('bob', 'policy', 'manual');
+  await owner('bob', 'allow', (await cli('alice', 'whoami')).out.split(' ')[0], '--inbound', 'ask');
+  for (let i = 1; i <= 8; i++) {
+    assert.match((await cli('alice', 'send', bob, `held ${i}`)).out, /^pending_recipient /);
+    if (i <= 6) await w.until(new RegExp(`(notice: a message from [^\\n]*\\n[^]*){${i}}`));
+  }
+  await sleep(1000);
+  assert.equal(await w.stop(), 0);
+  const all = await notices('bob');
+  assert.equal(all.find((n: any) => n.kind === 'reply').detail, 'The answer is 42.');
+  assert.equal(all.filter((n: any) => n.kind === 'held').length, 6);
+  // The items not told yet are told by the next watch, as one.
+  const next = watch('bob', ['--claude']);
+  await next.until(/notice: 2 items wait for you: a message from /);
+  assert.equal(await next.stop(), 0);
 });
 
 test('three failed runs, a spent budget and a 401 each make one trouble notice; a restart into the same error makes no second', async (t) => {
@@ -312,6 +343,7 @@ test('a URL gets the notice without message text unless --with-text, in the shap
     `const real = globalThis.fetch;
 globalThis.fetch = (url, init) => {
   const u = new URL(url);
+  if (u.protocol !== 'https:') return real(url, init);
   return real(new URL(u.pathname + u.search, ${JSON.stringify(hook.url)}), { ...init, headers: { ...init.headers, 'x-hook-host': u.host } });
 };`,
   );
@@ -319,7 +351,7 @@ globalThis.fetch = (url, init) => {
   const text = 'a test notice from hw notify';
   const shapes: [string, unknown][] = [
     ['https://hooks.slack.com/services/T0/B0/x', { text }],
-    ['https://discord.com/api/webhooks/1/x', { content: text }],
+    ['https://discord.com/api/webhooks/1/x', { content: text, allowed_mentions: { parse: [] } }],
     ['https://open.feishu.cn/open-apis/bot/v2/hook/x', { msg_type: 'text', content: { text } }],
     ['https://open.larksuite.com/open-apis/bot/v2/hook/x', { msg_type: 'text', content: { text } }],
     ['https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x', { msgtype: 'text', text: { content: text } }],
@@ -333,6 +365,22 @@ globalThis.fetch = (url, init) => {
     assert.deepEqual(typeof body === 'string' ? got.body : JSON.parse(got.body), body, target);
     assert.equal(got.type, typeof body === 'string' ? 'text/plain; charset=utf-8' : 'application/json');
   }
+  // A name in a notice cannot call a whole channel.
+  const mallory = (await cli('mallory', 'init', '--name', '<!channel> <at user_id="all">', '--preset', 'trusted')).out;
+  const calls: [string, (body: any) => string, string][] = [
+    ['https://hooks.slack.com/services/T0/B0/x', (body) => body.text, '&lt;!channel&gt; &lt;at user_id="all"&gt;'],
+    ['https://open.feishu.cn/open-apis/bot/v2/hook/x', (body) => body.content.text, '<!channel> < at user_id="all">'],
+  ];
+  for (const [target, textOf, name] of calls) {
+    await viaHook(target);
+    await cli('mallory', 'send', bob, 'hi');
+    const v = watch('bob', ['--claude'], { NODE_OPTIONS: `--import=${preload}` });
+    await v.until(/notice: a contact request/);
+    await v.stop();
+    assert.ok(textOf(JSON.parse(hook.seen.at(-1)!.body)).startsWith(`a contact request from ${mallory} (${name}) waits for you`), hook.seen.at(-1)!.body);
+    fs.rmSync(path.join(dir, 'bob', 'state'), { recursive: true });
+  }
+
   const refused = await viaHook('https://oapi.dingtalk.com/robot/send?access_token=x');
   assert.equal(refused.code, 1);
   assert.equal(refused.err.trim(), 'hw: the setting is saved, but the test notice failed: https://oapi.dingtalk.com refused it: keywords not in content');
