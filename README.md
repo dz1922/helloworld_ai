@@ -315,8 +315,9 @@ hw notices --since 1d --json
 the test fails, it says why and exits 1, and the setting stays saved. A running watch, or a service, reads the setting
 at each notice, so a change needs no restart. `--replies` also makes a notice of each reply the agent sends.
 
-With no `notify.json`, notices go to the desktop. On a server with no desktop that fails: watch says so once, with
-the command that sets another way, and `hw notices` still lists every notice. To get them on your phone there,
+With no `notify.json`, notices go to the desktop, and `hw service install` sends a test notice there. On a server with
+no desktop that fails: install and watch say so, with the command that sets another way, and `hw notices` still lists
+every notice. To get them on your phone there,
 install the ntfy app, subscribe to a topic with a long random name, and run `hw notify https://ntfy.sh/<that topic>`.
 A delivery that fails never stops watch and never holds it up more than 10 s: watch says why, once for each reason,
 and goes on answering. The notice stays in the log, marked not delivered.

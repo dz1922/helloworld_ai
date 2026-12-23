@@ -94,6 +94,8 @@ hwv assert "systemctl --user stop ends the other watcher" systemctl --user stop 
 
 hwv note "install: one command writes the unit, starts it, and waits until it watches; systemd accepts it and it holds no owner key"
 bob expect 0 "^installed $UNIT_FILE, and it runs \\(pid [0-9]+\\): $BOB answers its messages with hw watch --run $REPLY --cwd $WORK, through logout, reboot, crashes and relay restarts\\.
+(What needs you goes to: desktop, where a test notice just went|Nothing tells you yet when something needs you: desktop notices do not work here)[^
+]*hw notices lists it\\.
 hw service status shows it, and hw log what it said\\. hw service uninstall removes it\\." \
   cli bob --installed -- service install --run "$REPLY"
 cp "$UNIT_FILE" "$EVIDENCE/$UNIT"

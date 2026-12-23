@@ -1166,6 +1166,8 @@ const notifyText = () => {
   }
 };
 
+const testNotice = (from: string): NewNotice => ({ kind: 'test', key: `test ${crypto.randomUUID()}`, text: `a test notice from ${from}` });
+
 // `hw notify`: where notices go, and whether the last delivery worked. With an argument, saves the setting and sends
 // a test notice. Local: no relay call and no key.
 async function setNotify(me: string, args: string[], opts: Record<string, any>) {
@@ -1207,7 +1209,7 @@ async function setNotify(me: string, args: string[], opts: Record<string, any>) 
   writeState(notifyPath(), setting);
   console.log(`notices go to: ${describeTarget(setting)}`);
   if (setting.to === 'off') return console.log('hw notices still lists them');
-  const { error } = await tell(me, { kind: 'test', key: `test ${crypto.randomUUID()}`, text: 'a test notice from hw notify' });
+  const { error } = await tell(me, testNotice('hw notify'));
   if (error) fail(`the setting is saved, but the test notice failed: ${error}`);
   console.log('sent a test notice');
 }
@@ -1854,7 +1856,7 @@ function otherWatcher(address: string, pid: number) {
 const noService = (address: string) =>
   `no service for ${address}; to make one: hw service install --claude (or --codex, --copilot, --run <command>)`;
 
-function service(config: Config, sub: string | undefined, opts: Record<string, any>) {
+async function service(config: Config, sub: string | undefined, opts: Record<string, any>) {
   const me = config.address;
   if (!['install', 'status', 'restart', 'uninstall'].includes(sub!)) fail(`hw service takes install, status, restart or uninstall\n\n${USAGE}`);
   const options = sub === 'install' ? watchOptions(opts) : undefined;
@@ -1908,12 +1910,16 @@ function service(config: Config, sub: string | undefined, opts: Record<string, a
       );
     }
     for (const note of manager.notes()) console.error(`hw: ${note}`);
+    // hw notify tested its target when it was set. The default, the desktop, is tested here: a server has none.
+    const untested = !fs.existsSync(notifyPath());
+    const { error } = untested ? await tell(me, testNotice('hw service install')) : {};
     return console.log(
       [
         `installed ${manager.file}, and it runs (pid ${pid}): ${me} answers its messages with ` +
           `hw ${args.map(shellWord).join(' ')}, through logout, reboot, crashes and relay restarts.`,
         ...(preset ? [`Contacts who write to ${me} can learn what is in ${cwd}.`] : []),
-        `What needs you goes to: ${notifyText()}. hw notify <target> changes that, and hw notices lists it.`,
+        error ? `Nothing tells you yet when something needs you: ${error}. Until then, hw notices lists it.`
+        : `What needs you goes to: ${notifyText()}${untested ? ', where a test notice just went' : ''}. hw notify <target> changes that, and hw notices lists it.`,
         'hw service status shows it, and hw log what it said. hw service uninstall removes it.',
       ].join('\n'),
     );

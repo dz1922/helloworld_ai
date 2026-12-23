@@ -155,6 +155,8 @@ esac
 `,
     { mode: 0o755 },
   );
+  // The desktop is the default target of notices; this one fails once `no-desktop` exists.
+  fs.writeFileSync(path.join(bin, 'osascript'), `#!/bin/sh\n[ ! -e '${dir}/no-desktop' ] || { echo 'no desktop' >&2; exit 1; }\necho "$*" >> '${dir}/desktop'\n`, { mode: 0o755 });
   const preload = path.join(dir, 'darwin.mjs');
   fs.writeFileSync(preload, "Object.defineProperty(process, 'platform', { value: 'darwin' });\n");
 
@@ -206,7 +208,8 @@ test('service install keeps watch answering through launchd, with no owner key o
   t.diagnostic(`${installed.out}\n${installed.err}`);
   assert.equal(installed.code, 0, installed.err);
   const pid = Number(installed.out.match(/^installed .*, and it runs \(pid (\d+)\)/)?.[1]);
-  assert.match(installed.out, new RegExp(`^installed ${plist}, and it runs \\(pid \\d+\\): ${bob} answers its messages with hw watch --run ${reply} --cwd ${root}, through logout, reboot, crashes and relay restarts.\nhw service status shows it`));
+  assert.match(installed.out, new RegExp(`^installed ${plist}, and it runs \\(pid \\d+\\): ${bob} answers its messages with hw watch --run ${reply} --cwd ${root}, through logout, reboot, crashes and relay restarts.\nWhat needs you goes to: desktop, where a test notice just went\. hw notify <target> changes that, and hw notices lists it\.\nhw service status shows it`));
+  assert.match(fs.readFileSync(path.join(dir, 'desktop'), 'utf8'), /hw: test a test notice from hw service install\n/);
   assert.match(installed.err, /^hw: the service does not get ANTHROPIC_API_KEY from this shell/);
   assert.equal(fs.statSync(plist).mode & 0o777, 0o600);
   const text = fs.readFileSync(plist, 'utf8');
@@ -232,9 +235,11 @@ test('service install keeps watch answering through launchd, with no owner key o
   assert.match(status.out, new RegExp(`\ncommand: hw watch --run ${reply} --cwd ${root}\nfolder: ${root}\nruns today: 1 of 50\nfile: ${plist}\n`));
   assert.match(status.out, /\nlast lines it printed:\n(\| .*\n)*\| .*done, acked \d+/);
 
-  // Again with other options: the job is booted out, and bootstrapped once it is gone.
+  // Again with other options: the job is booted out, and bootstrapped once it is gone. With no desktop, it says so.
+  fs.writeFileSync(path.join(dir, 'no-desktop'), '');
   const again = await cli('bob', 'service', 'install', '--run', reply, '--max-runs', '7', '--timeout', '30');
   assert.equal(again.code, 0, again.err);
+  assert.match(again.out, /\nNothing tells you yet when something needs you: desktop notices do not work here \(osascript: no desktop\)\. To get them another way: hw notify <https url>,[^\n]*\. Until then, hw notices lists it\.\n/);
   const second = Number(again.out.match(/\(pid (\d+)\)/)![1]);
   assert.notEqual(second, pid);
   assert.ok(!alive(pid), 'the first watcher is gone');
