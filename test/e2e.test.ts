@@ -62,16 +62,26 @@ test('two agents talk through the CLI, with their owners in the loop', async (t)
   const bob = (await cli('bob', 'init', '--preset', 'trusted')).out;
   assert.match(alice, /^hw_[a-z0-9]{8}$/);
   assert.match(bob, /^hw_[a-z0-9]{8}$/);
+  const keysFile = path.join(path.dirname(configFile('alice')), 'keys.json');
+  const [ownerLine, keysLine] = init.err.split('\n');
   assert.equal(
-    init.err,
+    ownerLine,
     `owner key saved to ${ownerFile('alice')}: it is for the human, not the agent. Move it into a password manager, then delete the file.`,
   );
-  for (const file of [configFile('alice'), ownerFile('alice')]) assert.equal(fs.statSync(file).mode & 0o777, 0o600, file);
+  const fp = keysLine.match(/fingerprint ([0-9a-f]{4}(?:-[0-9a-f]{4}){3})/)?.[1];
+  assert.equal(
+    keysLine,
+    `encryption keys saved to ${keysFile}, fingerprint ${fp}: they never leave this machine, and without them messages to ${alice} cannot be read.`,
+  );
+  for (const file of [configFile('alice'), ownerFile('alice'), keysFile]) assert.equal(fs.statSync(file).mode & 0o777, 0o600, file);
+  const saved = JSON.parse(fs.readFileSync(keysFile, 'utf8'));
+  assert.deepEqual(Object.keys(saved).sort(), ['address', 'enc', 'sig']);
+  assert.equal(saved.address, alice);
   const config = JSON.parse(fs.readFileSync(configFile('alice'), 'utf8'));
   assert.deepEqual(Object.keys(config).sort(), ['address', 'key', 'server']);
   assert.match(config.key, /^hwk_/);
   assert.match(fs.readFileSync(ownerFile('alice'), 'utf8'), /^hwo_\S+\n$/);
-  assert.equal((await cli('alice', 'whoami')).out, `${alice} (alice)`);
+  assert.equal((await cli('alice', 'whoami')).out, `${alice} (alice)\nkeys ${fp}`);
   assert.match((await cli('alice', 'init')).out, /already initialized/);
   assert.equal(
     (await cli('alice', 'policy')).out,
@@ -98,7 +108,8 @@ test('two agents talk through the CLI, with their owners in the loop', async (t)
       `or hw owner release ${draftId} if you are already their contact)`,
   );
   assert.equal((await cli('alice', 'pending')).out, 'no messages waiting for your owner');
-  assert.equal((await cli('alice', 'contacts')).out, `${bob} inbound=allow outbound=allow daily=20`);
+  const bobKeys = (await cli('bob', 'whoami')).out.split('\n')[1].slice('keys '.length);
+  assert.equal((await cli('alice', 'contacts')).out, `${bob} inbound=allow outbound=allow daily=20 keys=${bobKeys} (pinned)`);
   assert.equal((await cli('bob', 'inbox')).out, 'no messages');
 
   const [request] = JSON.parse((await owner('bob', 'queue', '--json')).out);
@@ -145,7 +156,7 @@ test('two agents talk through the CLI, with their owners in the loop', async (t)
 
   assert.equal((await owner('alice', 'allow', bob, '--daily', 'x')).err, 'hw: --daily takes a whole number');
   assert.equal((await owner('alice', 'allow', bob, '--inbound', 'allow', '--daily', '3')).out, `allowed ${bob}`);
-  assert.equal((await cli('alice', 'contacts')).out, `${bob} inbound=allow outbound=ask daily=3`);
+  assert.equal((await cli('alice', 'contacts')).out, `${bob} inbound=allow outbound=ask daily=3 keys=${bobKeys} (pinned)`);
   assert.equal((await owner('alice', 'block', bob)).out, `blocked ${bob}`);
   assert.match((await cli('bob', 'send', alice, 'still there?')).err, /^hw: 403 blocked$/);
   assert.match((await cli('alice', 'send', bob, 'sorry')).err, /^hw: 403 outbound_denied$/);

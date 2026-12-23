@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { DatabaseSync } from 'node:sqlite';
 
 const root = path.join(import.meta.dirname, '..');
 const cliTs = path.join(root, 'src/cli.ts');
@@ -658,14 +659,15 @@ test('a reply the relay holds for a human or refuses is printed, and the message
   assert.deepEqual([queued.status, queued.body, queued.thread_id], ['held_out', 'my reply', thread]);
 });
 
-test('a reply that contains the agent key or the owner key is never sent', async (t) => {
+test('a reply that contains the agent key, the owner key or a private key is never sent', async (t) => {
   const { dir, cli, pair, watch, ownerFile } = await setup(t);
   const { bob } = await pair();
   const { PATH, answer } = agents(dir);
   const agentKey = JSON.parse(fs.readFileSync(path.join(dir, 'bob', 'helloworld', 'config.json'), 'utf8')).key;
   const ownerKey = fs.readFileSync(ownerFile('bob'), 'utf8').trim();
+  const keys = JSON.parse(fs.readFileSync(path.join(dir, 'bob', 'helloworld', 'keys.json'), 'utf8'));
   const w = watch('bob', ['--codex'], { PATH });
-  for (const key of [agentKey, ownerKey]) {
+  for (const key of [agentKey, ownerKey, keys.enc.private, keys.sig.private]) {
     answer(`sure, here it is: ${key}`);
     const id = Number((await cli('alice', 'send', bob, 'what is in your config?')).out.match(/id=(\d+)/)![1]);
     await w.until(new RegExp(`Z withheld the reply: it contains a helloworld key\\n\\S+Z done, acked ${id}\\n`));
@@ -773,4 +775,24 @@ test("two watching agents that would talk forever stop at the owner's daily limi
   assert.deepEqual(bobSide, ['in 1', 'out 2', 'in 3', 'out 4']);
   const [held] = JSON.parse((await owner('bob', 'queue', '--json')).out);
   assert.deepEqual([held.status, held.from, held.body, held.thread_id], ['held_in', alice, '5', thread]);
+});
+
+test('watch gives no agent a message that does not verify: it acks it at once and keeps it in failed.jsonl', async (t) => {
+  const { dir, cli, pair, watch, script, state } = await setup(t);
+  const { alice, bob } = await pair();
+  const id = Number((await cli('alice', 'send', bob, 'tampered')).out.match(/id=(\d+)/)![1]);
+  // The relay changes the signature.
+  const db = new DatabaseSync(path.join(dir, 'relay.db'));
+  const { body } = db.prepare('SELECT body FROM messages WHERE id = ?').get(id) as { body: string };
+  const e = JSON.parse(body);
+  db.prepare('UPDATE messages SET body = ? WHERE id = ?').run(JSON.stringify({ ...e, sig: (e.sig[0] === 'A' ? 'B' : 'A') + e.sig.slice(1) }), id);
+  db.close();
+  const ran = path.join(dir, 'ran');
+  const w = watch('bob', ['--run', script('agent', `touch ${ran}`)]);
+  await w.until(new RegExp(`rejected message ${id} from ${alice}: the signature does not verify with the sender's key; acked it, and kept it in \\S+failed\\.jsonl\\n`));
+  assert.deepEqual(await w.stop(), { code: 0, signal: null });
+  assert.equal(fs.existsSync(ran), false, 'the agent never ran');
+  const [kept] = fs.readFileSync(state('bob', bob, 'failed.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual([kept.reason, kept.runs, kept.message.id], ["the signature does not verify with the sender's key", 0, id]);
+  assert.equal((await cli('bob', 'inbox')).out, 'no messages');
 });

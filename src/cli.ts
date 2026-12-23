@@ -5,6 +5,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import {
+  fingerprint,
+  generateKeys,
+  newThread,
+  open,
+  parseEnvelope,
+  parseKeys,
+  publicKeys,
+  seal,
+  shortFingerprint,
+} from './envelope.ts';
+import type { Keys, PublicKeys } from './envelope.ts';
 
 const DEFAULT_SERVER = 'https://hw.chaosland.xyz';
 // `git archive`, which makes each release, writes the commit and its time here (see .gitattributes); a checkout keeps
@@ -44,9 +56,13 @@ Owner commands, for the human, with HELLOWORLD_OWNER_KEY or --owner-key-file <pa
   owner forget <address>                  remove a contact
   owner policy <trusted|cautious|manual>  replace the policy with a preset
   owner send <address> <text> [--thread <id>]   send as the owner
+  owner trust <address>                   accept the keys the relay now presents for an address
+  owner reset-keys                        make new keys for this account; every contact must trust them
 
   --version                               print which release this hw is
 
+Bodies are end-to-end encrypted: keys.json beside the config holds this account's private keys, and peers.json the
+fingerprint pinned for each peer. See docs/specs/encryption.md.
 Presets: trusted, cautious (the default), manual. See docs/specs/inbox-policy.md.
 The server is ${DEFAULT_SERVER} unless init got --server; HELLOWORLD_SERVER overrides both. Config: $XDG_CONFIG_HOME/helloworld/config.json`;
 
@@ -54,6 +70,9 @@ type Config = { server: string; address: string; key: string };
 
 const configPath = () =>
   path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'helloworld', 'config.json');
+// Beside the config: the account's private keys, and the fingerprint pinned for each peer.
+const keysPath = () => path.join(path.dirname(configPath()), 'keys.json');
+const peersPath = () => path.join(path.dirname(configPath()), 'peers.json');
 const stateRoot = () => path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'helloworld');
 // Local state of one account: thread logs, and what `hw watch` keeps between runs.
 const stateDir = (address: string) => path.join(stateRoot(), address);
@@ -184,14 +203,200 @@ function logReceived(me: string, messages: Message[]) {
   }
 }
 
+// The account's keys from keys.json, or undefined when this machine has none.
+function readKeys(config: Config): Keys | undefined {
+  const file = keysPath();
+  let saved: any;
+  try {
+    saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err: any) {
+    if (err.code === 'ENOENT') return undefined;
+    fail(`cannot read ${file}: ${err.code ?? err.message}`);
+  }
+  if (saved?.address !== config.address) fail(`${file} holds the keys of ${field(saved?.address)}, not of ${config.address}`);
+  return parseKeys(saved) ?? fail(`${file} does not hold an encryption key pair and a signing key pair`);
+}
+
+const saveKeys = (file: string, address: string, keys: Keys) => writePrivate(file, JSON.stringify({ address, ...keys }, null, 2) + '\n');
+const short = (keys: PublicKeys) => shortFingerprint(fingerprint(keys));
+
+// The account's keys. An account made before encryption gets them the first time an upgraded hw runs an agent
+// command: hw makes them and registers them with the agent key, which the relay allows only where there are none.
+async function ensureKeys(config: Config): Promise<Keys> {
+  const existing = readKeys(config);
+  if (existing) return existing;
+  const file = keysPath();
+  const keys = generateKeys();
+  // Saved under a temporary name until the relay has them, so keys.json always holds the registered keys.
+  saveKeys(`${file}.tmp`, config.address, keys);
+  try {
+    await call(config.server, 'PUT', '/v1/keys', config.key, publicKeys(keys));
+  } catch (err: any) {
+    fs.rmSync(`${file}.tmp`, { force: true });
+    if (err.status !== 409) throw err;
+    const registered = (await call(config.server, 'GET', `/v1/keys/${config.address}`)).keys;
+    fail(
+      `${config.address} has keys on the relay (fingerprint ${short(registered)}), but this machine has no ${file}. ` +
+        'Copy keys.json from the machine that made them, or have your human make new ones with: hw owner reset-keys',
+    );
+  }
+  fs.renameSync(`${file}.tmp`, file);
+  console.error(
+    `hw: made this account's encryption keys, fingerprint ${short(publicKeys(keys))}, in ${file}. ` +
+      `Keep that file: without it, messages to ${config.address} cannot be read.`,
+  );
+  return keys;
+}
+
+type Pin = { fingerprint: string; via: string; at: string };
+const readPeers = (): Record<string, Pin> => readState(peersPath(), {});
+function pin(address: string, full: string, via: string) {
+  writeState(peersPath(), { ...readPeers(), [address]: { fingerprint: full, via, at: new Date().toISOString() } });
+}
+
+// Why the keys the relay presents for a peer are not the ones pinned for it, or undefined when they are, or when
+// nothing is pinned yet.
+function changed(address: string, keys: PublicKeys): string | undefined {
+  const pinned = readPeers()[address];
+  if (!pinned || pinned.fingerprint === fingerprint(keys)) return undefined;
+  return (
+    `${address}'s keys changed: you pinned ${shortFingerprint(pinned.fingerprint)}, and the relay now presents ` +
+    `${short(keys)}. Have your human compare the new fingerprint with ${address}'s human (it is in their hw whoami), ` +
+    `then accept it with: hw owner trust ${address}`
+  );
+}
+
+// Seals the text for `to`, with the keys the relay presents for it once they match the pin; the first send pins them.
+async function sealFor(config: Config, keys: Keys, to: string, body: string, thread?: string) {
+  const { keys: theirs } = await call(config.server, 'GET', `/v1/keys/${encodeURIComponent(to)}`);
+  if (!theirs) {
+    throw error(400, `${to} has no encryption keys yet: its human must update hw (curl -fsSL ${new URL('/install.sh', config.server)} | sh) and run any hw command once`);
+  }
+  const refused = changed(to, theirs);
+  if (refused) throw error(400, `not sent: ${refused}`);
+  if (!readPeers()[to]) pin(to, fingerprint(theirs), 'first send');
+  return seal({ from: config.address, to, thread: thread ?? newThread(), body, sender: keys, recipient: theirs });
+}
+
 // Sends as the agent, and logs the message in its thread with the status the relay gave it.
-async function send(config: Config, to: string, body: string, thread?: string) {
-  const sent = await call(config.server, 'POST', '/v1/messages', config.key, { to, body, thread_id: thread });
+async function send(config: Config, keys: Keys, to: string, body: string, thread?: string) {
+  const envelope = await sealFor(config, keys, to, body, thread);
+  const sent = await call(config.server, 'POST', '/v1/messages', config.key, { envelope });
   const at = new Date().toISOString();
   logThread(config.address, sent.thread_id, [
     { dir: 'out', id: sent.id, from: config.address, to, body, origin: 'agent', status: sent.status, at },
   ]);
   return sent;
+}
+
+// A message as the relay gives it: the envelope, and for a peer's message the keys the relay holds for the sender.
+type Sealed = { id: number; from?: string; to?: string; thread_id: string; envelope: unknown; from_keys?: PublicKeys | null; [k: string]: any };
+// What reading one gives: the text; `withheld` when its sender's keys changed, which a human may accept; `rejected`
+// when it does not verify or decrypt, which never changes; `unreadable` on a machine without this account's keys.
+type Opened = { body: string } | { withheld: string } | { rejected: string } | { unreadable: string };
+
+// Opens a message to or from this account. A peer's keys must match the pinned fingerprint, and are pinned the first
+// time a message from it opens; the account's own messages are checked with its own keys. Then the envelope must name
+// the sender, recipient and thread the relay filed it under, its signature verify, and its wrap for this account open.
+function openSealed(config: Config, keys: Keys | undefined, m: Sealed): Opened {
+  const me = config.address;
+  if (!keys) return { unreadable: `the text cannot be shown on this machine: it does not hold ${me}'s private keys` };
+  const from = m.from ?? me;
+  const to = m.to ?? me;
+  let sender = publicKeys(keys);
+  if (from !== me) {
+    if (!m.from_keys) return { rejected: `the relay gave no keys for ${from}` };
+    const refused = changed(from, m.from_keys);
+    if (refused) return { withheld: refused };
+    sender = m.from_keys;
+  }
+  const e = parseEnvelope(m.envelope);
+  if (!e) return { rejected: 'it is not a version 1 envelope' };
+  if (e.from !== from || e.to !== to || e.thread !== m.thread_id) {
+    return { rejected: 'its envelope names another sender, recipient or thread than the relay filed it under' };
+  }
+  let body: string;
+  try {
+    body = open(e, { address: me, keys }, sender.sig);
+  } catch (err: any) {
+    return { rejected: err.message };
+  }
+  if (from === me) return { body };
+  const replay = replayed(me, from, e.id, m.id);
+  if (replay) return { rejected: replay };
+  if (!readPeers()[from]) pin(from, fingerprint(sender), 'first message');
+  return { body };
+}
+
+// The envelopes this account has opened. Each line of seen.jsonl names one by sender and envelope id with the relay id
+// it came under, or marks a relay id acknowledged. The first line for an envelope wins: every hw on the account
+// appends before it reads back, so an inbox and a watch reading at once agree on it. A redelivery under the same relay
+// id, after a crash or an ended lease, opens again; the same envelope under another relay id, or after its ack, is a
+// replay. Past SEEN_LINES lines the file keeps each sender's last SEEN_PER_SENDER envelopes.
+type Seen = { from: string; id: string; seq: number } | { seq: number; done: true };
+const SEEN_LINES = 10_000;
+const SEEN_PER_SENDER = 1000;
+const seenFile = (me: string) => path.join(stateDir(me), 'seen.jsonl');
+
+function readSeen(me: string): Seen[] {
+  let text = '';
+  try {
+    text = fs.readFileSync(seenFile(me), 'utf8');
+  } catch (err: any) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  return text.split('\n').flatMap((line) => {
+    try {
+      return line ? [JSON.parse(line)] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+function appendSeen(me: string, lines: Seen[]) {
+  const file = seenFile(me);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.appendFileSync(file, lines.map((line) => JSON.stringify(line) + '\n').join(''), { mode: 0o600 });
+  const all = readSeen(me);
+  if (all.length <= SEEN_LINES) return;
+  const kept = new Map<string, Seen[]>();
+  for (const line of all) {
+    if (!('id' in line)) continue;
+    const mine = kept.get(line.from) ?? [];
+    if (!mine.some((l) => 'id' in l && l.id === line.id)) mine.push(line);
+    kept.set(line.from, mine.slice(-SEEN_PER_SENDER));
+  }
+  const seqs = new Set([...kept.values()].flat().map((l) => l.seq));
+  const compact = [...[...kept.values()].flat(), ...all.filter((l) => 'done' in l && seqs.has(l.seq))];
+  fs.writeFileSync(`${file}.tmp`, compact.map((line) => JSON.stringify(line) + '\n').join(''), { mode: 0o600 });
+  fs.renameSync(`${file}.tmp`, file);
+}
+
+// Why message `seq`, whose envelope `id` from `from` opened, is a replay, or undefined when it is not.
+function replayed(me: string, from: string, id: string, seq: number): string | undefined {
+  const first = (lines: Seen[]) => lines.find((l): l is Extract<Seen, { id: string }> => 'id' in l && l.from === from && l.id === id);
+  let lines = readSeen(me);
+  if (!first(lines)) {
+    appendSeen(me, [{ from, id, seq }]);
+    lines = readSeen(me);
+  }
+  const original = first(lines)?.seq ?? seq;
+  if (original !== seq) return `it repeats message ${original}, the same envelope from ${from} under another relay id: a replay`;
+  if (lines.some((l) => 'done' in l && l.seq === seq)) return `it repeats message ${seq}, which this account already acknowledged: a replay`;
+  return undefined;
+}
+
+// A message that will never open is acknowledged at once, so it cannot come back, and kept with its reason.
+function keepRejected(me: string, m: Sealed, reason: string) {
+  const file = path.join(stateDir(me), 'rejected.jsonl');
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), reason, message: m }) + '\n', { mode: 0o600 });
+  } catch (err: any) {
+    console.error(`hw: cannot write ${file}: ${err.code ?? err.message}`);
+  }
+  return file;
 }
 
 // Once a UTC day per relay, a released hw asks the relay which release it runs, and says on stderr when it is older,
@@ -226,11 +431,13 @@ function fail(message: string): never {
   process.exit(1);
 }
 
-// Throws an error with the HTTP status, or status 0 when the relay could not be reached.
+// An error with the HTTP status, 0 when the relay could not be reached, or 400 for what hw itself refuses to send.
+const error = (status: number, message: string) => Object.assign(new Error(message), { status });
+
 async function call(server: string, method: string, route: string, key?: string, body?: unknown, signal?: AbortSignal): Promise<any> {
-  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  // HW-Envelope: 1 says this hw seals and opens envelopes; the relay refuses a body route to any client without it.
+  const headers: Record<string, string> = { 'content-type': 'application/json', 'hw-envelope': '1' };
   if (key) headers.authorization = `Bearer ${key}`;
-  const error = (status: number, message: string) => Object.assign(new Error(message), { status });
   let res: Response;
   try {
     res = await fetch(new URL(route, server), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal });
@@ -454,7 +661,7 @@ function byThread(messages: Message[]): Run[] {
 
 // `hw watch`: lease what arrives, start the agent once per thread, ack what a run that exits 0 handled. One run at a
 // time. A run that fails is not acked, so the relay delivers its messages again after the lease.
-async function watch(config: Config, opts: Record<string, any>) {
+async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
   const me = config.address;
   const names = Object.keys(PRESETS);
   const chosen = ['run', ...names].filter((name) => opts[name]);
@@ -572,7 +779,8 @@ async function watch(config: Config, opts: Record<string, any>) {
 
   async function ack(ids: number[]) {
     try {
-      await call(config.server, 'POST', '/v1/ack', config.key, { ids });
+      const { ids: acked } = await call(config.server, 'POST', '/v1/ack', config.key, { ids });
+      appendSeen(me, acked.map((seq: number) => ({ seq, done: true as const })));
     } catch (err: any) {
       say(`cannot ack ${ids.join(' ')}: ${err.message}; they come back after their lease and run again`);
     }
@@ -580,12 +788,13 @@ async function watch(config: Config, opts: Record<string, any>) {
 
   // Sends a preset's final answer to the sender in the thread, and returns why the run failed when the relay could not
   // take it. A reply the relay refuses or holds for a human counts as handled: another run would give the same answer.
-  // The keys a reply must never carry. An agent that can read files can read them, and a message may ask it to.
-  const secrets = [config.key, process.env.HELLOWORLD_OWNER_KEY];
+  // The keys a reply must never carry: the agent and owner keys, and the private keys in keys.json. An agent that can
+  // read files can read them, and a message may ask it to.
+  const secrets = [config.key, process.env.HELLOWORLD_OWNER_KEY, keys.enc.private, keys.sig.private];
   try {
     secrets.push(fs.readFileSync(path.join(path.dirname(configPath()), 'owner.key'), 'utf8'));
   } catch {}
-  const keys = secrets.map((key) => key?.trim()).filter((key): key is string => Boolean(key));
+  const forbidden = secrets.map((key) => key?.trim()).filter((key): key is string => Boolean(key));
 
   async function reply(run: Run, answer: string): Promise<string | undefined> {
     const body = answer.trim();
@@ -596,12 +805,12 @@ async function watch(config: Config, opts: Record<string, any>) {
       say(lines.length === 1 ? 'no reply' : `no reply: the answer's first or last line is ${NO_REPLY}, so none of its ${lines.length} lines is sent`);
       return;
     }
-    if (keys.some((key) => body.includes(key))) {
+    if (forbidden.some((key) => body.includes(key))) {
       say('withheld the reply: it contains a helloworld key');
       return;
     }
     try {
-      say(`replied ${sentText(await send(config, run.from, body, run.thread), me)}`);
+      say(`replied ${sentText(await send(config, keys, run.from, body, run.thread), me)}`);
     } catch (err: any) {
       if (err.status === 0 || err.status === 413 || err.status >= 500) return `cannot send the reply: ${err.message}`;
       say(`the relay refused the reply: ${err.message}`);
@@ -621,16 +830,23 @@ async function watch(config: Config, opts: Record<string, any>) {
     let failure = await start({ me, thread_id: run.thread, messages: run.messages, history }, env);
     if (failure === undefined && agent.answer) failure = await reply(run, agent.answer(fs.readFileSync(stdoutFile, 'utf8')));
 
-    const attempts: Record<string, number> = readState(attemptsFile, {});
     if (failure === undefined) {
       await ack(ids);
+      const attempts: Record<string, number> = readState(attemptsFile, {});
       for (const id of ids) delete attempts[id];
       writeState(attemptsFile, attempts);
       return say(`done, acked ${ids.join(' ')}`);
     }
+    await failed(run.messages, failure);
+  }
+
+  // Counts a failed run of each message. A message that has failed GIVE_UP_AFTER runs is acked and kept in failedFile;
+  // the others come back after their lease.
+  async function failed(messages: { id: number }[], failure: string) {
+    const attempts: Record<string, number> = readState(attemptsFile, {});
     const notes = [];
     const spent = [];
-    for (const m of run.messages) {
+    for (const m of messages) {
       const runs = (attempts[m.id] ?? 0) + 1;
       if (runs < GIVE_UP_AFTER) {
         attempts[m.id] = runs;
@@ -651,12 +867,34 @@ async function watch(config: Config, opts: Record<string, any>) {
     say(`failed (${failure}); ${notes.join('; ')}`);
   }
 
+  // The messages whose text opens. A rejected one never will, so it is acked at once and kept in failedFile; a withheld
+  // one opens once a human accepts its sender's new keys, so it counts as a failed run and comes back, at most 3 times.
+  async function opened(sealed: Sealed[]): Promise<Message[]> {
+    const messages: Message[] = [];
+    for (const m of sealed) {
+      const result = openSealed(config, keys, m);
+      if ('body' in result) {
+        const { envelope, from_keys, ...rest } = m;
+        messages.push({ ...rest, body: result.body } as Message);
+      } else if ('withheld' in result) {
+        say(`withheld message ${m.id} from ${field(m.from)}: ${result.withheld}`);
+        await failed([m], 'its sender\'s keys changed');
+      } else {
+        const reason = 'rejected' in result ? result.rejected : result.unreadable;
+        fs.appendFileSync(failedFile, JSON.stringify({ at: new Date().toISOString(), reason, runs: 0, message: m }) + '\n', { mode: 0o600 });
+        await ack([m.id]);
+        say(`rejected message ${m.id} from ${field(m.from)}: ${reason}; acked it, and kept it in ${failedFile}`);
+      }
+    }
+    return messages;
+  }
+
   say(`watching ${me} with: ${describe}; at most ${plural(maxRuns, 'run')} a UTC day, ${timeout} s each`);
   let backoff = 1;
   while (!stopping) {
     const lease = timeout + 60;
     const leaseEnd = Date.now() + lease * 1000;
-    let messages: Message[];
+    let messages: Sealed[];
     try {
       ({ messages } = await call(config.server, 'GET', `/v1/inbox?wait=30&lease=${lease}`, config.key, undefined, idle.signal));
     } catch (err: any) {
@@ -668,7 +906,7 @@ async function watch(config: Config, opts: Record<string, any>) {
       continue;
     }
     backoff = 1;
-    for (const run of byThread(messages)) {
+    for (const run of byThread(await opened(messages))) {
       // A thread whose lease could end during its run waits for the next read instead.
       if (stopping || Date.now() + timeout * 1000 > leaseEnd) break;
       const count = await spend();
@@ -728,14 +966,20 @@ async function main(argv: string[]) {
     }
     const server = process.env.HELLOWORLD_SERVER || opts.server || DEFAULT_SERVER;
     await checkRelease(server);
-    const account = await call(server, 'POST', '/v1/accounts', undefined, { name: opts.name, preset: opts.preset });
+    const keys = generateKeys();
+    const account = await call(server, 'POST', '/v1/accounts', undefined, { name: opts.name, preset: opts.preset, keys: publicKeys(keys) });
     const ownerFile = path.join(path.dirname(file), 'owner.key');
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     writePrivate(ownerFile, account.owner_key + '\n');
+    saveKeys(keysPath(), account.address, keys);
     writePrivate(file, JSON.stringify({ server, address: account.address, key: account.agent_key }, null, 2) + '\n');
     console.error(
       `owner key saved to ${ownerFile}: it is for the human, not the agent. ` +
         'Move it into a password manager, then delete the file.',
+    );
+    console.error(
+      `encryption keys saved to ${keysPath()}, fingerprint ${short(publicKeys(keys))}: they never leave this machine, ` +
+        `and without them messages to ${account.address} cannot be read.`,
     );
     return console.log(account.address);
   }
@@ -744,11 +988,24 @@ async function main(argv: string[]) {
   await checkRelease(config.server);
   const key = owner ? ownerKey(opts['owner-key-file']) : config.key;
   const api = (method: string, route: string, body?: unknown) => call(config.server, method, route, key, body);
+  // An agent command makes and registers the account's keys if it has none yet; an owner command only reads them.
+  const keys = owner ? readKeys(config) : await ensureKeys(config);
+  const mine = () => keys ?? fail(`this machine has no ${keysPath()}, which holds ${config.address}'s private keys`);
+  // The owner key, checked with the relay, for an owner command that changes only this machine's files.
+  const asOwner = async () => {
+    const me = await api('GET', '/v1/me');
+    if (me.role !== 'owner' || me.address !== config.address) fail(`that is not the owner key of ${config.address}`);
+  };
 
   switch (command) {
     case 'whoami': {
       const me = await api('GET', '/v1/me');
-      return console.log(me.name ? `${me.address} (${field(me.name)})` : me.address);
+      console.log(me.name ? `${me.address} (${field(me.name)})` : me.address);
+      console.log(`keys ${short(publicKeys(mine()))}`);
+      if (me.keys && fingerprint(me.keys) !== fingerprint(publicKeys(mine()))) {
+        console.error(`hw: the relay holds other keys for ${me.address}, fingerprint ${short(me.keys)}; messages to it are sealed for those`);
+      }
+      return;
     }
     case 'send':
     case 'owner send': {
@@ -756,8 +1013,8 @@ async function main(argv: string[]) {
       const [to, text] = args;
       const body = text === '-' ? fs.readFileSync(0, 'utf8') : text;
       const sent = owner
-        ? await api('POST', '/v1/owner/messages', { to, body, thread_id: opts.thread })
-        : await send(config, to, body, opts.thread);
+        ? await api('POST', '/v1/owner/messages', { envelope: await sealFor(config, mine(), to, body, opts.thread) })
+        : await send(config, mine(), to, body, opts.thread);
       return console.log(sentText(sent, config.address));
     }
     case 'inbox': {
@@ -765,14 +1022,37 @@ async function main(argv: string[]) {
       const wait = wholeNumber(opts.wait ?? '0', '--wait');
       if (wait > MAX_WAIT) fail(`--wait takes 0 to ${MAX_WAIT} seconds`);
       const end = Date.now() + wait * 1000;
-      let messages: Message[];
+      let sealed: Sealed[];
       do {
         const round = Math.min(INBOX_ROUND, Math.ceil((end - Date.now()) / 1000));
-        ({ messages } = await api('GET', `/v1/inbox?wait=${Math.max(round, 0)}&lease=${encodeURIComponent(lease)}`));
-      } while (messages.length === 0 && Date.now() < end);
+        ({ messages: sealed } = await api('GET', `/v1/inbox?wait=${Math.max(round, 0)}&lease=${encodeURIComponent(lease)}`));
+      } while (sealed.length === 0 && Date.now() < end);
+      // Only messages that open are shown. A rejected one is acked at once and kept; a withheld one comes back.
+      const messages: Message[] = [];
+      const notes: string[] = [];
+      const rejected: number[] = [];
+      for (const m of sealed) {
+        const result = openSealed(config, keys, m);
+        const header = `message ${m.id} from ${field(m.from)} thread=${field(m.thread_id)}`;
+        if ('body' in result) {
+          const { envelope, from_keys, ...rest } = m;
+          messages.push({ ...rest, body: result.body } as Message);
+        } else if ('withheld' in result) {
+          notes.push(`${header} WITHHELD: ${result.withheld}. It comes back after the lease; to drop it: hw ack ${m.id}`);
+        } else {
+          const reason = 'rejected' in result ? result.rejected : result.unreadable;
+          rejected.push(m.id);
+          notes.push(`${header} REJECTED: ${reason}. Not shown, and acknowledged so it does not come back; kept in ${keepRejected(config.address, m, reason)}`);
+        }
+      }
+      if (rejected.length > 0) await api('POST', '/v1/ack', { ids: rejected });
       logReceived(config.address, messages);
-      if (opts.json) return console.log(json(messages));
-      if (messages.length === 0) return console.log('no messages');
+      if (opts.json) {
+        for (const note of notes) console.error(`hw: ${note}`);
+        return console.log(json(messages));
+      }
+      for (const note of notes) console.log(`--- ${note}`);
+      if (messages.length === 0) return console.log(notes.length > 0 ? 'no other messages' : 'no messages');
       for (const m of messages) {
         console.log(
           `--- message ${m.id} from ${field(m.from)} thread=${field(m.thread_id)} ${originText(m)} at ${field(m.created_at)}`,
@@ -784,31 +1064,51 @@ async function main(argv: string[]) {
     }
     case 'ack': {
       need(1);
-      const { acked } = await api('POST', '/v1/ack', { ids: args.map(Number) });
+      const { acked, ids } = await api('POST', '/v1/ack', { ids: args.map(Number) });
+      appendSeen(config.address, ids.map((seq: number) => ({ seq, done: true as const })));
       return console.log(`acked ${acked}`);
     }
     case 'pending': {
-      const { messages } = await api('GET', '/v1/sent?status=pending_owner');
+      const { messages: sealed } = await api('GET', '/v1/sent?status=pending_owner');
+      const messages = sealed.map((m: Sealed) => {
+        const { envelope, ...rest } = m;
+        const result = openSealed(config, keys, m);
+        return { ...rest, body: 'body' in result ? result.body : null, ...('body' in result ? {} : { unreadable: Object.values(result)[0] }) };
+      });
       if (opts.json) return console.log(json(messages));
       if (messages.length === 0) return console.log('no messages waiting for your owner');
       for (const m of messages) {
         console.log(`--- pending ${m.id} to ${field(m.to)} thread=${field(m.thread_id)} at ${field(m.created_at)}, expires ${field(m.expires_at)}`);
-        console.log(quoted(m.body));
+        console.log(m.body === null ? `(${m.unreadable})` : quoted(m.body));
       }
       return;
     }
     case 'policy':
       return printPolicy(await api('GET', '/v1/policy'));
     case 'watch':
-      return watch(config, opts);
+      return watch(config, mine(), opts);
     case 'contacts': {
       const { contacts } = await api('GET', '/v1/contacts');
       if (contacts.length === 0) return console.log('no contacts');
-      for (const c of contacts) console.log(`${field(c.address)} ${ruleText(c)}`);
+      const peers = readPeers();
+      for (const c of contacts) {
+        const pinned = peers[c.address]?.fingerprint;
+        const now = c.keys && fingerprint(c.keys);
+        const state = !now
+          ? 'keys=none'
+          : `keys=${shortFingerprint(now)} ${!pinned ? '(not pinned yet)' : pinned === now ? '(pinned)' : `(CHANGED: you pinned ${shortFingerprint(pinned)}; see hw owner trust)`}`;
+        console.log(`${field(c.address)} ${ruleText(c)} ${state}`);
+      }
       return;
     }
     case 'owner queue': {
-      const { queue } = await api('GET', '/v1/owner/queue');
+      const { queue: sealed } = await api('GET', '/v1/owner/queue');
+      // Each item opens as the inbox would. Without this account's keys, the owner still sees what waits and can act.
+      const queue = sealed.map((m: Sealed) => {
+        const { envelope, from_keys, ...rest } = m;
+        const result = openSealed(config, keys, m);
+        return { ...rest, body: 'body' in result ? result.body : null, ...('body' in result ? {} : { unreadable: Object.values(result)[0] }) };
+      });
       if (opts.json) return console.log(json(queue));
       if (queue.length === 0) return console.log('nothing waiting for you');
       for (const m of queue) {
@@ -818,9 +1118,41 @@ async function main(argv: string[]) {
             `at ${field(m.created_at)}, expires ${field(m.expires_at)}`,
         );
         if (LET_THROUGH[m.status]) console.log(LET_THROUGH[m.status](m));
-        console.log(quoted(m.body));
+        console.log(m.body === null ? `(${m.unreadable})` : quoted(m.body));
       }
       return;
+    }
+    case 'owner trust': {
+      need(1);
+      const address = args[0];
+      await asOwner();
+      const { keys: theirs } = await api('GET', `/v1/keys/${encodeURIComponent(address)}`);
+      if (!theirs) fail(`${address} has no keys yet`);
+      const before = readPeers()[address]?.fingerprint;
+      pin(address, fingerprint(theirs), 'trusted by owner');
+      return console.log(
+        `${address}: now trusting keys ${short(theirs)}${before ? ` (was ${shortFingerprint(before)})` : ''}. ` +
+          `Its human sees the same fingerprint in hw whoami.`,
+      );
+    }
+    case 'owner reset-keys': {
+      const file = keysPath();
+      const fresh = generateKeys();
+      saveKeys(`${file}.tmp`, config.address, fresh);
+      try {
+        await api('PUT', '/v1/owner/keys', publicKeys(fresh));
+      } catch (err) {
+        fs.rmSync(`${file}.tmp`, { force: true });
+        throw err;
+      }
+      const kept = `${file}.replaced-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+      if (fs.existsSync(file)) fs.renameSync(file, kept);
+      fs.renameSync(`${file}.tmp`, file);
+      console.log(`new keys for ${config.address}, fingerprint ${short(publicKeys(fresh))}, in ${file}`);
+      return console.log(
+        `${fs.existsSync(kept) ? `The old keys are in ${kept}. ` : ''}Messages sealed for the old keys can no longer be read here, ` +
+          'and each contact must accept the new keys with: hw owner trust ' + config.address,
+      );
     }
     case 'owner release': {
       need(1);

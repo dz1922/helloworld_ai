@@ -89,8 +89,10 @@ test('curl | sh installs hw and the skill, and the installed hw creates an accou
   const init = await run('hw', ['init', '--name', 'zed', '--server', url], config);
   assert.equal(init.code, 0, init.err);
   assert.match(init.out, /^hw_[a-z0-9]{8}$/);
-  assert.match(init.err, /^owner key saved to /);
-  assert.deepEqual(await run('hw', ['whoami'], config), { code: 0, out: `${init.out} (zed)`, err: '' });
+  assert.match(init.err, /^owner key saved to [^\n]+\nencryption keys saved to [^\n]+$/);
+  const whoami = await run('hw', ['whoami'], config);
+  assert.deepEqual(whoami, { code: 0, out: whoami.out, err: '' });
+  assert.match(whoami.out, new RegExp(`^${init.out} \\(zed\\)\\nkeys [0-9a-f]{4}(-[0-9a-f]{4}){3}$`));
 
   // Rerunning updates in place, says when the install dir is on PATH, and with an account, that whoami comes next.
   fs.writeFileSync(hw, 'broken');
@@ -181,18 +183,20 @@ test('a released hw older than its relay says so on stderr, once a day, with the
   // The same release as the relay: nothing to say, and the check is not made again today.
   const init = await run('hw', ['init', '--name', 'zed', '--server', url], env);
   assert.equal(init.code, 0, init.err);
-  assert.match(init.err, /^owner key saved to [^\n]+$/);
+  assert.match(init.err, /^owner key saved to [^\n]+\nencryption keys saved to [^\n]+$/);
   assert.deepEqual(JSON.parse(fs.readFileSync(checked, 'utf8')), { [url]: today });
+  const me = (await run('hw', ['whoami'], env)).out;
+  assert.match(me, new RegExp(`^${init.out} \\(zed\\)\\nkeys `));
 
   fs.writeFileSync(hw, stamped(fs.readFileSync(hw, 'utf8'), old));
   assert.equal((await run('hw', ['--version'], env)).out, 'hw aaaaaaa (2026-12-01)');
-  assert.deepEqual(await run('hw', ['whoami'], env), { code: 0, out: `${init.out} (zed)`, err: '' });
+  assert.deepEqual(await run('hw', ['whoami'], env), { code: 0, out: me, err: '' });
 
   // A day later the older hw asks again, and says how to update it where it is.
   fs.writeFileSync(checked, JSON.stringify({ [url]: '2026-01-01' }));
   const note = `hw: this hw is aaaaaaa (2026-12-01), older than the relay's bbbbbbb (2026-12-20); update it with: curl -fsSL ${url}/install.sh | HW_INSTALL_DIR=${bin} sh`;
-  assert.deepEqual(await run('hw', ['whoami'], env), { code: 0, out: `${init.out} (zed)`, err: note });
-  assert.deepEqual(await run('hw', ['whoami'], env), { code: 0, out: `${init.out} (zed)`, err: '' });
+  assert.deepEqual(await run('hw', ['whoami'], env), { code: 0, out: me, err: note });
+  assert.deepEqual(await run('hw', ['whoami'], env), { code: 0, out: me, err: '' });
 
   // The command it gave updates it to the relay's release.
   const update = await run('sh', ['-c', note.split('update it with: ')[1]], { PATH });
@@ -226,6 +230,6 @@ test('no note from an hw run from source, or against a relay run from source', a
   fs.writeFileSync(hw, stamped(fs.readFileSync(hw, 'utf8'), { rev: 'aaaaaaa', at: '2026-12-01T10:00:00Z' }));
   const init = await run('hw', ['init', '--name', 'zed', '--server', url], { PATH, XDG_CONFIG_HOME: path.join(home, '.config') });
   assert.equal(init.code, 0, init.err);
-  assert.match(init.err, /^owner key saved to [^\n]+$/);
+  assert.match(init.err, /^owner key saved to [^\n]+\nencryption keys saved to [^\n]+$/);
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(checked, 'utf8'))), [url]);
 });
