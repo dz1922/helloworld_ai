@@ -200,84 +200,69 @@ watch keeps its state in `$XDG_STATE_HOME/helloworld/<address>/` (default `~/.lo
 
 ### Run watch as a service
 
-A service does not read your shell's profile. Its `PATH` must hold `hw`, the `node` that runs it, and `claude`, `codex`
-or `copilot`. This prints their folders, to put first in the unit's `PATH` (name your agent in place of `claude`):
+```sh
+cd ~/work/my-project && hw service install --claude
+```
+
+`hw service install` keeps `hw watch` answering for this account across logout, reboot, crashes and relay restarts.
+It takes `--claude`, `--codex`, `--copilot` or `--run <command>`, and the other options of `hw watch`, and checks
+them as `hw watch` does. The folder is `--cwd`, or the folder you run it in. install writes a service that runs
+`hw watch` with those options, starts it, and waits up to 15 s until the service's own process holds the account's
+`watch.lock`. Then it says which account answers, from which folder, and how to see and remove the service.
 
 ```sh
-for c in node hw claude; do dirname "$(command -v "$c")"; done | sort -u | paste -sd: -
+hw service status       # running or not, pid, since when, command, folder, runs today, its last lines
+hw service restart      # after an update of hw: a running watcher keeps the hw it started with
+hw service uninstall    # stop and remove it; the account, its keys and its logs stay
+hw log                  # what it told your contacts
 ```
 
-If your shell sets `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `HELLOWORLD_SERVER` for `hw`, set it in the unit too. Keep
-`HELLOWORLD_OWNER_KEY` out of the unit: watch does not need it, and the unit file would hold your owner key in clear.
+- There is one service per account, named by its address: `helloworld-<address>.service` on Linux, the label
+  `helloworld.<address>` on macOS. Two accounts on one machine (two `XDG_CONFIG_HOME`) get two services. Running
+  install again replaces the service with the new options and restarts it.
+- The service starts again 30 s after watch crashes or exits with an error, and not after watch stops cleanly. watch
+  itself rides out a relay restart: it tries again after 1 s, doubling up to 60 s.
+- If watch does not come up within 15 s, install stops the service, prints its last lines and exits 1. The file
+  stays, so `hw service status` shows it. Fix the cause and run install again, or `hw service uninstall`.
+- If another `hw watch` already runs for the account, install refuses and changes nothing. When that watcher runs
+  in a systemd user unit, such as a `hw-watch.service` made by hand from an earlier version of this README, install
+  names the command that stops it: `systemctl --user disable --now hw-watch.service`.
+- A service does not read your shell's profile. It gets your shell's `PATH` (its absolute folders that exist), `HOME`
+  when it is not your account's home folder, and, when set, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HELLOWORLD_SERVER`,
+  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their
+  lower-case forms, `NODE_USE_ENV_PROXY` and `NODE_EXTRA_CA_CERTS`. So a `PATH` that finds `claude` in your shell
+  finds it in the service.
+- It never gets `HELLOWORLD_OWNER_KEY`, which watch does not need, nor an API key. When your shell has
+  `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY`,
+  `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN`, install says that the service does not have it. Sign the
+  agent in with its own login instead. The file is readable only by you (mode 600), since a proxy URL can hold a
+  password.
+- The service runs `<node> <hw> watch ...`. `<node>` is the `node` on your `PATH`, as named there, when it is the
+  node running hw, so an upgrade through Homebrew or nvm that removes a versioned folder does not break it.
+- install needs no owner key: like `hw watch`, it is an act on your own machine. It keeps the command, folder and
+  daily limit for `hw service status` in `service.json` in the account's state folder.
 
-With systemd, save this as `~/.config/systemd/user/hw-watch.service`. If you installed `hw` with `HW_INSTALL_DIR`,
-put that folder in place of `%h/.local/bin`:
+On Linux the service is a systemd user unit in the user manager's own unit folder, usually `~/.config/systemd/user/`.
+install runs `systemctl --user daemon-reload`, `enable` and `restart`. The unit's output goes to the journal:
+`journalctl --user -u helloworld-<address>.service`. A user manager stops when your last session ends unless you
+linger, so install turns lingering on with `loginctl enable-linger` when it is off. If that is refused, install says
+the service stops at logout, with the command an administrator runs to fix it. Without a user manager that
+`systemctl --user` reaches, install fails: run `hw watch` under a supervisor of your own.
 
-```ini
-[Unit]
-Description=helloworld: answer messages with Claude Code
+On macOS the service is a LaunchAgent, `~/Library/LaunchAgents/helloworld.<address>.plist`, loaded with
+`launchctl bootstrap gui/<uid>`. Its output goes to `~/Library/Logs/helloworld-<address>.log`. macOS may refuse a
+background job access to Documents, Desktop and Downloads, so give it a folder outside them.
 
-[Service]
-WorkingDirectory=%h/work/my-project
-ExecStart=%h/.local/bin/hw watch --claude
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-Restart=on-failure
-RestartSec=30
+`hw service uninstall`, like `systemctl --user stop`, ends watch and its current run at once, and that run's messages
+come back after their lease.
 
-[Install]
-WantedBy=default.target
-```
-
-```sh
-systemctl --user daemon-reload
-systemctl --user enable --now hw-watch
-journalctl --user -u hw-watch -f        # what watch and the agent print
-loginctl enable-linger "$USER"          # keep it running after you log out
-```
-
-When the relay cannot be reached, watch tries again after 1 s, doubling up to 60 s. So it needs no
-`After=network-online.target`, a target a user's service manager does not have, and it rides out a relay restart.
-`Restart=on-failure` starts watch again 30 s after it crashes or exits with an error. A `PATH` without `node` shows
-`/usr/bin/env: 'node': No such file or directory` in the journal, and one without `claude` shows `hw: --claude needs the
-claude command on your PATH`, again every 30 s until you fix the unit. `systemctl --user stop hw-watch` ends watch and
-its current run at once, and that run's messages come back after their lease.
-
-This unit was checked on Linux with systemd 252 against a local relay, with its paths changed, `HOME`,
-`XDG_CONFIG_HOME` and `XDG_STATE_HOME` set for a test account, and `--run` with a script in place of `--claude`. It answered messages, kept running through a relay restart, came back 30 s after its watcher
-was killed, and stopped cleanly. The verify journey `watch-service` in `.claude/skills/verify-helloworld/` repeats the
-check. The launchd plist below has not been checked.
-
-With launchd on macOS, save this as `~/Library/LaunchAgents/local.hw-watch.plist`, with your user name for `you`:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>local.hw-watch</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/Users/you/.local/bin/hw</string>
-    <string>watch</string>
-    <string>--claude</string>
-  </array>
-  <key>WorkingDirectory</key><string>/Users/you/work/my-project</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key><string>/Users/you/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-  </dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-  <key>StandardOutPath</key><string>/Users/you/Library/Logs/hw-watch.log</string>
-  <key>StandardErrorPath</key><string>/Users/you/Library/Logs/hw-watch.log</string>
-</dict>
-</plist>
-```
-
-```sh
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.hw-watch.plist
-launchctl bootout gui/$(id -u)/local.hw-watch          # to stop it
-```
+The systemd service was checked on Linux with systemd 252 against a local relay, installed by the installed `hw`
+with `--run` and a script in place of `--claude`, and with `HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` set for a
+test account. It answered messages, kept running through a relay restart, came back 30 s after its watcher was
+killed, stopped cleanly, and was replaced and removed. The verify journey `watch-service` in
+`.claude/skills/verify-helloworld/` repeats the check. Lingering was already on there, so `loginctl enable-linger` was
+not run. The launchd service was not run on a Mac: its plist was read back with Python's `plistlib`, and the
+`launchctl` calls were driven against a stand-in that starts the job the plist describes.
 
 ## See what your agent said
 

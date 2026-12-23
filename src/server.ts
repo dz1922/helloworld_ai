@@ -221,8 +221,9 @@ const escapeHtml = (text: string) =>
 
 // src/cli.ts as plain JavaScript in CommonJS: Node 20 runs an extensionless file without a package.json as CommonJS,
 // and only from 20.19 and 22.12 would it detect ES module syntax instead. The CLI imports node: built-ins and
-// ./envelope.ts, which goes inline in a function of its own, so hw.js stays one file.
-function cliScript(ts: string, envelopeTs: string): string {
+// modules of its own folder, such as ./envelope.ts, each of which goes inline in a function of its own, so hw.js stays
+// one file. `read` gives such a module's source by its file name.
+function cliScript(ts: string, read: (file: string) => string): string {
   const strip = (code: string) => {
     const emitWarning = process.emitWarning;
     process.emitWarning = ((warning: string | Error, ...rest: any[]) => {
@@ -236,13 +237,13 @@ function cliScript(ts: string, envelopeTs: string): string {
       process.emitWarning = emitWarning;
     }
   };
-  const envelope = strip(envelopeTs).replace(/^export /gm, '');
   const js = strip(ts).replace(
-    /^import \{([\w\s,]+)\} from '\.\/envelope\.ts';$/m,
-    (_, names: string) => `const {${names}} = (() => {\n${envelope}\nreturn {${names}};\n})();`,
+    /^import \{([\w\s,]+)\} from '\.\/(\w+\.ts)';$/gm,
+    (_, names: string, file: string) =>
+      `const {${names}} = (() => {\n${strip(read(file)).replace(/^export /gm, '')}\nreturn {${names}};\n})();`,
   );
   if (/^\s*(import|export)\b/m.test(js)) {
-    throw new Error('src/cli.ts may only import node: built-ins and ./envelope.ts, and export nothing');
+    throw new Error('src/cli.ts may import only node: built-ins and modules beside it, which import only node: built-ins; cli.ts exports nothing');
   }
   return js;
 }
@@ -265,7 +266,7 @@ export function createRelay(config: Config): http.Server {
   const read = (file: string) => fs.readFileSync(new URL(file, import.meta.url), 'utf8');
   const installSh = read('install.sh');
   const cliTs = read('cli.ts');
-  const hwJs = cliScript(cliTs, read('envelope.ts'));
+  const hwJs = cliScript(cliTs, read);
   const health = { ok: true, ...releaseOf(cliTs) };
   const skillMd = read('../skills/helloworld/SKILL.md');
   const llmsTxt = read('llms.txt');

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // helloworld CLI: one account per config file, talking to one relay.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -22,6 +22,8 @@ import {
   RELAY_HOST,
 } from './envelope.ts';
 import type { Keys, PublicKeys } from './envelope.ts';
+import { launchdLabel, launchdPlist, systemdUnit, unitName } from './service.ts';
+import type { ServiceSpec } from './service.ts';
 
 const DEFAULT_SERVER = 'https://hw.chaosland.xyz';
 // `git archive`, which makes each release, writes the commit and its time here (see .gitattributes); a checkout keeps
@@ -55,6 +57,12 @@ Agent commands, with the key in the config file:
                                           JSON on stdin. --claude, --codex and --copilot start that agent,
                                           and send its final answer to the sender; --allow adds a tool rule
                                           for Claude Code or Copilot. At most 50 runs a UTC day, 600 s each
+  service install (--run <command> | --claude | --codex | --copilot) [the other watch options]
+                                          for the human: keep hw watch running for this account through logout,
+                                          reboot, crashes and relay restarts, as a systemd user service on Linux or
+                                          a LaunchAgent on macOS. Run it again to change the options
+  service status | restart | uninstall    see the service and its last output, restart it after an update of
+                                          hw, or remove it (the account and its logs stay)
 
 Owner commands, for the human, with HELLOWORLD_OWNER_KEY or --owner-key-file <path>, or at a terminal (stdin and
 stdout both) with owner.key beside the config:
@@ -986,10 +994,8 @@ function byThread(messages: Message[]): Run[] {
   return [...runs.values()];
 }
 
-// `hw watch`: lease what arrives, start the agent once per thread, ack what a run that exits 0 handled. One run at a
-// time. A run that fails is not acked, so the relay delivers its messages again after the lease.
-async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
-  const me = config.address;
+// The options of `hw watch`, checked once for watch and for `hw service install`, which runs it.
+function watchOptions(opts: Record<string, any>) {
   const names = Object.keys(PRESETS);
   const chosen = ['run', ...names].filter((name) => opts[name]);
   if (chosen.length !== 1) fail(`watch needs one of --run <command>, ${names.map((name) => `--${name}`).join(', ')}`);
@@ -1003,6 +1009,14 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
   if (timeout < 1 || timeout > 3540) fail('--timeout takes 1 to 3540 seconds');
   const cwd = path.resolve(opts.cwd ?? '.');
   if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) fail(`--cwd ${cwd} is not a directory`);
+  return { chosen, preset, maxRuns, timeout, cwd };
+}
+
+// `hw watch`: lease what arrives, start the agent once per thread, ack what a run that exits 0 handled. One run at a
+// time. A run that fails is not acked, so the relay delivers its messages again after the lease.
+async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
+  const me = config.address;
+  const { chosen, preset, maxRuns, timeout, cwd } = watchOptions(opts);
 
   const dir = stateDir(me);
   // A preset's run prints to stdoutFile, not to watch's own output, and Codex writes its answer to answerFile.
@@ -1268,6 +1282,272 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
   process.exit(0);
 }
 
+// `hw service`: keeps `hw watch` running for this account as a service of the user, through logout, reboot, crashes
+// and relay restarts. One service per account, named by its address, so two accounts never collide.
+type Manager = {
+  name: string;
+  file: string;
+  text: (spec: ServiceSpec) => string;
+  pid: () => number; // the service's running process, or 0
+  start: () => void; // loads the file again and (re)starts the service
+  stop: () => void; // and keeps it from starting at the next boot or login
+  remove: () => void;
+  lines: (since?: number) => string[]; // the last lines it printed
+  notes: () => string[];
+};
+
+// A command's output, or undefined when it fails or is missing.
+const output = (file: string, args: string[]) => {
+  try {
+    return execFileSync(file, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch {
+    return undefined;
+  }
+};
+const must = (file: string, args: string[]) => {
+  try {
+    execFileSync(file, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (err: any) {
+    fail(`${file} ${args.join(' ')} failed: ${String(err.stderr || err.message).trim()}`);
+  }
+};
+
+function systemd(address: string): Manager {
+  const name = unitName(address);
+  const ctl = (...args: string[]) => output('systemctl', ['--user', ...args]);
+  const paths = ctl('show', '-P', 'UnitPath');
+  if (paths === undefined) {
+    fail('no systemd user manager answers systemctl --user, so hw cannot make a service here: run hw watch under a supervisor of your own');
+  }
+  // The user manager reads units from its own config folder, which need not be this shell's XDG_CONFIG_HOME.
+  const dir =
+    paths.split(/\s+/).find((d) => d.endsWith('/systemd/user') && !/^\/(run|etc|usr)\//.test(d)) ??
+    path.join(os.userInfo().homedir, '.config', 'systemd', 'user');
+  const file = path.join(dir, name);
+  const stop = () => void ctl('disable', '--now', name);
+  return {
+    name,
+    file,
+    text: systemdUnit,
+    pid: () => Number(ctl('show', '-P', 'MainPID', name) ?? 0),
+    start: () => {
+      for (const args of [['daemon-reload'], ['enable', name], ['restart', name]]) must('systemctl', ['--user', ...args]);
+    },
+    stop,
+    remove: () => {
+      stop();
+      fs.rmSync(file, { force: true });
+      ctl('daemon-reload');
+      ctl('reset-failed', name);
+    },
+    lines: (since) => {
+      const after = since === undefined ? [] : ['--since', `@${Math.floor(since / 1000)}`];
+      const text = output('journalctl', ['--user', '-u', name, '-n', '10', '--no-pager', '-o', 'cat', ...after]);
+      return (text ?? '').split('\n').filter(Boolean);
+    },
+    // Without lingering, the user manager and its services stop when the user's last session ends.
+    notes: () => {
+      if (output('loginctl', ['show-user', os.userInfo().username, '-P', 'Linger'])?.trim() === 'yes') return [];
+      if (output('loginctl', ['--no-ask-password', 'enable-linger']) !== undefined) return ['turned on lingering, so the service runs while you are logged out'];
+      return [
+        'the service stops when you log out, since systemd does not let you linger. To keep it running, have an administrator ' +
+          `run: sudo loginctl enable-linger ${os.userInfo().username}`,
+      ];
+    },
+  };
+}
+
+function launchd(address: string): Manager {
+  const name = launchdLabel(address);
+  const domain = `gui/${process.getuid!()}`;
+  const target = `${domain}/${name}`;
+  const file = path.join(os.homedir(), 'Library', 'LaunchAgents', `${name}.plist`);
+  const log = path.join(os.homedir(), 'Library', 'Logs', `helloworld-${address}.log`);
+  const loaded = () => output('launchctl', ['print', target]) !== undefined;
+  // bootout returns before the job is gone, and bootstrap refuses a label that is still loaded.
+  const unload = () => {
+    if (!loaded()) return;
+    output('launchctl', ['bootout', target]);
+    for (const end = Date.now() + 10_000; loaded() && Date.now() < end; ) pause(100);
+  };
+  const stop = () => {
+    unload();
+    output('launchctl', ['disable', target]);
+  };
+  return {
+    name,
+    file,
+    text: (spec) => launchdPlist(spec, log),
+    pid: () => Number(output('launchctl', ['print', target])?.match(/^\s*pid = (\d+)$/m)?.[1] ?? 0),
+    start: () => {
+      unload();
+      must('launchctl', ['enable', target]);
+      must('launchctl', ['bootstrap', domain, file]);
+    },
+    stop,
+    remove: () => {
+      stop();
+      fs.rmSync(file, { force: true });
+    },
+    lines: () => {
+      try {
+        return fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).slice(-10);
+      } catch {
+        return [];
+      }
+    },
+    notes: () => [],
+  };
+}
+
+// What the service gets of this shell's environment: a service manager does not read the shell's profile. Never the
+// owner key, and never an agent's API key, since the file holds the values in clear.
+const PASSED = [
+  'XDG_CONFIG_HOME',
+  'XDG_STATE_HOME',
+  'HELLOWORLD_SERVER',
+  'CLAUDE_CONFIG_DIR',
+  'CODEX_HOME',
+  'COPILOT_HOME',
+  ...['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].flatMap((name) => [name, name.toLowerCase()]),
+  'NODE_USE_ENV_PROXY',
+  'NODE_EXTRA_CA_CERTS',
+];
+const API_KEYS = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'];
+const isDir = (dir: string) => fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
+function serviceEnv() {
+  const dirs = (process.env.PATH ?? '').split(path.delimiter).filter((dir) => path.isAbsolute(dir) && isDir(dir));
+  const env: Record<string, string> = { PATH: [...new Set(dirs)].join(path.delimiter) };
+  if (os.homedir() !== os.userInfo().homedir) env.HOME = os.homedir();
+  for (const name of PASSED) if (process.env[name]) env[name] = process.env[name];
+  return env;
+}
+
+// The node on PATH as it is named there, since the path it resolves to holds a version that an upgrade removes.
+function nodeBinary() {
+  for (const dir of serviceEnv().PATH.split(path.delimiter)) {
+    try {
+      const found = path.join(dir, 'node');
+      if (fs.realpathSync(found) === fs.realpathSync(process.execPath)) return found;
+    } catch {}
+  }
+  return process.execPath;
+}
+
+// How to stop a watcher that runs for the account but not as its service, such as a unit made by hand.
+function otherWatcher(address: string, pid: number) {
+  let cgroup = '';
+  try {
+    cgroup = fs.readFileSync(`/proc/${pid}/cgroup`, 'utf8');
+  } catch {}
+  const unit = cgroup.match(/\/user@\d+\.service\/(?:[^\n]*\/)?([^/\n]+\.service)$/m)?.[1];
+  const how = unit
+    ? `It runs as the systemd user unit ${field(unit)}; stop it with: systemctl --user disable --now ${shellWord(unit)}`
+    : `Stop it with Ctrl-C in its terminal, or: kill ${pid}`;
+  return `hw watch already runs for ${address} (pid ${pid}), not as its service, so hw changed nothing. ${how}. Then run this again`;
+}
+
+const noService = (address: string) =>
+  `no service for ${address}; to make one: hw service install --claude (or --codex, --copilot, --run <command>)`;
+
+function service(config: Config, sub: string | undefined, opts: Record<string, any>) {
+  const me = config.address;
+  if (!['install', 'status', 'restart', 'uninstall'].includes(sub!)) fail(`hw service takes install, status, restart or uninstall\n\n${USAGE}`);
+  const options = sub === 'install' ? watchOptions(opts) : undefined;
+  const manager = process.platform === 'darwin' ? launchd(me) : systemd(me);
+  const dir = stateDir(me);
+  const savedFile = path.join(dir, 'service.json');
+  const holder = () => {
+    try {
+      return Number(fs.readFileSync(path.join(dir, 'watch.lock'), 'utf8'));
+    } catch {
+      return 0;
+    }
+  };
+  const lastLines = (since?: number) => quoted(manager.lines(since).join('\n') || '(nothing)');
+  // Waits up to 15 s until the service's own process holds watch.lock, and still does a second later: a watcher that
+  // the relay refuses takes the lock and exits.
+  const comeUp = (since: number) => {
+    manager.start();
+    for (const end = Date.now() + 15_000; Date.now() < end; pause(200)) {
+      const pid = manager.pid();
+      if (pid <= 0 || holder() !== pid) continue;
+      pause(1000);
+      if (manager.pid() === pid && holder() === pid) return pid;
+    }
+    manager.stop();
+    fail(
+      `${manager.name} did not start watching within 15 s, so hw stopped it. The last lines it printed:\n${lastLines(since)}\n` +
+        'Fix that, then run hw service install again; hw service uninstall removes it',
+    );
+  };
+
+  if (sub === 'install') {
+    const { chosen, preset, maxRuns, cwd } = options!;
+    const args = ['watch', ...(preset ? [`--${chosen[0]}`] : ['--run', opts.run])];
+    for (const rule of opts.allow ?? []) args.push('--allow', rule);
+    args.push('--cwd', cwd);
+    for (const name of ['max-runs', 'timeout']) if (opts[name] !== undefined) args.push(`--${name}`, opts[name]);
+    const running = holder();
+    if (alive(running) && running !== manager.pid()) fail(otherWatcher(me, running));
+    const text = manager.text({ address: me, argv: [nodeBinary(), path.resolve(process.argv[1]), ...args], cwd, env: serviceEnv() });
+    fs.mkdirSync(path.dirname(manager.file), { recursive: true });
+    writePrivate(manager.file, text);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeState(savedFile, { command: `hw ${args.map(shellWord).join(' ')}`, cwd, maxRuns });
+    const pid = comeUp(Date.now());
+    const withheld = API_KEYS.filter((name) => process.env[name]);
+    if (withheld.length > 0) {
+      console.error(
+        `hw: the service does not get ${withheld.join(', ')} from this shell, as hw writes no key into its file. If the ` +
+          'agent needs one, sign the agent in with its own login, or give --run a script that reads the key from a file',
+      );
+    }
+    for (const note of manager.notes()) console.error(`hw: ${note}`);
+    return console.log(
+      [
+        `installed ${manager.file}, and it runs (pid ${pid}): ${me} answers its messages with ` +
+          `hw ${args.map(shellWord).join(' ')}, through logout, reboot, crashes and relay restarts.`,
+        ...(preset ? [`Contacts who write to ${me} can learn what is in ${cwd}.`] : []),
+        'hw service status shows it, and hw log what it said. hw service uninstall removes it.',
+      ].join('\n'),
+    );
+  }
+
+  if (!fs.existsSync(manager.file)) {
+    if (sub === 'uninstall') return console.log(`${noService(me)}. There is nothing to remove`);
+    console.log(noService(me));
+    process.exit(1);
+  }
+  if (sub === 'uninstall') {
+    manager.remove();
+    fs.rmSync(savedFile, { force: true });
+    return console.log(`removed ${manager.file}: ${me} no longer answers on its own. Its account, keys and logs stay, and hw log shows what it said`);
+  }
+  if (sub === 'restart') return console.log(`restarted ${manager.name}: pid ${comeUp(Date.now())}`);
+
+  const saved = readState<{ command?: string; cwd?: string; maxRuns?: number }>(savedFile, {});
+  const pid = manager.pid();
+  const today = new Date().toISOString().slice(0, 10);
+  const budget = readState(path.join(dir, 'budget.json'), { day: today, runs: 0 });
+  let since = '';
+  try {
+    if (holder() === pid) since = `, since ${fs.statSync(path.join(dir, 'watch.lock')).mtime.toISOString()}`;
+  } catch {}
+  console.log(
+    [
+      `${manager.name}: ${pid > 0 ? `running, pid ${pid}${since}` : 'not running'}`,
+      `command: ${saved.command ?? '(unknown)'}`,
+      `folder: ${saved.cwd ?? '(unknown)'}`,
+      `runs today: ${budget.day === today ? budget.runs : 0} of ${saved.maxRuns ?? 50}`,
+      `file: ${manager.file}`,
+      'last lines it printed:',
+      lastLines(),
+    ].join('\n'),
+  );
+  if (pid <= 0) process.exit(1);
+}
+
 async function main(argv: string[]) {
   const { values: opts, positionals } = parseArgs({
     args: argv,
@@ -1364,6 +1644,8 @@ async function main(argv: string[]) {
   const config = loadConfig();
   // Only this machine's thread logs: no relay call and no key.
   if (command === 'log') return printLog(config.address, opts);
+  // A local act of the human, like hw watch: no relay call and no owner key.
+  if (command === 'service') return service(config, args[0], opts);
   await checkRelease(config.server);
   const key = owner ? ownerKey(opts['owner-key-file']) : config.key;
   const api = (method: string, route: string, body?: unknown) => call(config.server, method, route, key, body);

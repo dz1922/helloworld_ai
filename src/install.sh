@@ -65,6 +65,10 @@ main() {
   # Where hw keeps its account, so a rerun does not send the user to `hw init` again.
   if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/helloworld/config.json" ]; then
     say "next: hw whoami (you already have an account)"
+    # A running service keeps the hw it started with until it restarts.
+    if "$dir/hw" service status > /dev/null 2>&1; then
+      say "this account's hw service still runs the hw from before; to have it run this one: hw service restart"
+    fi
   else
     say "next: hw init"
   fi

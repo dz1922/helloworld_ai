@@ -96,36 +96,39 @@ failed run comes back within seconds, not after the timeout plus 60 s.
 
 ## Running as a service
 
-README shows a systemd user unit and a launchd plist. The systemd unit was checked on 2026-12-21, on Linux with
-systemd 252, a user manager with linger on, and Node 24.18.0. It ran with its paths moved into a verify run, `HOME`,
-`XDG_CONFIG_HOME` and `XDG_STATE_HOME` set for a test account, and `--run <script>` in place of `--claude`, as the
-unit `hw-watch-verify-<8 hex>` against a local relay. The verify journey `watch-service` repeats the check and passed
-with 39 checks in 38 s. The journal showed:
+`hw service install` writes the service (README, "Run watch as a service"); `src/service.ts` makes the systemd unit
+and the launchd plist from one `ServiceSpec`. The systemd service was checked on 2026-12-23, on Linux with systemd
+252, a user manager with linger on, and Node 24, by the verify journey `watch-service`: 67 checks in 47 s, with the
+installed `hw`, `--run <script>` in place of `--claude`, and `XDG_CONFIG_HOME` and `XDG_STATE_HOME` set for a test
+account. The journal showed:
 
 - At start, `watching <address> with: <script>; at most 50 runs a UTC day, 600 s each`. The run found `hw` in the
-  unit's `PATH` folder and `node` at `/usr/bin/node`, and had no `HELLOWORLD_OWNER_KEY`. Its reply reached the sender,
-  then `done, acked <id>`.
+  folder first on the caller's `PATH` and `node` at `/usr/bin/node`, ran in the project folder, and had no
+  `HELLOWORLD_OWNER_KEY`. Its reply reached the sender, then `done, acked <id>`.
 - After a relay restart (SIGTERM, then a new relay on the same port and DB):
   `cannot reach http://127.0.0.1:<port>: UND_ERR_SOCKET; trying again in 1 s`. The same process then answered the
   next message, and systemd did not restart the unit (`NRestarts` 0).
-- After a SIGKILL to the watcher: `Main process exited, code=killed, status=9/KILL` and
-  `Failed with result 'signal'`. 30 s later came `Scheduled restart job, restart counter is at 1`, a new `watching`
-  line, and the next message answered.
+- After a SIGKILL to the watcher: `Failed with result 'signal'`, and 30 s later
+  `Scheduled restart job, restart counter is at 1`, a new `watching` line, and the next message answered.
 - On `systemctl --user stop` during a run: `killed the run; its messages come back after their lease`, then
   `stopped`. Within 5 s the unit was inactive, with result `success` and exit status 0. The run's process was gone,
   and so was `watch.lock`.
-- Two failures were seen once each with `systemd-run --user`, and are not in the journey. A `PATH` without `node`
-  gives `/usr/bin/env: 'node': No such file or directory` with status 127. `--claude` with no `claude` on the `PATH`
-  gives `hw: --claude needs the claude command on your PATH` with status 1. Either way, `Restart=on-failure` tries
-  again every 30 s.
+- install refused while a watcher ran in another user unit, and named `systemctl --user disable --now <unit>`.
+  `hw service restart`, a reinstall with other options and `hw service uninstall` did what they say.
+
+test/service.test.ts starts a unit whose folder, command and `PATH` hold spaces, `%h`, `$HOME`, quotes, a backslash
+and `<&>` under the real user manager, after `systemd-analyze --user verify`, and reads back the same values. It reads
+the plist back with Python's `plistlib`, and drives the launchd sequence (`enable`, `bootout` and a wait,
+`bootstrap`, `disable`) with a stand-in `launchctl` that starts the job the plist describes.
 
 Not checked:
 
-- The launchd plist.
+- launchd on a Mac.
 - A real agent under `--claude`, `--codex` or `--copilot`, which would call a model.
 - `loginctl enable-linger`. The host already had linger on.
-- `systemctl --user enable` without `--runtime`. It writes to `~/.config/systemd/user`, which the check must not touch.
+- A reboot or a logout.
 - A relay that stays away for more than one retry.
+- `COPILOT_HOME`, passed to the service when set: neither Copilot nor its docs were at hand to confirm the name.
 
 ## Not in scope
 
@@ -156,3 +159,14 @@ owner notifications.
   environment had no `HELLOWORLD_` variables. A unit file is plain text.
 - 2026-12-21: the crash step waits the README's full `RestartSec=30` rather than a shorter test value, so the check
   covers the README's own setting. That costs about 30 s per run.
+- 2026-12-23: `hw service install` writes the unit or plist, so the README no longer holds one, and the
+  `watch-service` journey drives the command instead of the README's block. Its unit is the one a user gets, in the
+  user manager's own unit folder and named after the journey's test account, and its trap removes it.
+- 2026-12-23: systemd 252 refuses a quote or a backslash in the program's own path, escaped or not, and does not
+  expand `$` there. So `ExecStart` escapes the program (node) apart from its arguments, and the generator refuses a
+  program path with a quote or a backslash. Every argument, `--run`'s command included, is escaped.
+- 2026-12-23: install counts the service as up when the service's main process holds `watch.lock` and still holds it
+  a second later. watch takes the lock before its first relay read, and a key the relay refuses ends it right after.
+- 2026-12-23: a service that does not come up is stopped and disabled (`launchctl disable` on macOS, so a login does
+  not load it again), and its file stays, so `hw service status` shows its last lines. `service.json` in the state
+  folder holds the command, folder and daily limit for `hw service status`.

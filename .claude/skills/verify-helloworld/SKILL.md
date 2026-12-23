@@ -122,7 +122,7 @@ If a session died with runs still up, run `for r in .verify/*/; do HWV_RUN="$r" 
 - `scripts/hwv` provides every command above. `hwv help` lists them.
 - `scripts/shots.mjs <url> <dir> <name>=<path>...` screenshots pages in headless Chromium, light and dark, desktop and phone, over the DevTools protocol with no dependencies. It fails on a request to another origin or any page error. The explorer journey runs it.
 - `journeys/<feature>.sh` is executable and is the same as `hwv journey <feature>`. Each one runs `up` with its own port, DB and configs, then `doctor`, then the feature file's bullets as checks, then `verdict`, and `down` from a trap. It exits 0 only when every check passes, and 77 when the host lacks what it needs, which `hwv journey` prints as SKIP. `hwv journey all` runs them all.
-- `journeys/watch-service.sh` also needs a systemd user manager. It writes a unit named `hw-watch-verify-<8 hex>` to `$XDG_RUNTIME_DIR/systemd/user/`, enables it with `--runtime`, and disables and deletes it from its trap. Never point it, or any verification, at the owner's own `hw-watch.service`.
+- `journeys/watch-service.sh` also needs a systemd user manager. Through `hw service install` it writes one unit, `helloworld-<its test address>.service`, to the user manager's unit folder, and removes it from its trap, with `hw service uninstall` and then by hand. Its transient unit `hw-watch-verify-<8 hex>` goes away when stopped. Never point it, or any verification, at the owner's own `hw-watch.service` or the owner's own account.
 
 ## Keeping the map honest
 
