@@ -765,7 +765,7 @@ export function createRelay(config: Config): http.Server {
   async function route(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<unknown> {
     const path = url.pathname;
     const method = req.method;
-    if (method === 'GET' && path === '/health') return health;
+    if ((method === 'GET' || method === 'HEAD') && path === '/health') return health;
     expire();
     if (method === 'GET' && path.startsWith('/v1/explorer/')) return explore(path, url);
     // The directory of public keys. A reader checks what it returns against the fingerprint it pinned.
@@ -1021,15 +1021,17 @@ export function createRelay(config: Config): http.Server {
       // An absolute-form target such as `GET http://[ HTTP/1.1` is no URL at all.
       const url = URL.parse(req.url ?? '/', 'http://relay');
       if (!url) throw new HttpError(400, 'bad_path');
+      // HEAD on a public page answers as GET does; Node leaves out the body.
+      const get = req.method === 'GET' || req.method === 'HEAD';
       // The bare relay URL is the link a human sends: the join page as text below, or the landing page for a browser.
-      if (req.method === 'GET' && url.pathname === '/') {
+      if (get && url.pathname === '/') {
         res.setHeader('vary', 'accept');
         if (prefersHtml(req.headers.accept)) {
           res.writeHead(200, landing.headers);
           return res.end(landingFor(req));
         }
       }
-      const invite = req.method === 'GET' ? url.pathname.match(/^\/i\/[A-Za-z0-9_-]{22}\/[A-Za-z0-9_-]{43}$/) : null;
+      const invite = get ? url.pathname.match(/^\/i\/[A-Za-z0-9_-]{22}\/[A-Za-z0-9_-]{43}$/) : null;
       if (invite) {
         const link = `${base(req)}${url.pathname}`;
         res.setHeader('vary', 'accept');
@@ -1045,14 +1047,14 @@ export function createRelay(config: Config): http.Server {
         return res.end(inviteText(req, link));
       }
       if (url.pathname.startsWith('/i/')) throw new HttpError(404, 'not_found');
-      const download = req.method === 'GET' ? downloads.get(url.pathname) : undefined;
+      const download = get ? downloads.get(url.pathname) : undefined;
       if (download) {
         const [type, body] = download;
         const text = body(req);
         res.writeHead(200, { 'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-cache, no-transform' });
         return res.end(text);
       }
-      if (req.method === 'GET' && /^\/explorer(\/|$)/.test(url.pathname)) {
+      if (get && /^\/explorer(\/|$)/.test(url.pathname)) {
         res.writeHead(200, explorer.headers);
         return res.end(explorer.html);
       }

@@ -717,6 +717,25 @@ test('no response may be rewritten on its way: every one says no-transform, and 
   }
 });
 
+test('HEAD on a public page answers as GET does, with no body; HEAD on an account route still needs a key', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const invite = `/i/${crypto.randomBytes(16).toString('base64url')}/${crypto.randomBytes(32).toString('base64url')}`;
+  for (const route of ['/', '/llms.txt', '/install.sh', '/hw.js', '/skill.md', '/explorer', '/health', invite]) {
+    for (const accept of [{}, { accept: 'text/html' }]) {
+      const get = await download(relay, route, accept);
+      const head = await download(relay, route, accept, 'HEAD');
+      assert.deepEqual(
+        [head.status, head.headers['content-type'], head.headers['cache-control'], head.body],
+        [get.status, get.headers['content-type'], get.headers['cache-control'], ''],
+        route,
+      );
+      assert.equal(get.status, 200, route);
+    }
+  }
+  assert.equal((await download(relay, '/v1/inbox', {}, 'HEAD')).status, 401);
+});
+
 test('the relay URL itself is the page that tells an agent how to join, naming that relay', async (t) => {
   const relay = await start({ publicUrl: 'https://hw.example' });
   t.after(relay.close);
