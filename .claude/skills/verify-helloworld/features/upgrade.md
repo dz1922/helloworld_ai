@@ -28,5 +28,5 @@ A relay from before end-to-end encryption, `013faca`, kept bodies in plaintext a
 
 ## Gotchas
 
-- A rollback, the old release on the migrated database, is covered by `test/upgrade.test.ts`: the old relay starts on it and stores a plaintext message, and the next start of this release discards that one, keeps the sealed one, and scrubs the file again.
+- A rollback, the old release on the migrated database, is covered by `test/upgrade.test.ts`: the old relay starts on it and stores a plaintext message, and the next start of this release discards that one, keeps the sealed one, and scrubs the file again. Its second test runs this `hw` against the rolled-back relay: `inbox` and `watch` stop and acknowledge nothing, `send` sends nothing, each saying the relay is older, and the waiting messages open once the relay rolls forward.
 - `test/upgrade.test.ts` also holds a reader on the WAL during the upgrade: the relay stops with `cannot empty the WAL`, keeps the fingerprint secret as its mark, and the next start scrubs.

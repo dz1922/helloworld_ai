@@ -2,7 +2,7 @@
 // by this relay: no plaintext may survive in the file, its WAL or a backup, and the ledger keeps every message.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -51,12 +51,29 @@ async function relay(t: TestContext, dir: string, db: string) {
 
 const holds = (file: string, text: string) => fs.existsSync(file) && fs.readFileSync(file).includes(text);
 
-test(`a database from ${OLD} keeps its accounts and ledger, and loses every plaintext body, even across a rollback`, { skip: !hasOld && `no commit ${OLD} here` }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-upgrade-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+// Writes the old release's src and skills into <dir>/old, and returns that folder.
+function exportOld(dir: string) {
   const old = path.join(dir, 'old');
   fs.mkdirSync(old);
   execFileSync('sh', ['-c', `git -C "$1" archive ${OLD} src skills | tar -x -C "$2"`, 'sh', root, old]);
+  return old;
+}
+
+// This checkout's hw as `who`, with its config and state under <dir>/<who>, talking to `url`.
+function hw(dir: string, who: string, url: string, ...args: string[]) {
+  const env = { ...process.env, XDG_CONFIG_HOME: path.join(dir, who), XDG_STATE_HOME: path.join(dir, who, 'state'), HELLOWORLD_SERVER: url };
+  delete env.HELLOWORLD_OWNER_KEY;
+  return new Promise<{ code: number; out: string; err: string }>((resolve) => {
+    execFile(process.execPath, [path.join(root, 'src/cli.ts'), ...args], { env, timeout: 30_000 }, (err: any, out, errOut) =>
+      resolve({ code: err ? (err.code ?? 1) : 0, out: out.trim(), err: errOut.trim() }),
+    );
+  });
+}
+
+test(`a database from ${OLD} keeps its accounts and ledger, and loses every plaintext body, even across a rollback`, { skip: !hasOld && `no commit ${OLD} here` }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-upgrade-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const old = exportOld(dir);
   const db = path.join(dir, 'relay.db');
 
   // The old relay and an old client's accounts: alice and bob are contacts, carol is a stranger to bob.
@@ -161,4 +178,46 @@ test(`a database from ${OLD} keeps its accounts and ledger, and loses every plai
   await again.kill();
   const quiet = await relay(t, root, db);
   assert.doesNotMatch(quiet.out(), /discarded/, 'a relay that finds no plaintext does nothing');
+});
+
+test(`after a rollback to ${OLD}, this hw reads, acknowledges and sends nothing, and says why`, { skip: !hasOld && `no commit ${OLD} here` }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-rollback-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const old = exportOld(dir);
+  const db = path.join(dir, 'relay.db');
+
+  // On this release: bob and carol each have a message from alice waiting.
+  const now = await relay(t, root, db);
+  const init = async (who: string) => (await hw(dir, who, now.url, 'init', '--name', who)).out;
+  const [alice, bob, carol] = [await init('alice'), await init('bob'), await init('carol')];
+  const allow = (who: string, address: string) =>
+    hw(dir, who, now.url, 'owner', 'allow', address, '--owner-key-file', path.join(dir, who, 'helloworld', 'owner.key'));
+  for (const [a, b] of [['alice', bob], ['alice', carol], ['bob', alice], ['carol', alice]]) assert.equal((await allow(a, b)).code, 0);
+  for (const [to, text] of [[bob, 'for bob, sent before the rollback'], [carol, 'for carol, sent before the rollback']]) {
+    assert.match((await hw(dir, 'alice', now.url, 'send', to, text)).out, /^delivered id=\d+ /);
+  }
+  await now.kill();
+
+  // The rollback. Rejecting what the old relay serves would acknowledge it, and that would delete it.
+  const back = await relay(t, old, db);
+  const why = (did: string) =>
+    `hw: the relay at ${back.url} is older than this hw and does not carry end-to-end encrypted messages, so hw ${did} nothing. Its operator must update it`;
+  const read = await hw(dir, 'bob', back.url, 'inbox');
+  assert.deepEqual([read.code, read.out, read.err], [1, '', why('read and acknowledged')]);
+  const watched = await hw(dir, 'carol', back.url, 'watch', '--run', 'cat > /dev/null');
+  assert.deepEqual([watched.code, watched.err], [1, why('read and acknowledged')]);
+  const sent = await hw(dir, 'alice', back.url, 'send', bob, 'sent during the rollback');
+  assert.deepEqual([sent.code, sent.out, sent.err], [1, '', why('sent')]);
+  await back.kill();
+  const raw = new DatabaseSync(db);
+  const waiting = raw.prepare('SELECT recipient FROM messages ORDER BY id').all() as { recipient: string }[];
+  assert.deepEqual(waiting.map((m) => m.recipient), [bob, carol], 'both still wait, and nothing new');
+  // The old relay leased them when it served them. Their leases end.
+  raw.prepare("UPDATE messages SET expires_at = '2000-01-01T00:00:00.000Z' WHERE status = 'leased'").run();
+  raw.close();
+
+  // Rolled forward, each opens for its reader.
+  const forward = await relay(t, root, db);
+  assert.match((await hw(dir, 'bob', forward.url, 'inbox')).out, /\| for bob, sent before the rollback/);
+  assert.match((await hw(dir, 'carol', forward.url, 'inbox')).out, /\| for carol, sent before the rollback/);
 });

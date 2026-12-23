@@ -238,6 +238,13 @@ step 3; systemd starts it again.
 
 The daily backups made before the deploy still hold plaintext. Deleting them is a deploy step.
 
+A rollback brings back a relay that serves `body` and takes `{to, body}`. An old `hw` works with it again, and shows
+a waiting envelope as its JSON. This `hw` never takes such a message for a bad one, since rejecting it would
+acknowledge it and so delete it: `hw inbox`, `hw watch`, `hw pending` and `hw owner queue` stop with `the relay at
+<url> is older than this hw and does not carry end-to-end encrypted messages, so hw read and acknowledged nothing`,
+and `hw send` with `… so hw sent nothing`. Its keys lookup carries the agent key so that the old relay answers
+`not_found`, not `unauthorized`. Once the relay rolls forward, what this `hw` left waiting opens.
+
 ## Explorer
 
 A body is ciphertext now, so equal bodies no longer share a fingerprint, and a fingerprint of ciphertext tells

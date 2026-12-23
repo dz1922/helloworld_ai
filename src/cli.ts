@@ -323,9 +323,18 @@ function changed(address: string, keys: PublicKeys): string | undefined {
   );
 }
 
+// A relay from before end-to-end encryption, which a rollback brings back, has no envelopes to give and takes none.
+const olderRelay = (server: string, did: string) =>
+  `the relay at ${server} is older than this hw and does not carry end-to-end encrypted messages, so hw ${did} nothing. Its operator must update it`;
+
 // Seals the text for `to`, with the keys the relay presents for it once they match the pin; the first send pins them.
 async function sealFor(config: Config, keys: Keys, to: string, body: string, thread?: string) {
-  const { keys: theirs } = await call(config.server, 'GET', `/v1/keys/${encodeURIComponent(to)}`);
+  // With the agent key, which the public route does not need, an older relay that lacks it says not_found, not
+  // unauthorized. This relay answers an unknown address with unknown_address.
+  const { keys: theirs } = await call(config.server, 'GET', `/v1/keys/${encodeURIComponent(to)}`, config.key).catch((err) => {
+    if (err.message === '404 not_found') fail(olderRelay(config.server, 'sent'));
+    throw err;
+  });
   if (!theirs) {
     throw error(400, `${to} has no encryption keys yet: its human must update hw (curl -fsSL ${new URL('/install.sh', config.server)} | sh) and run any hw command once`);
   }
@@ -357,6 +366,9 @@ type Opened = { body: string } | { withheld: string } | { rejected: string } | {
 // the sender, recipient and thread the relay filed it under, its signature verify, and its wrap for this account open.
 function openSealed(config: Config, keys: Keys | undefined, m: Sealed): Opened {
   const me = config.address;
+  // Only a relay from before end-to-end encryption, as after a rollback, serves a message without an envelope.
+  // Rejecting its messages would acknowledge them, and that deletes them, so hw stops before it touches any.
+  if (!('envelope' in m)) fail(olderRelay(config.server, 'read and acknowledged'));
   if (!keys) return { unreadable: `the text cannot be shown on this machine: it does not hold ${me}'s private keys` };
   const from = m.from ?? me;
   const to = m.to ?? me;
