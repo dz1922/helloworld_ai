@@ -120,6 +120,14 @@ test('hw invite prints one link and a sentence; hw init --invite makes the accou
   const again = await run('bob', ['init', '--invite', link], null);
   assert.equal(again.code, 1);
   assert.match(again.err, new RegExp(`^hw: already initialized as ${bob} \\(.*\\), so this creates nothing\\. .*ask your human to run: hw accept ${link}$`));
+  // A link names its relay's host as the relay checks a Host: a name or an IP address. Anything else, such as shell
+  // syntax, is not a link, so it never reaches a command hw prints; and a command quotes the link it prints.
+  const code = 'A'.repeat(22);
+  const crafted = `https://x;{touch,PWNED};.example/i/${code}/${'A'.repeat(43)}`;
+  assert.deepEqual(await run('bob', ['init', '--invite', crafted], null), { code: 1, out: '', err: `hw: not an invite link: ${crafted}` });
+  assert.deepEqual((await asOwner('bob', 'accept', `https://a b.example/i/${code}/${'A'.repeat(43)}`)).err, `hw: not an invite link: https://a b.example/i/${code}/${'A'.repeat(43)}`);
+  const v6 = `http://[::1]:9/i/${code}/${'A'.repeat(43)}`;
+  assert.match((await run('bob', ['init', '--invite', v6], null)).err, new RegExp(`ask your human to run: hw accept '${v6.replace(/[[\]]/g, '\\$&')}'$`));
   const listed = await asOwner('alice', 'invite', 'list');
   assert.match(listed.out, new RegExp(`^${id} accepted by ${bob} at \\S+, made \\S+$`));
   assert.equal((await asOwner('alice', 'invite', 'revoke', id)).out, `${id} is not open, so there is nothing to revoke`);

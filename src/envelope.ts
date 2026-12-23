@@ -25,6 +25,11 @@ export type Envelope = {
 
 export class EnvelopeError extends Error {}
 
+// A relay's host and port, as a Host header or an invite link gives them: a name or a bracketed IP address. The relay
+// refuses any other Host, and hw any other invite link, so neither ever puts a quote, a space, `;` or `$` into
+// install.sh or a command it prints.
+export const RELAY_HOST = /^([a-z0-9-]+(\.[a-z0-9-]+)*|\[[0-9a-f:.]+\])(:\d{1,5})?$/i;
+
 const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64url');
 const raw = (text: string) => Buffer.from(text, 'base64url');
 // Base64url in its one canonical spelling, so a key has one fingerprint and a field one encoding.

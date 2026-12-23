@@ -18,7 +18,7 @@ import {
   type Policy,
   type Preset,
 } from './policy.ts';
-import { bodySize, fingerprint, isFingerprint, parseEnvelope, parsePublicKeys, verify, type PublicKeys } from './envelope.ts';
+import { RELAY_HOST, bodySize, fingerprint, isFingerprint, parseEnvelope, parsePublicKeys, verify, type PublicKeys } from './envelope.ts';
 
 export type Config = {
   port: number;
@@ -190,14 +190,14 @@ function clientIp(req: http.IncomingMessage, trustProxy: boolean): string {
   return firstHeader(req, 'cf-connecting-ip') || firstHeader(req, 'x-forwarded-for') || peer;
 }
 
-// Both go into install.sh between single quotes, so neither may hold a quote, a space or a `$`.
-const HOST = /^([a-z0-9-]+(\.[a-z0-9-]+)*|\[[0-9a-f:.]+\])(:\d{1,5})?$/i;
+// HELLOWORLD_PUBLIC_URL goes into install.sh between single quotes, as the Host does, so it may not hold a quote, a space
+// or a `$`.
 const PUBLIC_URL = /^https?:\/\/[\w.~:\[\]\/%-]+$/;
 
 // The URL this request reached the relay at: http, or the scheme a trusted proxy names, and the Host header.
 function requestUrl(req: http.IncomingMessage, trustProxy: boolean): string {
   const host = req.headers.host ?? '';
-  if (!HOST.test(host)) throw new HttpError(400, 'bad_host');
+  if (!RELAY_HOST.test(host)) throw new HttpError(400, 'bad_host');
   const https = viaProxy(req, trustProxy) && firstHeader(req, 'x-forwarded-proto') === 'https';
   return `${https ? 'https' : 'http'}://${host}`;
 }

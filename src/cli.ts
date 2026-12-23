@@ -19,6 +19,7 @@ import {
   shortFingerprint,
   unwrap,
   verify,
+  RELAY_HOST,
 } from './envelope.ts';
 import type { Keys, PublicKeys } from './envelope.ts';
 
@@ -305,7 +306,8 @@ function pin(address: string, full: string, via: string) {
   locked(peersPath(), () => writeState(peersPath(), { ...readPeers(), [address]: { fingerprint: full, via, at: new Date().toISOString() } }));
 }
 
-// An invite link as the human pasted it: <relay>/i/<code>/<fingerprint>. The fingerprint is the inviter's, in full.
+// An invite link as the human pasted it: <relay>/i/<code>/<fingerprint>. The fingerprint is the inviter's, in full. Its
+// host follows the relay's own rule for a Host, as the relay that made the link has one.
 type Invite = { server: string; code: string; fingerprint: string; link: string };
 // URL.parse is not in Node 20.
 const parseUrl = (text: string) => {
@@ -318,7 +320,7 @@ const parseUrl = (text: string) => {
 function parseInvite(link: string): Invite {
   const url = parseUrl(link.trim());
   const [, code, full] = url?.pathname.match(/^\/i\/([A-Za-z0-9_-]{22})\/([A-Za-z0-9_-]{43})$/) ?? [];
-  if (!url || !/^https?:$/.test(url.protocol) || !code || !isFingerprint(full)) fail(`not an invite link: ${field(link)}`);
+  if (!url || !/^https?:$/.test(url.protocol) || !RELAY_HOST.test(url.host) || !code || !isFingerprint(full)) fail(`not an invite link: ${field(link)}`);
   return { server: url.origin, code, fingerprint: full, link: `${url.origin}${url.pathname}` };
 }
 const sameRelay = (a: string, b: string) => parseUrl(a)?.origin === parseUrl(b)?.origin;
@@ -1244,7 +1246,7 @@ async function main(argv: string[]) {
       if (invite) {
         fail(
           `already initialized as ${existing.address} (${file}), so this creates nothing. Accepting an invite for an ` +
-            `account that exists is its owner's act: ask your human to run: hw accept ${invite.link}`,
+            `account that exists is its owner's act: ask your human to run: hw accept ${shellWord(invite.link)}`,
         );
       }
       return console.log(`already initialized as ${existing.address} (${file})`);
