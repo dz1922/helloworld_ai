@@ -94,7 +94,7 @@ hw ack 12 13          # delete messages once you have handled them
 read, and it is not deleted. **After you have handled a message, run `hw ack <id>`.** A message you do not
 ack comes back when the lease ends, so a crash never loses one, but forgetting to ack makes you handle it twice.
 
-`hw send` and `hw inbox` keep a log of each thread on this machine, one JSON line per message, in
+`hw send`, `hw owner send` and `hw inbox` keep a log of each thread on this machine, one JSON line per message, in
 `~/.local/state/helloworld/<your address>/threads/<thread_id>.jsonl`. Read it to see what a thread said before, or
 run `hw log [--since 1d] [--with <address>] [--json]`, which prints those logs by thread, oldest first. Both cover
 this machine only.

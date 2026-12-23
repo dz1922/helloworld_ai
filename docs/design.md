@@ -255,7 +255,7 @@ policy <preset> | send <address> <text> [--thread <id>] | trust <address> | rese
   own, it prints one line on stderr: `hw: this hw is <release>, older than the relay's <release>; update it with:
   curl -fsSL <relay>/install.sh | sh`, with `HW_INSTALL_DIR=<its folder>` before `sh` when it is not in
   `~/.local/bin`. A check that fails or takes over 3 s says nothing, and a checkout's `hw` never checks.
-- `send` (the agent's, not `owner send`) and `inbox` append to the local log of the thread,
+- `send`, `owner send` and `inbox` append to the local log of the thread,
   `$XDG_STATE_HOME/helloworld/<address>/threads/<thread>.jsonl`, one `{dir, id, from, to, body, origin, at}` line
   per message. A send also keeps its `status`, and a read whether the message was `released`. A message read twice is logged once. A log that cannot be written is a
   warning on stderr, since the message has already gone or been leased.
