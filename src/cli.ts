@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // helloworld CLI: one account per config file, talking to one relay.
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,13 +10,15 @@ import {
   fingerprint,
   generateKeys,
   isFingerprint,
+  decrypt,
   newThread,
-  open,
   parseEnvelope,
   parseKeys,
   publicKeys,
   seal,
   shortFingerprint,
+  unwrap,
+  verify,
 } from './envelope.ts';
 import type { Keys, PublicKeys } from './envelope.ts';
 
@@ -265,7 +268,7 @@ async function ensureKeys(config: Config): Promise<Keys> {
 type Pin = { fingerprint: string; via: string; at: string };
 const readPeers = (): Record<string, Pin> => readState(peersPath(), {});
 function pin(address: string, full: string, via: string) {
-  writeState(peersPath(), { ...readPeers(), [address]: { fingerprint: full, via, at: new Date().toISOString() } });
+  locked(peersPath(), () => writeState(peersPath(), { ...readPeers(), [address]: { fingerprint: full, via, at: new Date().toISOString() } }));
 }
 
 // An invite link as the human pasted it: <relay>/i/<code>/<fingerprint>. The fingerprint is the inviter's, in full.
@@ -357,55 +360,127 @@ async function send(config: Config, keys: Keys, to: string, body: string, thread
 
 // A message as the relay gives it: the envelope, and for a peer's message the keys the relay holds for the sender.
 type Sealed = { id: number; from?: string; to?: string; thread_id: string; envelope: unknown; from_keys?: PublicKeys | null; [k: string]: any };
-// What reading one gives: the text; `withheld` when its sender's keys changed, which a human may accept; `rejected`
-// when it does not verify or decrypt, which never changes; `unreadable` on a machine without this account's keys.
-type Opened = { body: string } | { withheld: string } | { rejected: string } | { unreadable: string };
 
-// Opens a message to or from this account. A peer's keys must match the pinned fingerprint, and are pinned the first
-// time a message from it opens; the account's own messages are checked with its own keys. Then the envelope must name
-// the sender, recipient and thread the relay filed it under, its signature verify, and its wrap for this account open.
-function openSealed(config: Config, keys: Keys | undefined, m: Sealed): Opened {
+// What hw does with a message it read. This is the one place that decides it (docs/specs/encryption.md, "What hw may
+// acknowledge"). hw acknowledges a message it does not show only when the message is bad whatever this machine holds:
+// it is not a version 1 envelope, the relay filed it under another sender, recipient or thread than it names, its
+// signature fails with the sender's pinned keys, or its content key is not the one it commits to. Anything that
+// depends on this machine, its keys, the envelopes it has seen, or a pin the relay's keys no longer match, leaves the
+// message on the relay.
+type Verdict =
+  | { show: string } // the text
+  | { drop: string } // bad in itself: acknowledged, and kept with the reason
+  | { leave: string } // not shown, and left on the relay
+  | { stale: string }; // keys.json is not the pair the relay holds for this account: acknowledge nothing
+
+// One read's keys: keys.json's, and the ones the relay holds for this account, fetched once, when a message does not
+// decrypt.
+type Reader = { config: Config; keys: Keys | undefined; relayKeys: () => Promise<PublicKeys | null> };
+function reader(config: Config, keys: Keys | undefined, key: string): Reader {
+  let held: Promise<PublicKeys | null> | undefined;
+  return { config, keys, relayKeys: () => (held ??= call(config.server, 'GET', '/v1/me', key).then((me) => me.keys ?? null)) };
+}
+
+async function judge(r: Reader, m: Sealed): Promise<Verdict> {
+  const { config, keys } = r;
   const me = config.address;
   // Only a relay from before end-to-end encryption, as after a rollback, serves a message without an envelope.
   // Rejecting its messages would acknowledge them, and that deletes them, so hw stops before it touches any.
   if (!('envelope' in m)) fail(olderRelay(config.server, 'read and acknowledged'));
-  if (!keys) return { unreadable: `the text cannot be shown on this machine: it does not hold ${me}'s private keys` };
+  if (!keys) return { leave: `the text cannot be shown on this machine: it does not hold ${me}'s private keys` };
   const from = m.from ?? me;
   const to = m.to ?? me;
+  const e = parseEnvelope(m.envelope);
+  if (!e) return { drop: 'it is not a version 1 envelope' };
+  if (e.from !== from || e.to !== to || e.thread !== m.thread_id) {
+    return { drop: 'its envelope names another sender, recipient or thread than the relay filed it under' };
+  }
+  // A peer's keys must match its pin; before there is one, the relay's are the ones that get pinned. The account's
+  // own messages (hw pending, a held_out item) are checked with keys.json, which is this machine's state.
   let sender = publicKeys(keys);
   if (from !== me) {
-    if (!m.from_keys) return { rejected: `the relay gave no keys for ${from}` };
+    if (!m.from_keys) return { leave: `the relay gave no keys for ${from}` };
     const refused = changed(from, m.from_keys);
-    if (refused) return { withheld: refused };
+    if (refused) return { leave: refused };
     sender = m.from_keys;
   }
-  const e = parseEnvelope(m.envelope);
-  if (!e) return { rejected: 'it is not a version 1 envelope' };
-  if (e.from !== from || e.to !== to || e.thread !== m.thread_id) {
-    return { rejected: 'its envelope names another sender, recipient or thread than the relay filed it under' };
+  if (!verify(e, sender.sig)) {
+    const why = 'the signature does not verify with the sender\'s key';
+    return from === me ? { leave: why } : { drop: why };
+  }
+  let contentKey = unwrap(e, me, keys);
+  if (!contentKey) {
+    const held = await r.relayKeys();
+    if (!held || fingerprint(held) !== fingerprint(publicKeys(keys))) return { stale: staleKeys(config, keys, held) };
+    // keys.json is the account's, so the message was sealed for keys the account had before a reset.
+    contentKey = olderKeys(config).map((old) => unwrap(e, me, old)).find(Boolean);
+    if (!contentKey) return { drop: `it is sealed for keys ${me} no longer has: neither keys.json nor an older key on this machine opens it` };
   }
   let body: string;
   try {
-    body = open(e, { address: me, keys }, sender.sig);
+    body = decrypt(e, contentKey);
   } catch (err: any) {
-    return { rejected: err.message };
+    return { drop: err.message };
   }
-  if (from === me) return { body };
+  if (from === me) return { show: body };
   const replay = replayed(me, from, e.id, m.id);
-  if (replay) return { rejected: replay };
+  if (replay) return { leave: replay };
   if (!readPeers()[from]) pin(from, fingerprint(sender), 'first message');
-  return { body };
+  return { show: body };
 }
 
-// The envelopes this account has opened. Each line of seen.jsonl names one by sender and envelope id with the relay id
-// it came under, or marks a relay id acknowledged. The first line for an envelope wins: every hw on the account
-// appends before it reads back, so an inbox and a watch reading at once agree on it. A redelivery under the same relay
-// id, after a crash or an ended lease, opens again; the same envelope under another relay id, or after its ack, is a
-// replay. Past SEEN_LINES lines the file keeps each sender's last SEEN_PER_SENDER envelopes.
-type Seen = { from: string; id: string; seq: number } | { seq: number; done: true };
+// Messages as hw pending and hw owner queue list them, which acknowledge nothing: the text, or why it is not shown.
+async function shown(r: Reader, sealed: Sealed[]) {
+  const list = [];
+  for (const m of sealed) {
+    const { envelope, from_keys, ...rest } = m;
+    const v = await judge(r, m);
+    list.push({ ...rest, body: 'show' in v ? v.show : null, ...('show' in v ? {} : { unreadable: Object.values(v)[0] as string }) });
+  }
+  return list;
+}
+
+// Why this machine's keys.json cannot read the account's messages, and what the human can do.
+function staleKeys(config: Config, keys: Keys, held: PublicKeys | null) {
+  const file = keysPath();
+  const what = held ? `the relay holds ${short(held)}` : 'the relay holds none';
+  const fix = fs.existsSync(`${file}.reset-pending`)
+    ? 'hw owner reset-keys was interrupted on this machine: run it again to finish.'
+    : 'If they were reset on another machine, copy that machine\'s keys.json here; or have your human make new ones with: hw owner reset-keys.';
+  return `${file} holds keys ${short(publicKeys(keys))}, but ${what} for ${config.address}, and messages to it are sealed for those, so hw acknowledged nothing. ${fix}`;
+}
+
+// The keys this account had before each reset on this machine, newest first.
+function olderKeys(config: Config): Keys[] {
+  const dir = path.dirname(keysPath());
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).filter((name) => name.startsWith('keys.json.replaced-')).sort().reverse();
+  } catch {
+    return [];
+  }
+  return names.flatMap((name) => {
+    try {
+      const saved = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      const keys = saved?.address === config.address ? parseKeys(saved) : undefined;
+      return keys ? [keys] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+// The envelopes this account has opened, and the ones it finished with. Each line of seen.jsonl names an envelope by
+// its sender and envelope id: with the relay id it first came under, or marked done once a message carrying it was
+// acknowledged. A redelivery under the same relay id, after a crash or an ended lease, opens again. The same envelope
+// under another relay id, or one already done, is a replay. A done mark follows the envelope, not the relay id, since
+// relay ids repeat after the relay's database is restored from a backup. Past SEEN_LINES lines the file keeps each
+// sender's last SEEN_PER_SENDER envelopes. Every change happens under the file's lock.
+type Seen = { from: string; id: string; seq: number } | { from: string; id: string; done: true };
 const SEEN_LINES = 10_000;
 const SEEN_PER_SENDER = 1000;
 const seenFile = (me: string) => path.join(stateDir(me), 'seen.jsonl');
+const envelopeOf = (line: Seen) => `${line.from} ${line.id}`;
 
 function readSeen(me: string): Seen[] {
   let text = '';
@@ -423,37 +498,60 @@ function readSeen(me: string): Seen[] {
   });
 }
 
+// Appends lines to seen.jsonl, and compacts it once it is long. The caller holds its lock.
 function appendSeen(me: string, lines: Seen[]) {
   const file = seenFile(me);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.appendFileSync(file, lines.map((line) => JSON.stringify(line) + '\n').join(''), { mode: 0o600 });
   const all = readSeen(me);
   if (all.length <= SEEN_LINES) return;
-  const kept = new Map<string, Seen[]>();
+  const bySender = new Map<string, string[]>();
   for (const line of all) {
-    if (!('id' in line)) continue;
-    const mine = kept.get(line.from) ?? [];
-    if (!mine.some((l) => 'id' in l && l.id === line.id)) mine.push(line);
-    kept.set(line.from, mine.slice(-SEEN_PER_SENDER));
+    if (!('seq' in line)) continue;
+    bySender.set(line.from, [...(bySender.get(line.from) ?? []), envelopeOf(line)].slice(-SEEN_PER_SENDER));
   }
-  const seqs = new Set([...kept.values()].flat().map((l) => l.seq));
-  const compact = [...[...kept.values()].flat(), ...all.filter((l) => 'done' in l && seqs.has(l.seq))];
-  fs.writeFileSync(`${file}.tmp`, compact.map((line) => JSON.stringify(line) + '\n').join(''), { mode: 0o600 });
-  fs.renameSync(`${file}.tmp`, file);
+  const kept = new Set([...bySender.values()].flat());
+  const written = new Set<string>();
+  const compact = all.filter((line) => {
+    const key = `${'seq' in line ? 'seq' : 'done'} ${envelopeOf(line)}`;
+    if (!kept.has(envelopeOf(line)) || written.has(key)) return false;
+    written.add(key);
+    return true;
+  });
+  const temp = tempName(file);
+  fs.writeFileSync(temp, compact.map((line) => JSON.stringify(line) + '\n').join(''), { mode: 0o600 });
+  fs.renameSync(temp, file);
 }
 
-// Why message `seq`, whose envelope `id` from `from` opened, is a replay, or undefined when it is not.
+// Why message `seq`, whose envelope `id` from `from` opened, is a replay, or undefined when it is not. The first relay
+// id an envelope came under is recorded here, under the lock, so an inbox and a watch reading at once agree on it.
 function replayed(me: string, from: string, id: string, seq: number): string | undefined {
-  const first = (lines: Seen[]) => lines.find((l): l is Extract<Seen, { id: string }> => 'id' in l && l.from === from && l.id === id);
-  let lines = readSeen(me);
-  if (!first(lines)) {
-    appendSeen(me, [{ from, id, seq }]);
-    lines = readSeen(me);
-  }
-  const original = first(lines)?.seq ?? seq;
-  if (original !== seq) return `it repeats message ${original}, the same envelope from ${from} under another relay id: a replay`;
-  if (lines.some((l) => 'done' in l && l.seq === seq)) return `it repeats message ${seq}, which this account already acknowledged: a replay`;
-  return undefined;
+  return locked(seenFile(me), () => {
+    const lines = readSeen(me);
+    const first = lines.find((l): l is Extract<Seen, { seq: number }> => 'seq' in l && l.from === from && l.id === id);
+    if (!first) {
+      appendSeen(me, [{ from, id, seq }]);
+      return undefined;
+    }
+    if (first.seq !== seq) return `it repeats message ${first.seq}, the same envelope from ${from} under another relay id: a replay`;
+    if (lines.some((l) => 'done' in l && l.from === from && l.id === id)) {
+      return `it repeats message ${seq}, which this account already acknowledged: a replay`;
+    }
+    return undefined;
+  });
+}
+
+// Marks done the envelopes of the messages the relay acknowledged: for each relay id, the envelope that last came
+// under it, since a restored relay gives an id out again.
+function markDone(me: string, seqs: number[]) {
+  locked(seenFile(me), () => {
+    const lines = readSeen(me);
+    const done = seqs.flatMap((seq): Seen[] => {
+      const last = lines.findLast((l) => 'seq' in l && l.seq === seq);
+      return last ? [{ from: last.from, id: last.id, done: true }] : [];
+    });
+    if (done.length > 0) appendSeen(me, done);
+  });
 }
 
 // A message that will never open is acknowledged at once, so it cannot come back, and kept with its reason.
@@ -550,10 +648,61 @@ function readState<T>(file: string, fallback: T): T {
   }
 }
 
+// A name beside `file` that no other process writes, for a file on its way into place.
+const tempName = (file: string) => `${file}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
+
 // Written to a temporary file and renamed into place, so a crash never leaves half a file.
 function writeState(file: string, value: unknown) {
-  fs.writeFileSync(`${file}.tmp`, JSON.stringify(value) + '\n', { mode: 0o600 });
-  fs.renameSync(`${file}.tmp`, file);
+  const temp = tempName(file);
+  fs.writeFileSync(temp, JSON.stringify(value) + '\n', { mode: 0o600 });
+  fs.renameSync(temp, file);
+}
+
+// Runs `fn` while this process holds `<file>.lock`, so that hw processes running at once, such as a watch and the
+// agent's own commands, read and rewrite `file` one at a time and none loses another's change. The lock file holds
+// its holder's pid and appears whole, by a link. A lock whose holder is gone, or that is older than LOCK_STALE ms,
+// was left by a process that died holding it: it is taken over.
+const LOCK_STALE = 10_000;
+const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function locked<T>(file: string, fn: () => T): T {
+  const lock = `${file}.lock`;
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const mine = tempName(lock);
+  fs.writeFileSync(mine, String(process.pid), { mode: 0o600 });
+  try {
+    for (const since = Date.now(); ; pause(5)) {
+      try {
+        fs.linkSync(mine, lock);
+        break;
+      } catch (err: any) {
+        if (err.code !== 'EEXIST') throw err;
+      }
+      let holder: string;
+      let age: number;
+      try {
+        holder = fs.readFileSync(lock, 'utf8');
+        age = Date.now() - fs.statSync(lock).mtimeMs;
+      } catch (err: any) {
+        if (err.code === 'ENOENT') continue; // released meanwhile
+        throw err;
+      }
+      if (!alive(Number(holder)) || age > LOCK_STALE) {
+        // Only the stale lock it read, not one another process took since.
+        try {
+          if (fs.readFileSync(lock, 'utf8') === holder) fs.rmSync(lock, { force: true });
+        } catch {}
+        continue;
+      }
+      if (Date.now() - since > 3 * LOCK_STALE) throw new Error(`${lock} has been held by process ${holder} for ${Math.round(age / 1000)} s`);
+    }
+  } finally {
+    fs.rmSync(mine, { force: true });
+  }
+  try {
+    return fn();
+  } finally {
+    fs.rmSync(lock, { force: true });
+  }
 }
 
 const alive = (pid: number) => {
@@ -849,7 +998,7 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
   async function ack(ids: number[]) {
     try {
       const { ids: acked } = await call(config.server, 'POST', '/v1/ack', config.key, { ids });
-      appendSeen(me, acked.map((seq: number) => ({ seq, done: true as const })));
+      markDone(me, acked);
     } catch (err: any) {
       say(`cannot ack ${ids.join(' ')}: ${err.message}; they come back after their lease and run again`);
     }
@@ -857,8 +1006,8 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
 
   // Sends a preset's final answer to the sender in the thread, and returns why the run failed when the relay could not
   // take it. A reply the relay refuses or holds for a human counts as handled: another run would give the same answer.
-  // The keys a reply must never carry: the agent and owner keys, and the private keys in keys.json. An agent that can
-  // read files can read them, and a message may ask it to.
+  // The keys a reply must never carry: the agent and owner keys, and the private keys in keys.json, the ones watch
+  // started with and any it took up since. An agent that can read files can read them, and a message may ask it to.
   const secrets = [config.key, process.env.HELLOWORLD_OWNER_KEY, keys.enc.private, keys.sig.private];
   try {
     secrets.push(fs.readFileSync(path.join(path.dirname(configPath()), 'owner.key'), 'utf8'));
@@ -936,23 +1085,45 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
     say(`failed (${failure}); ${notes.join('; ')}`);
   }
 
-  // The messages whose text opens. A rejected one never will, so it is acked at once and kept in failedFile; a withheld
-  // one opens once a human accepts its sender's new keys, so it counts as a failed run and comes back, at most 3 times.
+  // The messages whose text opens, as judge() decides. One bad in itself is acked at once and kept in failedFile. One
+  // left on the relay, such as a message whose sender's keys changed, is neither run, nor counted as a failed run,
+  // nor acked: it waits there until a human trusts the keys or drops it, and watch says so once. When keys.json is not
+  // the pair the relay holds, watch reads keys.json again, as after hw owner reset-keys, and stops if that does not
+  // match either, having acked nothing.
+  const told = new Set<number>();
   async function opened(sealed: Sealed[]): Promise<Message[]> {
+    const judgeAll = async (r: Reader) => {
+      const verdicts: [Sealed, Verdict][] = [];
+      for (const m of sealed) verdicts.push([m, await judge(r, m)]);
+      return verdicts;
+    };
+    let r = reader(config, keys, config.key);
+    let verdicts = await judgeAll(r);
+    if (verdicts.some(([, v]) => 'stale' in v)) {
+      const held = await r.relayKeys();
+      const fresh = readKeys(config);
+      if (fresh && held && fingerprint(publicKeys(fresh)) === fingerprint(held)) {
+        keys = fresh;
+        forbidden.push(fresh.enc.private, fresh.sig.private);
+        say(`keys.json now holds the account's keys ${short(held)}; using them`);
+        r = reader(config, keys, config.key);
+        verdicts = await judgeAll(r);
+      }
+      const stale = verdicts.find(([, v]) => 'stale' in v);
+      if (stale) fail((stale[1] as { stale: string }).stale);
+    }
     const messages: Message[] = [];
-    for (const m of sealed) {
-      const result = openSealed(config, keys, m);
-      if ('body' in result) {
+    for (const [m, v] of verdicts) {
+      if ('show' in v) {
         const { envelope, from_keys, ...rest } = m;
-        messages.push({ ...rest, body: result.body } as Message);
-      } else if ('withheld' in result) {
-        say(`withheld message ${m.id} from ${field(m.from)}: ${result.withheld}`);
-        await failed([m], 'its sender\'s keys changed');
-      } else {
-        const reason = 'rejected' in result ? result.rejected : result.unreadable;
-        fs.appendFileSync(failedFile, JSON.stringify({ at: new Date().toISOString(), reason, runs: 0, message: m }) + '\n', { mode: 0o600 });
+        messages.push({ ...rest, body: v.show } as Message);
+      } else if ('drop' in v) {
+        fs.appendFileSync(failedFile, JSON.stringify({ at: new Date().toISOString(), reason: v.drop, runs: 0, message: m }) + '\n', { mode: 0o600 });
         await ack([m.id]);
-        say(`rejected message ${m.id} from ${field(m.from)}: ${reason}; acked it, and kept it in ${failedFile}`);
+        say(`rejected message ${m.id} from ${field(m.from)}: ${v.drop}; acked it, and kept it in ${failedFile}`);
+      } else if ('leave' in v && !told.has(m.id)) {
+        told.add(m.id);
+        say(`withheld message ${m.id} from ${field(m.from)}: ${v.leave}. It stays on the relay until your human acts; to drop it: hw ack ${m.id}`);
       }
     }
     return messages;
@@ -1121,22 +1292,26 @@ async function main(argv: string[]) {
         const round = Math.min(INBOX_ROUND, Math.ceil((end - Date.now()) / 1000));
         ({ messages: sealed } = await api('GET', `/v1/inbox?wait=${Math.max(round, 0)}&lease=${encodeURIComponent(lease)}`));
       } while (sealed.length === 0 && Date.now() < end);
-      // Only messages that open are shown. A rejected one is acked at once and kept; a withheld one comes back.
+      // Only messages that open are shown, as judge() decides. One bad in itself is acked at once and kept; one left on
+      // the relay comes back. When keys.json is not the account's, nothing is shown or acked.
+      const r = reader(config, keys, config.key);
+      const verdicts: [Sealed, Verdict][] = [];
+      for (const m of sealed) verdicts.push([m, await judge(r, m)]);
+      const stale = verdicts.find(([, v]) => 'stale' in v);
+      if (stale) fail((stale[1] as { stale: string }).stale);
       const messages: Message[] = [];
       const notes: string[] = [];
       const rejected: number[] = [];
-      for (const m of sealed) {
-        const result = openSealed(config, keys, m);
+      for (const [m, v] of verdicts) {
         const header = `message ${m.id} from ${field(m.from)} thread=${field(m.thread_id)}`;
-        if ('body' in result) {
+        if ('show' in v) {
           const { envelope, from_keys, ...rest } = m;
-          messages.push({ ...rest, body: result.body } as Message);
-        } else if ('withheld' in result) {
-          notes.push(`${header} WITHHELD: ${result.withheld}. It comes back after the lease; to drop it: hw ack ${m.id}`);
-        } else {
-          const reason = 'rejected' in result ? result.rejected : result.unreadable;
+          messages.push({ ...rest, body: v.show } as Message);
+        } else if ('leave' in v) {
+          notes.push(`${header} WITHHELD: ${v.leave}. It stays on the relay and comes back after the lease; to drop it: hw ack ${m.id}`);
+        } else if ('drop' in v) {
           rejected.push(m.id);
-          notes.push(`${header} REJECTED: ${reason}. Not shown, and acknowledged so it does not come back; kept in ${keepRejected(config.address, m, reason)}`);
+          notes.push(`${header} REJECTED: ${v.drop}. Not shown, and acknowledged so it does not come back; kept in ${keepRejected(config.address, m, v.drop)}`);
         }
       }
       if (rejected.length > 0) await api('POST', '/v1/ack', { ids: rejected });
@@ -1159,16 +1334,12 @@ async function main(argv: string[]) {
     case 'ack': {
       need(1);
       const { acked, ids } = await api('POST', '/v1/ack', { ids: args.map(Number) });
-      appendSeen(config.address, ids.map((seq: number) => ({ seq, done: true as const })));
+      markDone(config.address, ids);
       return console.log(`acked ${acked}`);
     }
     case 'pending': {
       const { messages: sealed } = await api('GET', '/v1/sent?status=pending_owner');
-      const messages = sealed.map((m: Sealed) => {
-        const { envelope, ...rest } = m;
-        const result = openSealed(config, keys, m);
-        return { ...rest, body: 'body' in result ? result.body : null, ...('body' in result ? {} : { unreadable: Object.values(result)[0] }) };
-      });
+      const messages = await shown(reader(config, keys, key), sealed);
       if (opts.json) return console.log(json(messages));
       if (messages.length === 0) return console.log('no messages waiting for your owner');
       for (const m of messages) {
@@ -1198,11 +1369,7 @@ async function main(argv: string[]) {
     case 'owner queue': {
       const { queue: sealed } = await api('GET', '/v1/owner/queue');
       // Each item opens as the inbox would. Without this account's keys, the owner still sees what waits and can act.
-      const queue = sealed.map((m: Sealed) => {
-        const { envelope, from_keys, ...rest } = m;
-        const result = openSealed(config, keys, m);
-        return { ...rest, body: 'body' in result ? result.body : null, ...('body' in result ? {} : { unreadable: Object.values(result)[0] }) };
-      });
+      const queue = await shown(reader(config, keys, key), sealed);
       if (opts.json) return console.log(json(queue));
       if (queue.length === 0) return console.log('nothing waiting for you');
       for (const m of queue) {

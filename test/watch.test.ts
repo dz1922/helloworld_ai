@@ -796,3 +796,74 @@ test('watch gives no agent a message that does not verify: it acks it at once an
   assert.deepEqual([kept.reason, kept.runs, kept.message.id], ["the signature does not verify with the sender's key", 0, id]);
   assert.equal((await cli('bob', 'inbox')).out, 'no messages');
 });
+
+test("watch leaves a message whose sender's keys changed on the relay: no run, no failed run, no ack, and says so once", async (t) => {
+  const { dir, cli, owner, pair, watch, script, state } = await setup(t);
+  const { alice, bob } = await pair();
+  await cli('alice', 'send', bob, 'pins alice');
+  await cli('bob', 'inbox');
+  await cli('bob', 'ack', '1');
+  await owner('alice', 'reset-keys');
+  const id = Number((await cli('alice', 'send', bob, 'contract terms attached')).out.match(/id=(\d+)/)![1]);
+  const ran = path.join(dir, 'ran');
+  const w = watch('bob', ['--run', script('agent', `touch ${ran}`)]);
+  await w.until(new RegExp(`withheld message ${id} from ${alice}: ${alice}'s keys changed: .* It stays on the relay until your human acts; to drop it: hw ack ${id}\\n`));
+  // The relay leases for 1 s, so the message comes back several times meanwhile.
+  await sleep(4500);
+  assert.equal(w.output().match(/withheld message/g)!.length, 1, 'said once');
+  assert.doesNotMatch(w.output(), /failed|gave up|acked/);
+  assert.deepEqual(await w.stop(), { code: 0, signal: null });
+  assert.equal(fs.existsSync(ran), false, 'never run');
+  assert.equal(fs.existsSync(state('bob', bob, 'attempts.json')), false, 'not a failed run');
+  const db = new DatabaseSync(path.join(dir, 'relay.db'));
+  assert.deepEqual((db.prepare('SELECT id FROM messages').all() as { id: number }[]).map((m) => m.id), [id], 'still on the relay');
+  db.close();
+  // Once the human compares fingerprints and trusts the new keys, the message runs.
+  await owner('bob', 'trust', alice);
+  const again = watch('bob', ['--run', script('agent2', `touch ${ran}`)]);
+  await again.until(new RegExp(`done, acked ${id}\\n`));
+  assert.deepEqual(await again.stop(), { code: 0, signal: null });
+});
+
+test('watch takes up the keys hw owner reset-keys writes while it runs, and never sends them or the old ones in a reply', async (t) => {
+  const { dir, cli, owner, pair, watch } = await setup(t);
+  const { alice, bob } = await pair();
+  const { PATH, answer } = agents(dir);
+  const keysFile = path.join(dir, 'bob', 'helloworld', 'keys.json');
+  const old = JSON.parse(fs.readFileSync(keysFile, 'utf8'));
+  answer('fine');
+  const w = watch('bob', ['--codex'], { PATH });
+  const send = async (text: string) => Number((await cli('alice', 'send', bob, text)).out.match(/id=(\d+)/)![1]);
+  const first = await send('before the reset');
+  await w.until(new RegExp(`done, acked ${first}\\n`));
+  assert.deepEqual(JSON.parse((await cli('alice', 'inbox', '--json')).out).map((m: any) => m.body), ['fine']);
+  await cli('alice', 'ack', String(first + 1));
+  await owner('bob', 'reset-keys');
+  await owner('alice', 'trust', bob);
+  const fresh = JSON.parse(fs.readFileSync(keysFile, 'utf8'));
+  answer(`new: ${fresh.enc.private}`);
+  const second = await send('after the reset');
+  await w.until(new RegExp(`keys\\.json now holds the account's keys [0-9a-f-]{19}; using them\\n.*withheld the reply: it contains a helloworld key\\n\\S+Z done, acked ${second}\\n`, 's'));
+  answer(`old: ${old.sig.private}`);
+  const third = await send('and the old one?');
+  await w.until(new RegExp(`withheld the reply: it contains a helloworld key\\n\\S+Z done, acked ${third}\\n`));
+  assert.deepEqual(await w.stop(), { code: 0, signal: null });
+  assert.deepEqual(JSON.parse((await cli('alice', 'inbox', '--json')).out), [], 'no reply went out');
+});
+
+test("watch stops, acking nothing, when the account's keys were reset on another machine", async (t) => {
+  const { dir, cli, owner, pair, watch, script } = await setup(t);
+  const { alice, bob } = await pair();
+  const from = (who: string, name: string) => path.join(dir, who, 'helloworld', name);
+  fs.mkdirSync(path.join(dir, 'laptop', 'helloworld'), { recursive: true });
+  for (const name of ['config.json', 'keys.json', 'owner.key']) fs.copyFileSync(from('bob', name), from('laptop', name));
+  await owner('laptop', 'reset-keys');
+  await owner('alice', 'trust', bob);
+  const id = Number((await cli('alice', 'send', bob, 'for the new keys')).out.match(/id=(\d+)/)![1]);
+  const w = watch('bob', ['--run', script('agent', 'cat > /dev/null')]);
+  assert.deepEqual(await w.exited, { code: 1, signal: null });
+  assert.match(w.output(), new RegExp(`hw: ${from('bob', 'keys.json')} holds keys [0-9a-f-]{19}, but the relay holds [0-9a-f-]{19} for ${bob}, .* so hw acknowledged nothing\\.`));
+  const db = new DatabaseSync(path.join(dir, 'relay.db'));
+  assert.deepEqual((db.prepare('SELECT id FROM messages').all() as { id: number }[]).map((m) => m.id), [id], 'still on the relay');
+  db.close();
+});

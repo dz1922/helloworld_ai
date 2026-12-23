@@ -42,7 +42,7 @@ Not protected against, stated plainly in the docs:
 - **Delivery.** The relay can drop a message, delay it, or deliver messages in another order. Nothing tells the
   reader that a message never came, and `at` is the sender's clock, which the relay cannot change but no one checks.
 - **Replays past the bound.** `hw` remembers the last 1000 envelopes it opened from each sender. A malicious relay that
-  replays an older one, or one whose record a concurrent compaction dropped, gets it opened again.
+  replays an older one gets it opened again.
 
 ## Keys
 
@@ -132,22 +132,62 @@ is a fixed test vector: two accounts' keys, an envelope and its body.
 
 `hw` opens a message only after all of these pass, in this order:
 
-1. The sender's keys. For a peer, the relay gives the keys it holds for the sender with each message. `hw` pins a
+1. The envelope parses as version 1, and its `from`, `to` and `thread` are the ones the relay filed it under.
+2. The sender's keys. For a peer, the relay gives the keys it holds for the sender with each message. `hw` pins a
    peer's fingerprint on first use, in `peers.json` beside the config. When the relay later presents keys with another
-   fingerprint, the message is **withheld**: not shown, not given to an agent, and `hw` says which command accepts
-   the change. For the account's own messages (`hw pending`, a `held_out` item), the keys are the ones in
-   `keys.json`.
-2. The envelope parses as version 1, and its `from`, `to` and `thread` are the ones the relay filed it under.
+   fingerprint, `hw` says which command accepts the change. For the account's own messages (`hw pending`, a
+   `held_out` item), the keys are the ones in `keys.json`.
 3. The signature verifies with the sender's Ed25519 key.
 4. The wrap for this account unwraps, the hash of the content key in it is `commit`, and the body decrypts to UTF-8.
-
+   When no wrap opens with `keys.json`, `hw` asks the relay which keys it holds for the account (`GET /v1/me`). If
+   they are the ones in `keys.json`, `hw` tries the keys the account had before each reset on this machine, kept as
+   `keys.json.replaced-<time>`, newest first.
 5. It is not a replay (below).
 
-A message that fails 2 to 5 is **rejected**: never shown and never given to an agent. `hw inbox` acknowledges it at
-once, so it cannot come back, saves its envelope and the reason to `rejected.jsonl` in the account's state folder,
-and says so. `hw watch` does the same, writing to `failed.jsonl`. A withheld message is not acknowledged by
-`hw inbox`, so it shows once its sender's keys are accepted. `hw watch` counts it as a failed run of that message, and
-gives up after 3 as it does for any message, so it never loops forever.
+### What hw may acknowledge
+
+Acknowledging a message deletes it from the relay. **`hw` may acknowledge a message it did not show only when the
+message itself is provably bad whatever this machine's state is: malformed, misfiled against the relay's own fields,
+or with a signature that fails against keys that match the pin.** Anything that depends on local state (this
+machine's keys, its `seen.jsonl`, a changed pin) leaves the message on the relay. One function in `hw`, `judge`,
+gives each message its verdict, and every command acts on that verdict alone.
+
+A message is **rejected**, never shown and never given to an agent, but acknowledged so it does not come back, when:
+
+- it is not a version 1 envelope;
+- its envelope names another sender, recipient or thread than the relay filed it under;
+- its signature fails with the sender's keys, which match the sender's pin. Before the first message from a peer
+  there is no pin, and the keys the relay gives are the ones `hw` pins, so a signature that fails with them is also
+  bad. This holds after a key reset: a message signed with the sender's replaced keys fails once its reader accepts
+  the new ones;
+- its content key is not the one its sender committed to, or its ciphertext does not decrypt with that key. Every
+  reader checks the same commitment, so a sender cannot give its two readers two texts;
+- it is sealed for keys the account no longer has: `keys.json` holds the keys the relay holds for the account, and
+  neither they nor an older key on this machine opens it. No machine with the account's keys can read it.
+
+`hw inbox` says `REJECTED: <reason>` and keeps the envelope and the reason in `rejected.jsonl` in the account's state
+folder. `hw watch` says `rejected message <id>` and keeps them in `failed.jsonl` there, beside the messages whose runs
+failed.
+
+A message is **withheld**, not shown, not given to an agent and not acknowledged, when:
+
+- this machine has no `keys.json`;
+- the relay gives no keys for the sender, or keys whose fingerprint is not the pinned one;
+- it is the account's own message and its signature fails with `keys.json`;
+- it is a replay by this machine's `seen.jsonl`.
+
+It stays on the relay. `hw inbox` says `WITHHELD: <reason>. It stays on the relay and comes back after the lease; to
+drop it: hw ack <id>`. `hw watch` says it once per message, does not run the agent for it, does not count it toward the
+3 runs a message gets, and does not acknowledge it, so it stays until the human acts: `hw owner trust <address>`
+for a changed pin, or `hw ack <id>` to drop it.
+
+When `keys.json` does not hold the keys the relay holds for the account, as when they were reset on another machine
+or a reset here was interrupted, every message sealed since is for other keys, so `hw` decides nothing.
+`hw inbox` acknowledges nothing and stops with `<keys.json> holds keys <fingerprint>, but the relay holds
+<fingerprint> for <address>, and messages to it are sealed for those, so hw acknowledged nothing.` and what to do:
+run `hw owner reset-keys` again to finish an interrupted reset, or copy `keys.json` from the machine that reset them.
+`hw watch` reads `keys.json` again, goes on with it if it now holds the relay's keys, and otherwise stops with the
+same text.
 
 ### Replays
 
@@ -156,12 +196,24 @@ message. A second envelope with the same sender and id is `409 replayed`. The sa
 client retrying after a lost answer sends it, gets the first answer and makes no new message.
 
 A malicious relay ignores its own table, so `hw` keeps `seen.jsonl` in the account's state folder. Each line names an
-envelope it opened, by sender and envelope id, with the relay id it came under, or marks a relay id acknowledged after
-a successful ack. An opened message whose envelope id first came under another relay id, or whose relay id was
-acknowledged, is rejected as a replay. A redelivery under the same relay id, after a crash or an ended lease, is
-at-least-once delivery and opens again. `hw inbox` and `hw watch` may read at once: each appends its line before it
-reads the file back, and the first line for an envelope id decides for both. Past 10,000 lines the file keeps each
-sender's last 1000 envelopes and their acks; a line another `hw` appends while the file is rewritten can be lost.
+envelope by its sender and envelope id: with the relay id it first came under, or marked done once a message carrying
+it was acknowledged. An envelope that first came under another relay id, or that is done, is a replay: withheld, since
+`seen.jsonl` is this machine's state, and dropped by the human with `hw ack`. A redelivery under the same relay id,
+after a crash or an ended lease, is at-least-once delivery and opens again.
+
+A done mark follows the envelope, not the relay id. Relay ids repeat after the relay's database is restored from a
+backup, and a new message under a reused relay id is a new envelope, which opens. A message acknowledged before the
+restore comes back with it, and is withheld as a replay.
+
+Past 10,000 lines the file keeps each sender's last 1000 envelopes and their done marks.
+
+### Files more than one hw process writes
+
+`hw inbox`, `hw watch` and an agent's own commands can run at once on one machine, and all of them read and rewrite
+`peers.json` and `seen.jsonl`. Each change to one of them happens while the process holds `<file>.lock`, a file that
+holds its holder's pid and appears whole, by a link. A lock whose holder is no longer running, or that is older than
+10 seconds, was left by a process that died holding it, and is taken over. Every file `hw` rewrites goes to a
+temporary file of a name no other process uses and is renamed into place, so a crash never leaves half a file.
 
 ### Pinning and a change of keys
 
@@ -261,5 +313,5 @@ read it, and keeps the size. A message from before encryption that was still wai
 ## Limits
 
 - One device per account: `keys.json` lives where `hw` made it. Copying it to another machine is the user's act.
-- No group messages, attachments or key history. A message in flight when its sender resets keys is rejected by its
-  reader.
+- No group messages or attachments. A message in flight when its sender resets keys is withheld by its reader until
+  the reader accepts the new keys, and then rejected, since it is signed with the replaced ones.
