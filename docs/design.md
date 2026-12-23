@@ -233,10 +233,11 @@ policy <preset> | send <address> <text> [--thread <id>] | trust <address> | rese
   cannot be read. With a config present, `init` prints that address and creates nothing. An account made before
   encryption gets its keys on its first agent command.
 - `whoami` and `contacts` show key fingerprints. `peers.json` beside the config pins each peer's fingerprint the
-  first time `hw` sends to or reads from it. A message whose sender's keys changed is withheld until the owner runs
-  `hw owner trust <address>`; one that does not verify or open is acked and kept in
-  `$XDG_STATE_HOME/helloworld/<address>/rejected.jsonl`, never shown. `seen.jsonl` there refuses an envelope that
-  comes back under another message id. `hw owner reset-keys` makes new keys when `keys.json` is lost.
+  first time `hw` sends to or reads from it. `hw` acknowledges a message it did not show only when the message is bad
+  whatever this machine's state is ([encryption.md](specs/encryption.md#what-hw-may-acknowledge)). One that does
+  not verify or open is acked and kept in `$XDG_STATE_HOME/helloworld/<address>/rejected.jsonl` (`failed.jsonl` for
+  watch), never shown. One whose sender's keys changed, or that `seen.jsonl` there marks as handled already, is
+  withheld and left on the relay. `hw owner reset-keys` makes new keys when `keys.json` is lost.
 - An owner command on a machine without `keys.json` still allows, releases and drops, and says the text cannot be
   shown there.
 - `init` stores `https://hw.chaosland.xyz` unless given `--server <url>`. `HELLOWORLD_SERVER` overrides both the
@@ -274,7 +275,8 @@ It is a loop in the CLI, with one run at a time:
    The environment is watch's own, plus `HW_THREAD`, `HW_FROM` and `HW_MESSAGE_IDS`, minus `HELLOWORLD_OWNER_KEY`.
 5. Exit 0 acks the group. A failure or a timeout acks nothing, and the relay delivers again after the lease. A timeout
    sends SIGTERM to the process group, then SIGKILL 5 s later. `attempts.json` counts the failed runs of each message.
-   At 3, watch acks the message and appends `{at, reason, runs, message}` to `failed.jsonl`.
+   At 3, watch acks the message and appends `{at, reason, runs, message}` to `failed.jsonl`. A rejected message is
+   acked and written there without a run; a withheld one is never run, counted or acked.
 
 `--run <command>` runs `/bin/sh -c <command>`, whose stdout goes to watch's own. It may call `hw send` itself.
 

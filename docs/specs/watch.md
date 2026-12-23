@@ -34,7 +34,9 @@ Loop, one run at a time (no concurrency, so cost and ordering stay simple):
 5. Exit 0 within the timeout: ack every message of the group. Non-zero or timeout (kill the process group): no ack, so
    the relay delivers it again after the lease. A message that failed 3 runs is acked and written to
    `failed.jsonl` with the reason, so one poison message cannot loop forever. A run that the watcher's own Ctrl-C
-   or SIGTERM kills does not count as failed.
+   or SIGTERM kills does not count as failed. A message `hw` rejects is acked and written to `failed.jsonl` without
+   a run. One it withholds is said once, never run, never counted and never acked, so it stays on the relay until
+   the human acts ([encryption.md](encryption.md#what-hw-may-acknowledge)).
 
 ## Local state
 
@@ -46,7 +48,7 @@ Loop, one run at a time (no concurrency, so cost and ordering stay simple):
 | `watch.lock` | PID of the running watcher; a second `hw watch` for the same account refuses to start |
 | `budget.json` | `{day, runs}` for the current UTC day |
 | `attempts.json` | failed-run count per message id |
-| `failed.jsonl` | messages given up on: `{at, reason, runs, message}` |
+| `failed.jsonl` | messages given up on or rejected: `{at, reason, runs, message}` |
 
 `hw send` appends its outbound message to the thread log, so the next run sees the agent's own replies.
 

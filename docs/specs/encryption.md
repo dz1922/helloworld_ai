@@ -314,7 +314,8 @@ nothing, and the rest is safe to repeat. A checkpoint that another connection, s
 emptying the WAL makes the relay stop with `cannot empty the WAL of <db>: another connection is reading it`, before
 step 3; systemd starts it again.
 
-The daily backups made before the deploy still hold plaintext. Deleting them is a deploy step.
+The daily backups made before the deploy still hold plaintext: the operator deletes backups from before the upgrade
+once.
 
 A rollback brings back a relay that serves `body` and takes `{to, body}`. An old `hw` works with it again, and shows
 a waiting envelope as its JSON. This `hw` never takes such a message for a bad one, since rejecting it would
