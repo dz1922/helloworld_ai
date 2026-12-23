@@ -110,7 +110,7 @@ export function parseEnvelope(input: any): Envelope | undefined {
   if (!matches(id, UUID) || !matches(at, TIME) || !Array.isArray(wraps) || wraps.length !== 2) return undefined;
   const wrapOk = (w: any, reader: string) => exactly(w, ['to', 'epk', 'key']) && w.to === reader && isBinary(w.epk, 32) && isBinary(w.key, 32 + TAG);
   if (!wrapOk(wraps[0], to) || !wrapOk(wraps[1], from)) return undefined;
-  if (!isBinary(iv, 12) || !isBinary(ct) || raw(ct).length <= TAG || !isBinary(sig, 64)) return undefined;
+  if (!isBinary(iv, 12) || !isBinary(ct) || raw(ct).length < TAG || !isBinary(sig, 64)) return undefined;
   return { v, from, to, thread, id, at, wraps: wraps.map((w: Wrap) => ({ to: w.to, epk: w.epk, key: w.key })), iv, ct, sig };
 }
 

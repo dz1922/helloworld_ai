@@ -546,15 +546,15 @@ test('reading leases messages; only ack deletes them, and an expired lease bring
   const [one, two] = await b.inbox(0, 1);
   assert.deepEqual([one.body, two.body], ['one', 'two']);
   assert.deepEqual(await b.inbox(), [], 'leased messages are hidden');
-  assert.deepEqual((await a.ack([one.id])).data, { acked: 0 }); // not a's message
-  assert.deepEqual((await b.ack([one.id])).data, { acked: 1 });
+  assert.deepEqual((await a.ack([one.id])).data, { acked: 0, ids: [] }); // not a's message
+  assert.deepEqual((await b.ack([one.id])).data, { acked: 1, ids: [one.id] });
 
   // A reader that crashed before its ack gets the rest back once the lease ends, and a waiting read wakes for it.
   const waiting = b.inbox(10);
   await new Promise((resolve) => setTimeout(resolve, 1100));
   await a.policy(); // any request lets the relay notice the lease ended
   assert.deepEqual((await waiting).map((m) => [m.id, m.body]), [[two.id, 'two']]);
-  assert.deepEqual((await b.ack([two.id, two.id, one.id])).data, { acked: 1 });
+  assert.deepEqual((await b.ack([two.id, two.id, one.id])).data, { acked: 1, ids: [two.id] });
   assert.deepEqual(await b.inbox(0, 0), []);
   // A lease of 0 hides nothing: the next read returns the message again.
   await a.send(b.address, 'three');
@@ -1150,4 +1150,27 @@ test("reads carry each sender's keys as the relay holds them, so a reader can ch
   assert.equal(m.body, undefined);
   const [contact] = (await relay.call('GET', '/v1/contacts', b.key)).data.contacts;
   assert.deepEqual(contact.keys, publicKeys(a.keys));
+});
+
+test('an envelope goes through once: a retry gets the first answer, and another envelope with its id is a replay', async (t) => {
+  const relay = await start();
+  t.after(relay.close);
+  const { a, b } = await pair(relay);
+  const post = (envelope: unknown) => relay.call('POST', '/v1/messages', a.key, { envelope });
+  const e = a.envelope(b.address, 'pay 10');
+  const first = await post(e);
+  assert.equal(first.data.status, 'delivered');
+  assert.deepEqual((await post(e)).data, first.data, 'a retry after a lost answer');
+  assert.deepEqual((await b.inbox()).map((m) => [m.id, m.body]), [[first.data.id, 'pay 10']]);
+  await b.ack([first.data.id]);
+  assert.deepEqual((await post(e)).data, first.data, 'still the first answer once the message is gone');
+  assert.deepEqual(await b.inbox(), [], 'and no second message');
+  // The same envelope id with other content, signed by the sender: a replay.
+  const other = a.envelope(b.address, 'pay 1000', e.thread);
+  const head = { ...other, id: e.id };
+  const key = crypto.createPrivateKey({ key: { kty: 'OKP', crv: 'Ed25519', x: a.keys.sig.public, d: a.keys.sig.private }, format: 'jwk' });
+  const { canonical } = await import('../src/envelope.ts');
+  const replay = { ...head, sig: crypto.sign(null, Buffer.from(canonical(head)), key).toString('base64url') };
+  expect(await post(replay), 409, 'replayed');
+  assert.equal((await explore(relay, '/messages')).messages.length, 1);
 });

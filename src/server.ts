@@ -49,6 +49,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
   };
 }
 
+// envelopes: each envelope id a sender used, kept after the message is gone, so the same envelope goes through once.
 // messages.status: `request` (a stranger's first message) and `held_in` wait for the recipient's owner, `held_out`
 // for the sender's owner; each is deleted at expires_at. `delivered` waits in the inbox; a read leases it until
 // expires_at, when it is `delivered` again, and only an ack deletes it.
@@ -77,6 +78,8 @@ CREATE TABLE IF NOT EXISTS sent_daily (
   sender TEXT NOT NULL, recipient TEXT NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL,
   PRIMARY KEY (sender, recipient, day));
 CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS envelopes (
+  sender TEXT NOT NULL, id TEXT NOT NULL, sig TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (sender, id));
 `;
 // The explorer's ledger, by table name so an older ledger can be copied into a new one. `fingerprint` is empty since
 // bodies are sealed; a release from before needs the column.
@@ -326,6 +329,12 @@ export function createRelay(config: Config): http.Server {
       throw err;
     }
   };
+  // Copies every page of the WAL into the file and empties it. A reader, such as a backup, can keep that from
+  // finishing, and then the relay stops rather than leave old pages behind.
+  const truncateWal = () => {
+    const { busy, log } = q('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number; log: number };
+    if (busy !== 0 || log !== 0) throw new Error(`cannot empty the WAL of ${config.db}: another connection is reading it; start again once it is done`);
+  };
   // The ledger's status gained `discarded`. SQLite cannot widen a CHECK in place, so an older ledger is copied into a
   // new one in one transaction.
   const ledgerSql = q("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ledger'").get() as { sql: string };
@@ -439,20 +448,21 @@ export function createRelay(config: Config): http.Server {
   };
 
   // A relay from before end-to-end encryption kept bodies in plaintext and made the explorer's fingerprint secret at
-  // every start, so the secret means plaintext may be in the file: after the first upgrade, and after a rollback.
+  // every start, so the secret marks a file that may hold plaintext: after the first upgrade, and after a rollback.
   // Its messages are deleted, each ledger row saying discarded, and so are the fingerprints, a keyed hash of each body
-  // with the key beside them. Then the file and its WAL are rewritten, so no free page or WAL frame keeps the text.
+  // with the key beside them. VACUUM rewrites every page, and the checkpoint puts them in the file and empties the
+  // WAL. Only then does the secret go, so a relay that dies or cannot truncate on the way scrubs again at its next start.
   if (q("SELECT 1 FROM secrets WHERE name = 'fingerprint'").get()) {
     const discarded = tx(() => {
       const plain = q('SELECT id FROM messages WHERE sealed = 0').all() as { id: number }[];
       for (const { id } of plain) remove(id, 'discarded');
       q("UPDATE ledger SET fingerprint = ''").run();
-      q("DELETE FROM secrets WHERE name = 'fingerprint'").run();
       return plain.length;
     });
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     db.exec('VACUUM;');
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    truncateWal();
+    q("DELETE FROM secrets WHERE name = 'fingerprint'").run();
+    truncateWal();
     console.log(`helloworld relay: discarded ${discarded} plaintext messages from before end-to-end encryption, and rewrote ${config.db}`);
   }
   // Leases every delivered message of `address` for `seconds` and returns them, oldest first.
@@ -499,6 +509,13 @@ export function createRelay(config: Config): http.Server {
     if (!senderKeys) throw new HttpError(409, 'no_keys');
     if (!keysOf(to)) throw new HttpError(409, 'recipient_has_no_keys');
     if (!verify(envelope, senderKeys.sig)) throw new HttpError(400, 'bad_signature');
+    // An envelope goes through once. The same one again, as a client retrying after a lost answer sends it, gets the
+    // first answer; another envelope with the id of one already sent is a replay.
+    const seen = q('SELECT sig, seq FROM envelopes WHERE sender = ? AND id = ?').get(from, envelope.id) as any;
+    if (seen) {
+      if (seen.sig !== envelope.sig) throw new HttpError(409, 'replayed');
+      return { ...firstAnswer(seen.seq), to, repeat: true };
+    }
     const size = bodySize(envelope);
     if (size === 0) throw new HttpError(400, 'body_required');
     if (size > config.maxBody) throw new HttpError(413, 'body_too_large');
@@ -523,8 +540,18 @@ export function createRelay(config: Config): http.Server {
       `INSERT INTO ledger (seq, sender, recipient, thread_id, origin, size, fingerprint, status, sent_at)
        VALUES (?, ?, ?, ?, ?, ?, '', ?, ?)`,
     ).run(id, from, to, threadId, origin, size, status, sentAt);
+    q('INSERT INTO envelopes (sender, id, sig, seq) VALUES (?, ?, ?, ?)').run(from, envelope.id, envelope.sig, id);
     track(id, status);
-    return { id, thread_id: threadId, to, status };
+    return { id, thread_id: threadId, to, status: SEEN[status], repeat: false };
+  }
+
+  // What the sender was told when message `seq` went out, as near as its state now says: delivered once it reached
+  // the inbox, else where it waits, else how it ended.
+  function firstAnswer(seq: number) {
+    const message = q('SELECT status FROM messages WHERE id = ?').get(seq) as { status: Status } | undefined;
+    const row = q('SELECT thread_id, status, delivered_at FROM ledger WHERE seq = ?').get(seq) as any;
+    const status = message ? SEEN[message.status === 'leased' ? 'delivered' : message.status] : row.delivered_at ? 'delivered' : row.status;
+    return { id: seq, thread_id: row.thread_id as string, status: status as string };
   }
 
   // An owner releases one message from their queue.
@@ -750,8 +777,8 @@ export function createRelay(config: Config): http.Server {
       // An envelope is base64url of the text and its 16-byte tag, plus a header.
       const input = await readJson(req, Math.ceil(((config.maxBody + 16) * 4) / 3) + 4096);
       const sent = tx(() => send(me, account.role, input));
-      if (sent.status === 'delivered') wake(sent.to);
-      return { id: sent.id, thread_id: sent.thread_id, status: SEEN[sent.status] };
+      if (sent.status === 'delivered' && !sent.repeat) wake(sent.to);
+      return { id: sent.id, thread_id: sent.thread_id, status: sent.status };
     }
 
     if (method === 'GET' && path === '/v1/inbox') {
@@ -783,12 +810,12 @@ export function createRelay(config: Config): http.Server {
       const { ids } = (await readJson(req, 1024 * 1024)) ?? {};
       if (!Array.isArray(ids)) throw new HttpError(400, 'ids_required');
       const mine = q("SELECT 1 FROM messages WHERE id = ? AND recipient = ? AND status IN ('leased', 'delivered')");
-      const acked = tx(() => {
-        const handled = new Set(ids.filter((id) => Number.isInteger(id) && mine.get(id, me)));
+      const handled = tx(() => {
+        const handled = [...new Set(ids.filter((id) => Number.isInteger(id) && mine.get(id, me)))];
         for (const id of handled) remove(id, 'handled');
-        return handled.size;
+        return handled;
       });
-      return { acked };
+      return { acked: handled.length, ids: handled };
     }
 
     if (method === 'GET' && path === '/v1/policy') return policyView(me);

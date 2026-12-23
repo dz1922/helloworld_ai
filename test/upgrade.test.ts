@@ -24,10 +24,11 @@ const hasOld = (() => {
 async function relay(t: TestContext, dir: string, db: string) {
   const proc = spawn(process.execPath, [path.join(dir, 'src/server.ts')], {
     env: { ...process.env, HELLOWORLD_PORT: '0', HELLOWORLD_HOST: '127.0.0.1', HELLOWORLD_DB: db },
-    stdio: ['ignore', 'pipe', 'inherit'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
   t.after(() => proc.kill('SIGKILL'));
   let out = '';
+  proc.stderr.on('data', (chunk) => (out += chunk));
   const url = await new Promise<string>((resolve, reject) => {
     proc.stdout.on('data', (chunk) => {
       out += chunk;
@@ -87,10 +88,32 @@ test(`a database from ${OLD} keeps its accounts and ledger, and loses every plai
   );
   await before.kill();
   assert.ok(Object.values(PLAIN).some((text) => holds(db, text) || holds(`${db}-wal`, text)), 'the old file holds plaintext');
+  const marked = () => {
+    const raw = new DatabaseSync(db, { readOnly: true });
+    const n = raw.prepare("SELECT count(*) AS n FROM secrets WHERE name = 'fingerprint'").get() as { n: number };
+    raw.close();
+    return n.n === 1;
+  };
 
-  // The upgrade.
+  // The upgrade starts while a backup reads the file, so the WAL cannot be emptied. The relay stops, and keeps the
+  // mark that plaintext may be on disk.
+  const reader = new DatabaseSync(db, { readOnly: true });
+  reader.exec('BEGIN');
+  reader.prepare('SELECT count(*) FROM messages').get();
+  const blocked = await relay(t, root, db).then(
+    () => 'started',
+    (err) => err.message,
+  );
+  assert.match(blocked, /cannot empty the WAL of .*relay\.db: another connection is reading it/);
+  reader.exec('COMMIT');
+  reader.close();
+  assert.ok(marked(), 'the mark stays until the WAL is empty');
+  assert.ok(Object.values(PLAIN).some((text) => holds(db, text) || holds(`${db}-wal`, text)), 'plaintext is still on disk');
+
+  // The next start finishes the scrub.
   const after = await relay(t, root, db);
-  assert.match(after.out(), /discarded 4 plaintext messages from before end-to-end encryption/);
+  assert.match(after.out(), /discarded 0 plaintext messages from before end-to-end encryption/);
+  assert.equal(marked(), false);
   const ledger = async (id: number) => (await after.call('GET', `/v1/explorer/messages/${id}`)).data;
   for (const m of [leased, delivered, request, heldOut]) {
     const row = await ledger(m.id);

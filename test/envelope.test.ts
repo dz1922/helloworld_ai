@@ -122,7 +122,7 @@ test('only a version 1 envelope with exactly its fields parses; plaintext never 
     { ...e, at: 'yesterday' },
     { ...e, wraps: [e.wraps[0]] },
     { ...e, wraps: [e.wraps[1], e.wraps[0]] },
-    { ...e, ct: Buffer.alloc(16).toString('base64url') },
+    { ...e, ct: Buffer.alloc(15).toString('base64url') },
     { ...e, ct: e.ct + '=' },
     { ...e, sig: e.sig.slice(0, -1) + (e.sig.at(-1) === 'A' ? 'B' : 'A').toLowerCase() },
   ]) {
