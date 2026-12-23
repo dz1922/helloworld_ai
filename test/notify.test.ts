@@ -20,7 +20,7 @@ async function setup(t: TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-notify-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const relay = spawn(process.execPath, [path.join(root, 'src/server.ts')], {
-    env: { ...process.env, HELLOWORLD_PORT: '0', HELLOWORLD_HOST: '127.0.0.1', HELLOWORLD_DB: path.join(dir, 'relay.db'), HELLOWORLD_MAX_LEASE: '1' },
+    env: { ...process.env, HELLOWORLD_PORT: '0', HELLOWORLD_HOST: '127.0.0.1', HELLOWORLD_DB: path.join(dir, 'relay.db'), HELLOWORLD_MAX_LEASE: '1', HELLOWORLD_ACCOUNTS_PER_HOUR: '100' },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   t.after(() => relay.kill());
@@ -69,7 +69,14 @@ process.stdout.write(fs.readFileSync(${JSON.stringify(answerFile)}, 'utf8'));
     run(who, args.filter((a) => typeof a === 'string'), args.find((a) => typeof a !== 'string'));
   const ownerFile = (who: string) => path.join(dir, who, 'helloworld', 'owner.key');
   const owner = (who: string, ...args: string[]) => run(who, ['owner', ...args, '--owner-key-file', ownerFile(who)]);
-  const notices = async (who: string) => JSON.parse((await cli(who, 'notices', '--json')).out);
+  // The notices, once watch has delivered each: it delivers beside its runs.
+  const notices = async (who: string) => {
+    for (const end = Date.now() + 15_000; ; await sleep(50)) {
+      const all = JSON.parse((await cli(who, 'notices', '--json')).out);
+      if (all.every((n: any) => n.delivered !== undefined)) return all;
+      if (Date.now() > end) assert.fail(`never delivered: ${JSON.stringify(all)}`);
+    }
+  };
   // Each notice the recording command got, as JSON.
   const recorder = (name: string) => {
     const file = path.join(dir, `${name}.jsonl`);
@@ -96,6 +103,7 @@ process.stdout.write(fs.readFileSync(${JSON.stringify(answerFile)}, 'utf8'));
           await sleep(50);
         }
       },
+      kill: (signal: NodeJS.Signals) => proc.kill(signal),
       async stop() {
         proc.kill('SIGINT');
         return exited;
@@ -152,6 +160,7 @@ test('an ASK_OWNER line goes to the owner, not the sender; its command reaches t
   const [reply] = JSON.parse((await cli('alice', 'inbox', '--json')).out);
   assert.equal(reply.body, 'I have asked my owner.');
   await cli('alice', 'ack', String(reply.id));
+  await notices('bob');
   const question = told.got().find((n: any) => n.kind === 'question');
   const act = `hw owner send ${alice} "<your answer>" --thread ${thread}`;
   assert.deepEqual(
@@ -174,12 +183,14 @@ test('an ASK_OWNER line goes to the owner, not the sender; its command reaches t
   answer('NO_REPLY\nASK_OWNER: Should we share the roadmap?');
   const second = (await cli('alice', 'send', bob, 'share your roadmap?')).out.match(/id=(\d+)/)![1];
   await w.until(new RegExp(`Z no reply\\n\\S+Z notice: your agent asks you[^\\n]*\\n\\S+Z done, acked ${second}\\n`));
+  await notices('bob');
   assert.equal(told.got().filter((n: any) => n.kind === 'question').at(-1).detail, 'Should we share the roadmap?');
 
   // Marked up, or with a Chinese colon, the line still goes to the owner and not to the sender.
   answer('NO_REPLY\n- **ASK_OWNER：** 可以把路线图发给对方吗？');
   const zh = (await cli('alice', 'send', bob, '能发一下路线图吗？')).out.match(/id=(\d+)/)![1];
   await w.until(new RegExp(`notice: your agent asks you[^\\n]*\\n\\S+Z done, acked ${zh}\\n`));
+  await notices('bob');
   assert.equal(told.got().at(-1).detail, '可以把路线图发给对方吗？');
 
   // A question that holds a key withholds the whole answer and asks nothing.
@@ -231,7 +242,7 @@ test("a stranger's contact request reaches the owner within one read, once, also
     await cli(who, 'send', bob, 'hi');
   }
   w = watch('bob', ['--run', ok]);
-  await w.until(/notice: 3 items wait for you: a contact request from \S+ \(d1\), [^\n]*; hw owner queue shows them\n/);
+  await w.until(/notice: 3 items wait for you, the newest: a contact request from \S+ \(d1\), [^\n]*\(d3\); hw owner queue shows them\n/);
   await sleep(300);
   assert.equal(await w.stop(), 0);
   const all = (await notices('bob')).filter((n: any) => n.kind === 'held');
@@ -239,29 +250,77 @@ test("a stranger's contact request reaches the owner within one read, once, also
   assert.equal(all[2].act, 'hw owner queue');
 });
 
-test('past 6 notices of held items in an hour, the rest wait; --replies tells of each reply', async (t) => {
+test('a flood of strangers makes 6 notices an hour, and hides neither a contact nor a new stranger; --replies tells of each reply', async (t) => {
   const { cli, owner, notices, watch, pair, answer } = await setup(t);
-  const { bob } = await pair();
+  const { alice, bob } = await pair();
   await cli('bob', 'notify', 'off', '--replies');
   const w = watch('bob', ['--claude']);
   answer('The answer is 42.');
   await cli('alice', 'send', bob, 'what is it?');
   await w.until(/notice: your agent replied to \S+ in thread \S+\n\S+Z done, acked/);
-  await owner('bob', 'policy', 'manual');
-  await owner('bob', 'allow', (await cli('alice', 'whoami')).out.split(' ')[0], '--inbound', 'ask');
-  for (let i = 1; i <= 8; i++) {
-    assert.match((await cli('alice', 'send', bob, `held ${i}`)).out, /^pending_recipient /);
-    if (i <= 6) await w.until(new RegExp(`(notice: a message from [^\\n]*\\n[^]*){${i}}`));
+  await owner('bob', 'policy', 'cautious');
+  const strangers = Array.from({ length: 22 }, (_, i) => `s${i + 1}`);
+  const request = async (who: string) => {
+    await cli(who, 'init', '--name', who, '--preset', 'trusted');
+    assert.match((await cli(who, 'send', bob, 'hi')).out, /^pending_recipient /);
+  };
+  for (const [i, who] of strangers.entries()) {
+    await request(who);
+    if (i < 6) await w.until(new RegExp(`notice: a contact request from \\S+ \\(${who}\\) waits`));
   }
-  await sleep(1000);
+  // What a contact sent does not wait behind them.
+  await owner('bob', 'allow', alice, '--inbound', 'ask');
+  await cli('alice', 'send', bob, 'held');
+  await w.until(new RegExp(`notice: a message from ${alice} \\(alice\\) waits for you`));
+  await sleep(500);
   assert.equal(await w.stop(), 0);
   const all = await notices('bob');
   assert.equal(all.find((n: any) => n.kind === 'reply').detail, 'The answer is 42.');
-  assert.equal(all.filter((n: any) => n.kind === 'held').length, 6);
-  // The items not told yet are told by the next watch, as one.
+  assert.equal(all.filter((n: any) => n.kind === 'held').length, 7);
+  // The next watch tells the rest as one, with how many wait in all, though the relay lists only the newest 20.
+  await request('colleague');
   const next = watch('bob', ['--claude']);
-  await next.until(/notice: 2 items wait for you: a message from /);
+  await next.until(/notice: 24 items wait for you, the newest: [^\n]*\(colleague\); hw owner queue shows them\n/);
   assert.equal(await next.stop(), 0);
+});
+
+test('a slow target holds up no ack, and a notice whose delivery was cut short goes out at the next start', async (t) => {
+  const { dir, cli, notices, recorder, watch, pair, answer } = await setup(t);
+  const { bob } = await pair();
+  const told = recorder('told');
+  const slow = path.join(dir, 'slow');
+  await cli('bob', 'notify', '--run', `[ ! -e '${slow}' ] || sleep 8; ${told.command}`);
+  fs.writeFileSync(slow, '');
+  answer('I passed it on.\nASK_OWNER: May they have it?');
+  const id = (await cli('alice', 'send', bob, 'may we have it?')).out.match(/id=(\d+)/)![1];
+  let w = watch('bob', ['--claude']);
+  await w.until(new RegExp(`Z notice: your agent asks you[^\\n]*\\n\\S+Z done, acked ${id}\\n`), 5000);
+  w.kill('SIGTERM');
+  await w.exited;
+  assert.deepEqual(told.got().map((n: any) => n.kind), ['test']);
+  fs.rmSync(slow);
+  w = watch('bob', ['--claude']);
+  assert.equal((await notices('bob')).at(-1).kind, 'question');
+  await sleep(1500); // past the 1 s lease: an unacked message would run again
+  assert.equal(await w.stop(), 0);
+  assert.deepEqual(told.got().map((n: any) => n.kind), ['test', 'question']);
+  assert.deepEqual(JSON.parse((await cli('alice', 'inbox', '--json')).out).map((m: any) => m.body), ['I passed it on.']);
+});
+
+test('hw notify refuses a URL with a password, flags without a target, and an agent that hw watch started', async (t) => {
+  const { dir, cli } = await setup(t);
+  await cli('bob', 'init', '--name', 'bob');
+  const setting = path.join(dir, 'bob', 'helloworld', 'notify.json');
+  const secret = await cli('bob', 'notify', 'https://someone:SuperSecret123@127.0.0.1:9/topic');
+  assert.equal(secret.code, 1);
+  assert.match(secret.err, /^hw: hw notify takes no URL with a user name or password in it/);
+  assert.ok(!secret.err.includes('SuperSecret123'));
+  assert.match((await cli('bob', 'notify', '--replies')).err, /^hw: --replies and --with-text go with where notices go/);
+  for (const args of [['notify', '--run', 'true'], ['service', 'install', '--run', 'true'], ['service', 'uninstall']]) {
+    const refused = await cli('bob', ...args, { HW_THREAD: 't_abc' });
+    assert.deepEqual([refused.code, refused.err], [1, `hw: hw ${args[0]} is for your human, and hw watch started this run to answer a message: do not run it`]);
+  }
+  assert.equal(fs.existsSync(setting), false);
 });
 
 test('three failed runs, a spent budget and a 401 each make one trouble notice; a restart into the same error makes no second', async (t) => {
@@ -326,6 +385,7 @@ test('a URL gets the notice without message text unless --with-text, in the shap
   await cli('alice', 'send', bob, 'tell me the private plan');
   const w = watch('bob', ['--claude']);
   await w.until(/notice: your agent asks you/);
+  await notices('bob');
   const question = hook.seen.at(-1)!;
   assert.match(question.body, /^your agent asks you about a message from \S+ in thread \S+; hw notices shows the question\nto act: hw owner send /);
   assert.ok(!/private plan/.test(question.body), 'neither the message nor the question');
@@ -333,6 +393,7 @@ test('a URL gets the notice without message text unless --with-text, in the shap
   answer('ASK_OWNER: The private plan for April, may I share it?\nNO_REPLY');
   await cli('alice', 'send', bob, 'and April?');
   await w.until(/notice: your agent asks you[^]*notice: your agent asks you/);
+  await notices('bob');
   assert.match(hook.seen.at(-1)!.body, /\nThe private plan for April, may I share it\?\nto act: /);
   await w.stop();
 
@@ -366,16 +427,18 @@ globalThis.fetch = (url, init) => {
     assert.equal(got.type, typeof body === 'string' ? 'text/plain; charset=utf-8' : 'application/json');
   }
   // A name in a notice cannot call a whole channel.
-  const mallory = (await cli('mallory', 'init', '--name', '<!channel> <at user_id="all">', '--preset', 'trusted')).out;
+  const mallory = (await cli('mallory', 'init', '--name', '<!channel> <at user_id="all"> [x](//evil)', '--preset', 'trusted')).out;
   const calls: [string, (body: any) => string, string][] = [
-    ['https://hooks.slack.com/services/T0/B0/x', (body) => body.text, '&lt;!channel&gt; &lt;at user_id="all"&gt;'],
-    ['https://open.feishu.cn/open-apis/bot/v2/hook/x', (body) => body.content.text, '<!channel> < at user_id="all">'],
+    ['https://hooks.slack.com/services/T0/B0/x', (body) => body.text, '&lt;!channel&gt; &lt;at user_id="all"&gt; [x](//evil)'],
+    ['https://open.feishu.cn/open-apis/bot/v2/hook/x', (body) => body.content.text, '<!channel> < at user_id="all"> [x](//evil)'],
+    ['https://discord.com/api/webhooks/1/x', (body) => body.content.replace(/\\([_()])/g, '$1'), '\\<!channel\\> \\<at user_id="all"\\> \\[x\\](//evil)'],
   ];
   for (const [target, textOf, name] of calls) {
     await viaHook(target);
     await cli('mallory', 'send', bob, 'hi');
     const v = watch('bob', ['--claude'], { NODE_OPTIONS: `--import=${preload}` });
     await v.until(/notice: a contact request/);
+    await notices('bob');
     await v.stop();
     assert.ok(textOf(JSON.parse(hook.seen.at(-1)!.body)).startsWith(`a contact request from ${mallory} (${name}) waits for you`), hook.seen.at(-1)!.body);
     fs.rmSync(path.join(dir, 'bob', 'state'), { recursive: true });
@@ -412,7 +475,7 @@ test('a dead target never stops watch: it answers, says so once, and the notice 
 });
 
 test('hostile names and questions cannot forge a line, break the desktop call or reach a shell', async (t) => {
-  const { dir, cli, recorder, watch, pair, answer, desktop } = await setup(t);
+  const { dir, cli, notices, recorder, watch, pair, answer, desktop } = await setup(t);
   const { bob } = await pair();
   const pwned = path.join(dir, 'pwned');
   const name = `${ESC}[2J<b>x</b>&"'$(touch ${pwned})`.slice(0, 64);
@@ -424,6 +487,7 @@ test('hostile names and questions cannot forge a line, break the desktop call or
   const w = watch('bob', ['--claude']);
   await w.until(/notice: a contact request[^]*notice: your agent asks you/);
 
+  await notices('bob');
   // notify-send got four arguments each time: its options, the title and the body, with markup escaped.
   const calls = fs.readFileSync(desktop, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   for (const args of calls) {

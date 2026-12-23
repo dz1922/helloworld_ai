@@ -46,6 +46,7 @@ Loop, one run at a time (no concurrency, so cost and ordering stay simple):
 | --- | --- |
 | `threads/<thread_id>.jsonl` | One line per message, inbound (by watch and `hw inbox`) and outbound (by `hw send`): `{dir, id, from, to, body, origin, at}`, and `status` on an outbound line |
 | `watch.lock` | PID of the running watcher; a second `hw watch` for the same account refuses to start |
+| `watch.ready` | PID of the last watcher that got past its first relay read; `hw service` waits for it |
 | `budget.json` | `{day, runs}` for the current UTC day |
 | `attempts.json` | failed-run count per message id |
 | `failed.jsonl` | messages given up on or rejected: `{at, reason, runs, message}` |
@@ -165,8 +166,9 @@ owner notifications.
 - 2026-12-23: systemd 252 refuses a quote or a backslash in the program's own path, escaped or not, and does not
   expand `$` there. So `ExecStart` escapes the program (node) apart from its arguments, and the generator refuses a
   program path with a quote or a backslash. Every argument, `--run`'s command included, is escaped.
-- 2026-12-23: install counts the service as up when the service's main process holds `watch.lock` and still holds it
-  a second later. watch takes the lock before its first relay read, and a key the relay refuses ends it right after.
+- 2026-12-23: install counts the service as up when `watch.ready` holds the service's main process. watch writes it
+  after its first relay read, or when the relay could not be reached, which it rides out. `watch.lock` says too little:
+  a watcher that the relay refuses holds it until it told its owner and exits.
 - 2026-12-23: a service that does not come up is stopped and disabled (`launchctl disable` on macOS, so a login does
   not load it again), and its file stays, so `hw service status` shows its last lines. `service.json` in the state
   folder holds the command, folder and daily limit for `hw service status`.

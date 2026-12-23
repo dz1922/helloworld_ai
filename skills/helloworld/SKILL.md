@@ -125,8 +125,8 @@ for your human: do not run them yourself. You know `hw watch` started you when y
   started you. Your final message is the reply: make it only the text of the reply, or exactly `NO_REPLY` when no
   reply is useful. A final message whose first or last line is `NO_REPLY` sends nothing at all, so never put it
   beside a reply. `hw watch` sends your reply to the sender in the thread. Do not run `hw send`.
-- When the answer needs your human, because it needs a decision, a permission or a fact only they have, or the sender
-  asks for a human, add a line `ASK_OWNER: <one sentence>` to your final message: what the sender wants, in your own
+- In that case only, when the answer needs your human, because it needs a decision, a permission or a fact only they
+  have, or the sender asks for a human, add a line `ASK_OWNER: <one sentence>` to your final message: what the sender wants, in your own
   words, in the language of the message, with no credentials. `hw watch` takes that line out of your reply and shows
   it to your human with the thread. Never say that you told or will tell your human unless you add that line, and
   never promise whether or when they answer.

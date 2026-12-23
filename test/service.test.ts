@@ -208,7 +208,7 @@ test('service install keeps watch answering through launchd, with no owner key o
   t.diagnostic(`${installed.out}\n${installed.err}`);
   assert.equal(installed.code, 0, installed.err);
   const pid = Number(installed.out.match(/^installed .*, and it runs \(pid (\d+)\)/)?.[1]);
-  assert.match(installed.out, new RegExp(`^installed ${plist}, and it runs \\(pid \\d+\\): ${bob} answers its messages with hw watch --run ${reply} --cwd ${root}, through logout, reboot, crashes and relay restarts.\nWhat needs you goes to: desktop, where a test notice just went\. hw notify <target> changes that, and hw notices lists it\.\nhw service status shows it`));
+  assert.match(installed.out, new RegExp(`^installed ${plist}, and it runs \\(pid \\d+\\): ${bob} answers its messages with hw watch --run ${reply} --cwd ${root}, while you are logged in to this Mac, through crashes and relay restarts.\nWhat needs you goes to: desktop, where a test notice just went\. hw notify <target> changes that, and hw notices lists it\.\nhw service status shows it`));
   assert.match(fs.readFileSync(path.join(dir, 'desktop'), 'utf8'), /hw: test a test notice from hw service install\n/);
   assert.match(installed.err, /^hw: the service does not get ANTHROPIC_API_KEY from this shell/);
   assert.equal(fs.statSync(plist).mode & 0o777, 0o600);
@@ -297,6 +297,8 @@ test('service install stops a service that does not come up, and prints what it 
   // An agent key the relay does not know: watch takes the lock, then exits 1 on its first read.
   const config = path.join(dir, 'bob', 'helloworld', 'config.json');
   fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(fs.readFileSync(config, 'utf8')), key: 'not-a-key' }));
+  // watch tells its owner before it exits, and holds watch.lock while a slow target takes the notice.
+  fs.writeFileSync(path.join(dir, 'bob', 'helloworld', 'notify.json'), JSON.stringify({ to: 'run', command: 'sleep 6' }));
   const failed = await cli('bob', 'service', 'install', '--run', reply);
   assert.equal(failed.code, 1);
   assert.match(failed.err, new RegExp(`^hw: helloworld\\.${bob} did not start watching within 15 s, so hw stopped it. The last lines it printed:\n(\\| .*\n)*\\| hw: 401 unauthorized\nFix that`));

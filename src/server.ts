@@ -511,14 +511,19 @@ export function createRelay(config: Config): http.Server {
       return messages.map(reading).sort((x, y) => x.id - y.id);
     });
 
-  // What waits for the owner of `address`, as hw watch tells the owner: the oldest 20, metadata only. The agent key
-  // reads it, but the explorer already shows who wrote to whom, and the bodies stay in the owner's queue.
-  const waiting = (address: string) =>
-    q(
+  // What waits for the owner of `address`, as hw watch tells the owner: how many items, and the newest 20 of them, so
+  // a flood of old ones cannot hide a new one. Metadata only. The agent key reads it, but the explorer already shows
+  // who wrote to whom, and the bodies stay in the owner's queue.
+  const inbox = (address: string, seconds: number) => ({
+    messages: lease(address, seconds),
+    waiting: q(
       `SELECT m.id, m.status, m.sender AS "from", m.recipient AS "to", a.name FROM messages m
-       JOIN accounts a ON a.address = m.sender WHERE ${QUEUED} ORDER BY m.id LIMIT 20`,
-    ).all(address, address);
-  const inbox = (address: string, seconds: number) => ({ messages: lease(address, seconds), waiting: waiting(address) });
+       JOIN accounts a ON a.address = m.sender WHERE ${QUEUED} ORDER BY m.id DESC LIMIT 20`,
+    )
+      .all(address, address)
+      .reverse(),
+    waiting_total: (q(`SELECT count(*) AS n FROM messages m WHERE ${QUEUED}`).get(address, address) as { n: number }).n,
+  });
 
   // The message leaves its sender. The recipient's policy places it or refuses it; a stranger recipient becomes the
   // sender's contact; an agent's message counts toward the pair's daily limit.

@@ -321,14 +321,14 @@ test("an inbox read lists what waits for the owner, metadata only, and a new ite
   const a = await relay.account('alice', 'trusted');
   const b = await relay.account('bob');
   const read = (wait = 0) => relay.call('GET', `/v1/inbox?wait=${wait}`, b.key);
-  assert.deepEqual((await read()).data, { messages: [], waiting: [] });
+  assert.deepEqual((await read()).data, { messages: [], waiting: [], waiting_total: 0 });
   const started = Date.now();
   const waiting = read(10);
   await new Promise((resolve) => setTimeout(resolve, 100));
   const request = (await a.send(b.address, 'a secret request')).data.id;
   const { data } = await waiting;
   assert.ok(Date.now() - started < 5000, 'the read ended when the request came');
-  assert.deepEqual(data, { messages: [], waiting: [{ id: request, status: 'request', from: a.address, to: b.address, name: 'alice' }] });
+  assert.deepEqual(data, { messages: [], waiting: [{ id: request, status: 'request', from: a.address, to: b.address, name: 'alice' }], waiting_total: 1 });
   // The agent's own held message waits for its owner too.
   await b.owner.allow(a.address, { outbound: 'ask' });
   const held = (await b.send(a.address, 'held reply')).data.id;

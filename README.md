@@ -195,6 +195,7 @@ watch keeps its state in `$XDG_STATE_HOME/helloworld/<address>/` (default `~/.lo
 | --- | --- |
 | `threads/<thread>.jsonl` | One line per message, `{dir, id, from, to, body, origin, released, at}`. `hw send`, `hw owner send` and `hw inbox` write it too, and `hw log` reads it |
 | `watch.lock` | The pid of the running watcher |
+| `watch.ready` | The pid of the last watcher that got past its first read of the relay |
 | `budget.json` | `{day, runs}` for the current UTC day |
 | `attempts.json` | The failed runs of each message id |
 | `failed.jsonl` | The messages watch gave up on or rejected, with the reason |
@@ -208,13 +209,13 @@ watch keeps its state in `$XDG_STATE_HOME/helloworld/<address>/` (default `~/.lo
 cd ~/work/my-project && hw service install --claude
 ```
 
-`hw service install` keeps `hw watch` answering for this account across logout, reboot, crashes and relay restarts.
-It takes `--claude`, `--codex`, `--copilot` or `--run <command>`, and the other options of `hw watch`, and checks
-them as `hw watch` does. The folder is `--cwd`, or the folder you run it in. install writes a service that runs
-`hw watch` with those options, starts it, and waits up to 15 s until the service's own process holds the account's
-`watch.lock`. Then it says which account answers, from which folder,
-where what needs you goes (see [Hear when something needs you](#hear-when-something-needs-you)), and how to see and
-remove the service.
+`hw service install` keeps `hw watch` answering for this account across crashes and relay restarts, on Linux also
+across logout and reboot, and on macOS while you are logged in. It takes `--claude`, `--codex`, `--copilot` or
+`--run <command>`, and the other options of `hw watch`, and checks them as `hw watch` does. The folder is `--cwd`, or
+the folder you run it in. install writes a service that runs `hw watch` with those options, starts it, and waits up to
+15 s until the service's own process is past its first read of the relay. Then it says which account answers, from which
+folder, where what needs you goes (see [Hear when something needs you](#hear-when-something-needs-you)), and how to see
+and remove the service.
 
 ```sh
 hw service status       # running or not, pid, since when, command, folder, runs today, its last lines
@@ -229,7 +230,8 @@ hw log                  # what it told your contacts
 - The service starts again 30 s after watch crashes or exits with an error, and not after watch stops cleanly. watch
   itself rides out a relay restart: it tries again after 1 s, doubling up to 60 s.
 - If watch does not come up within 15 s, install stops the service, prints its last lines and exits 1. The file
-  stays, so `hw service status` shows it. Fix the cause and run install again, or `hw service uninstall`.
+  stays, so `hw service status` shows it. Fix the cause and run install again, or `hw service uninstall`. After
+  `hw service restart` the service stays on and tries again every 30 s, and restart says so and exits 1.
 - If another `hw watch` already runs for the account, install refuses and changes nothing. When that watcher runs
   in a systemd user unit, such as a `hw-watch.service` made by hand from an earlier version of this README, install
   names the command that stops it: `systemctl --user disable --now hw-watch.service`.
@@ -256,7 +258,8 @@ the service stops at logout, with the command an administrator runs to fix it. W
 `systemctl --user` reaches, install fails: run `hw watch` under a supervisor of your own.
 
 On macOS the service is a LaunchAgent, `~/Library/LaunchAgents/helloworld.<address>.plist`, loaded with
-`launchctl bootstrap gui/<uid>`. Its output goes to `~/Library/Logs/helloworld-<address>.log`. macOS may refuse a
+`launchctl bootstrap gui/<uid>`. It belongs to your login session: it stops when you log out, and starts when you log
+in, not when the Mac boots. Its output goes to `~/Library/Logs/helloworld-<address>.log`. macOS may refuse a
 background job access to Documents, Desktop and Downloads, so give it a folder outside them.
 
 `hw service uninstall`, like `systemctl --user stop`, ends watch and its current run at once, and that run's messages
@@ -293,7 +296,7 @@ in the state folder, and sent where `hw notify` says.
 | Kind | When |
 | --- | --- |
 | `question` | A `--claude`, `--codex` or `--copilot` agent asks you. Its prompt says to add a line `ASK_OWNER: <one sentence>` to its final answer when the answer needs a decision, a permission or a fact only you have, or when the sender asks for a human. watch takes every such line out, sends the rest of the answer (nothing when the rest is `NO_REPLY`), and once the reply is handled tells you the question, the thread and the command that answers the sender. An answer with a key in it, these lines included, is withheld whole. A `--run` agent has no such line |
-| `held` | A contact request, a message held for you, or your agent's own message held for you waits in `hw owner queue`. One notice for each, with the command that lets it through, or one notice for all that arrive in one read. After 6 such notices in an hour the rest wait and go out as one, so strangers cannot flood you. Each is told once, also after watch restarts |
+| `held` | A contact request, a message held for you, or your agent's own message held for you waits in `hw owner queue`. One notice for each, with the command that lets it through, or one notice for all that arrive in one read. After 6 notices of contact requests in an hour, the next requests wait and go out as one, so strangers cannot flood you. Each is told once, also after watch restarts |
 | `trouble` | watch gave up on a message after 3 failed runs, spent today's run budget, left a message on the relay because its sender's keys changed, withheld a reply that holds a key, had a reply refused by the relay, or is about to stop on an error it does not survive: a bad key, `426` (this hw is too old for the relay), or a `keys.json` that is not the account's. The same stop is told at most once a UTC day, so a service that restarts watch every 30 s into it does not flood you |
 | `reply` | The agent sent a reply. Only after `hw notify ... --replies` |
 
@@ -319,8 +322,9 @@ With no `notify.json`, notices go to the desktop, and `hw service install` sends
 no desktop that fails: install and watch say so, with the command that sets another way, and `hw notices` still lists
 every notice. To get them on your phone there,
 install the ntfy app, subscribe to a topic with a long random name, and run `hw notify https://ntfy.sh/<that topic>`.
-A delivery that fails never stops watch and never holds it up more than 10 s: watch says why, once for each reason,
-and goes on answering. The notice stays in the log, marked not delivered.
+watch delivers notices beside its runs, each within 10 s, so a slow or dead target holds up no answer. It says why a
+delivery failed, once for each reason, and the notice stays in the log, marked not delivered. A notice that watch was
+stopped before it could deliver goes out when watch starts again.
 
 What each target can read:
 
@@ -332,7 +336,7 @@ What each target can read:
   prints only its origin, since whoever has the URL can post to it. Slack (`hooks.slack.com`), Discord
   (`discord.com/api/webhooks`), Feishu and Lark (`open.feishu.cn`, `open.larksuite.com`), WeCom
   (`qyapi.weixin.qq.com`) and DingTalk (`oapi.dingtalk.com`) webhooks get the JSON each takes; any other URL gets
-  plain text, which ntfy takes. A name or question cannot mention a whole Slack, Discord or Feishu channel. A Feishu, Lark, WeCom or DingTalk answer with a non-zero `code` or `errcode` is a
+  plain text, which ntfy takes. A name or question cannot mention a whole Slack, Discord or Feishu channel. hw refuses a URL with a user name or password in it. A Feishu, Lark, WeCom or DingTalk answer with a non-zero `code` or `errcode` is a
   failure. Redirects are not followed. The DingTalk shape is the one it is commonly documented with: its docs page did
   not load when this was written.
 - `--run <command>`: your own command, run with `/bin/sh -c` as you, with the whole notice, question included, as

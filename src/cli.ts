@@ -58,9 +58,10 @@ Agent commands, with the key in the config file:
                                           and send its final answer to the sender; --allow adds a tool rule
                                           for Claude Code or Copilot. At most 50 runs a UTC day, 600 s each
   service install (--run <command> | --claude | --codex | --copilot) [the other watch options]
-                                          for the human: keep hw watch running for this account through logout,
-                                          reboot, crashes and relay restarts, as a systemd user service on Linux or
-                                          a LaunchAgent on macOS. Run it again to change the options
+                                          for the human: keep hw watch running for this account through crashes
+                                          and relay restarts, as a systemd user service on Linux (also through
+                                          logout and reboot) or a LaunchAgent on macOS (while you are logged in).
+                                          Run it again to change the options
   service status | restart | uninstall    see the service and its last output, restart it after an update of
                                           hw, or remove it (the account and its logs stay)
 
@@ -797,12 +798,14 @@ type Agent = { file: string; args: string[]; input: (job: Job) => string; answer
 const GIVE_UP_AFTER = 3;
 const HISTORY = 20;
 const NO_REPLY = 'NO_REPLY';
+// In the state folder, the pid of the watch that got past its first read.
+const READY = 'watch.ready';
 // A line of a preset's final answer that asks its owner, and is not sent. A model may mark it up, or write the colon
 // of a Chinese sentence, and the line must not reach the sender then either.
-const ASK_OWNER = /^[\s>*_`-]*ASK_OWNER[*_`]*\s*[:：][\s*_`]*([^]*)$/;
-// Strangers make items for the owner as fast as they make accounts. Past this many notices of them in an hour, the
-// rest wait and go out as one.
-const HELD_PER_HOUR = 6;
+const ASK_OWNER = /^[\s>*_`-]*(?:\d+[.)]\s*)?[*_`]*ASK[_ -]?OWNER[*_`]*\s*[:：][\s*_`]*([^]*)$/i;
+// Strangers make contact requests as fast as they make accounts. Past this many notices of them in an hour, the rest
+// wait and go out as one.
+const REQUESTS_PER_HOUR = 6;
 // What waits for the owner, as the inbox read lists it: metadata only.
 type Waiting = { id: number; status: string; from: string; to: string; name: string | null };
 
@@ -1013,7 +1016,7 @@ type Notice = {
   thread_id?: string;
   id?: number;
   act?: string;
-  delivered: boolean;
+  delivered?: boolean; // absent until a delivery ended, so a watch that was stopped during one repeats it
   error?: string;
 };
 type NewNotice = Omit<Notice, 'at' | 'delivered' | 'error'>;
@@ -1061,10 +1064,10 @@ function runNotifier(file: string, args: string[], input: string): Promise<void>
 
 // Webhooks that take JSON, by host and path, with the body that carries the text. `coded`: the service answers 200
 // with a non-zero code or errcode when it refuses. Any other URL gets the text as text/plain, which ntfy takes. Slack,
-// Discord and Feishu read mentions in the text, and an account's name must not call a whole channel.
+// Discord and Feishu read mentions in the text, and Slack and Discord links, and an account's name must make neither.
 const HOOKS: { match: RegExp; body: (text: string) => unknown; coded?: boolean }[] = [
   { match: /^hooks\.slack\.com\//, body: (text) => ({ text: unmarkup(text) }) },
-  { match: /^(discord|discordapp)\.com\/api\/webhooks\//, body: (text) => ({ content: clip(text, 2000), allowed_mentions: { parse: [] } }) },
+  { match: /^(discord|discordapp)\.com\/api\/webhooks\//, body: (text) => ({ content: clip(text.replace(/[\\`*_~|<>[\]()]/g, '\\$&'), 2000), allowed_mentions: { parse: [] } }) },
   { match: /^open\.(feishu\.cn|larksuite\.com)\//, body: (text) => ({ msg_type: 'text', content: { text: text.replace(/<(?=\/?at\b)/gi, '< ') } }), coded: true },
   { match: /^(qyapi\.weixin\.qq\.com|oapi\.dingtalk\.com)\//, body: (text) => ({ msgtype: 'text', text: { content: text } }), coded: true },
 ];
@@ -1108,8 +1111,9 @@ const DELIVER: { [K in Target['to']]: (target: Extract<Target, { to: K }>, n: No
         body: hook ? JSON.stringify(hook.body(text)) : text,
       });
     } catch (err: any) {
-      const why = err.name === 'TimeoutError' ? `no answer within ${NOTIFY_TIMEOUT / 1000} s` : (err.cause?.code ?? err.message);
-      throw new Error(`cannot reach ${url.origin}: ${field(why)}`);
+      // Not err.message, which can hold the whole URL.
+      const why = err.name === 'TimeoutError' ? `no answer within ${NOTIFY_TIMEOUT / 1000} s` : (err.cause?.code ?? 'the request failed');
+      throw new Error(`cannot reach ${url.origin}: ${field(String(why))}`);
     }
     const answer = await res.text().catch(() => '');
     if (!res.ok) throw new Error(`${url.origin} answered ${res.status}`);
@@ -1126,16 +1130,20 @@ const DELIVER: { [K in Target['to']]: (target: Extract<Target, { to: K }>, n: No
   run: (target, { delivered, error, ...n }) => runNotifier('/bin/sh', ['-c', target.command], JSON.stringify(n) + '\n'),
 };
 
-// Records a notice, unless one with its key was, and delivers it. Returns whether it was new, and why delivery failed.
-async function tell(me: string, fresh: NewNotice): Promise<{ recorded: boolean; error?: string }> {
+// Records a notice, and returns it, unless one with its key was recorded before.
+function record(me: string, fresh: NewNotice): Notice | undefined {
   const file = noticesFile(me);
-  const n: Notice = { at: new Date().toISOString(), ...fresh, delivered: false };
-  const recorded = locked(file, () => {
-    if (readJsonl<Notice>(file).some((old) => old.key === n.key)) return false;
+  const n: Notice = { at: new Date().toISOString(), ...fresh };
+  return locked(file, () => {
+    if (readJsonl<Notice>(file).some((old) => old.key === n.key)) return undefined;
     fs.appendFileSync(file, JSON.stringify(n) + '\n', { mode: 0o600 });
-    return true;
+    return n;
   });
-  if (!recorded) return { recorded };
+}
+
+// Delivers a recorded notice, notes in the file whether that worked, and returns why it did not.
+async function deliver(me: string, n: Notice): Promise<string | undefined> {
+  const file = noticesFile(me);
   let error: string | undefined;
   let target: Notify | undefined;
   try {
@@ -1149,7 +1157,7 @@ async function tell(me: string, fresh: NewNotice): Promise<{ recorded: boolean; 
     const all = readJsonl<Notice>(file).map((old) => (old.key === n.key ? { ...old, delivered, ...(error ? { error } : {}) } : old));
     writePrivate(file, all.map((line) => JSON.stringify(line) + '\n').join(''));
   });
-  return { recorded, error };
+  return error;
 }
 
 const describeTarget = (t: Notify) =>
@@ -1166,12 +1174,14 @@ const notifyText = () => {
   }
 };
 
-const testNotice = (from: string): NewNotice => ({ kind: 'test', key: `test ${crypto.randomUUID()}`, text: `a test notice from ${from}` });
+const sendTest = (me: string, from: string) =>
+  deliver(me, record(me, { kind: 'test', key: `test ${crypto.randomUUID()}`, text: `a test notice from ${from}` })!);
 
 // `hw notify`: where notices go, and whether the last delivery worked. With an argument, saves the setting and sends
 // a test notice. Local: no relay call and no key.
 async function setNotify(me: string, args: string[], opts: Record<string, any>) {
   if (args.length === 0 && opts.run === undefined) {
+    if (opts.replies || opts['with-text']) fail('--replies and --with-text go with where notices go, such as: hw notify desktop --replies');
     let target: Notify;
     try {
       target = readNotify();
@@ -1201,6 +1211,9 @@ async function setNotify(me: string, args: string[], opts: Record<string, any>) 
     if (!url || !(url.protocol === 'https:' || (url.protocol === 'http:' && loopback))) {
       fail('hw notify takes desktop, off, an https URL (http only to this machine), or --run <command>');
     }
+    if (url.username || url.password) {
+      fail('hw notify takes no URL with a user name or password in it; use hw notify --run with a command that signs in, such as a script that calls curl');
+    }
     target = { to: 'url', url: url.href, ...(opts['with-text'] ? { with_text: true } : {}) };
   }
   if (opts['with-text'] && target.to !== 'url') fail('--with-text goes with a URL');
@@ -1209,7 +1222,7 @@ async function setNotify(me: string, args: string[], opts: Record<string, any>) 
   writeState(notifyPath(), setting);
   console.log(`notices go to: ${describeTarget(setting)}`);
   if (setting.to === 'off') return console.log('hw notices still lists them');
-  const { error } = await tell(me, testNotice('hw notify'));
+  const error = await sendTest(me, 'hw notify');
   if (error) fail(`the setting is saved, but the test notice failed: ${error}`);
   console.log('sent a test notice');
 }
@@ -1234,7 +1247,7 @@ function printNotices(me: string, opts: { since?: string; json?: boolean }) {
   if (notices.length === 0) return console.log(`no notices in the last ${since} on this machine`);
   for (const n of notices) {
     const state = 'answered' in n ? (n.answered ? ' answered' : ' not answered') : '';
-    const delivery = n.delivered ? 'delivered' : n.error ? `not delivered: ${field(n.error)}` : 'not delivered';
+    const delivery = n.delivered ? 'delivered' : n.error ? `not delivered: ${field(n.error)}` : n.delivered === false ? 'not delivered' : 'not delivered yet';
     console.log(`--- ${field(n.at)} ${field(n.kind)}${state}, ${delivery}`);
     console.log(field(n.text));
     if (n.detail) console.log(quoted(n.detail));
@@ -1299,29 +1312,38 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
   const say = (line: string) => console.log(`${new Date().toISOString().slice(0, 19)}Z ${line}`);
   const today = () => new Date().toISOString().slice(0, 10);
 
-  // Tells the owner, and says so here. A delivery that fails is said once for each reason. Neither that nor a notice
-  // that cannot be written stops watch.
+  // Tells the owner, and says so here. The notice is recorded at once and delivered beside the runs, one at a time, so
+  // a slow target holds up no answer and no ack. A delivery that fails is said once for each reason. Neither that nor
+  // a notice that cannot be written stops watch.
   const undelivered = new Set<string>();
-  async function notice(n: NewNotice) {
-    let told: { recorded: boolean; error?: string };
-    try {
-      told = await tell(me, n);
-    } catch (err: any) {
-      return say(`cannot record a notice for your owner: ${err.message}. It says: ${n.text}`);
-    }
-    const { recorded, error } = told;
-    if (recorded) say(`notice: ${n.text}`);
-    if (error && !undelivered.has(error)) {
+  let outbox = Promise.resolve();
+  const post = (n: Notice) => {
+    outbox = outbox.then(async () => {
+      const error = await deliver(me, n).catch((err) => String(err.message));
+      if (!error || undelivered.has(error)) return;
       undelivered.add(error);
       say(`the notice did not reach your owner: ${error}`);
+    });
+  };
+  const posted = () => Promise.race([outbox, new Promise((resolve) => setTimeout(resolve, NOTIFY_TIMEOUT + 1000))]);
+  function notice(fresh: NewNotice) {
+    let n: Notice | undefined;
+    try {
+      n = record(me, fresh);
+    } catch (err: any) {
+      return say(`cannot record a notice for your owner: ${err.message}. It says: ${fresh.text}`);
     }
+    if (!n) return;
+    say(`notice: ${n.text}`);
+    post(n);
   }
   // The owner's own answer to the sender, for what the agent could not handle.
   const answerYourself = (run: { from: string; thread: string }) =>
     `hw owner send ${shellWord(run.from)} "<your answer>" --thread ${shellWord(run.thread)}`;
   // Tells the owner why watch stops, at most once a UTC day for the same reason, then stops.
   async function quit(why: string): Promise<never> {
-    await notice({ kind: 'trouble', key: `stopped ${today()} ${why}`, text: `hw watch for ${me} stopped: ${field(clip(why, 300))}` });
+    notice({ kind: 'trouble', key: `stopped ${today()} ${why}`, text: `hw watch for ${me} stopped: ${field(clip(why, 300))}` });
+    await posted();
     fail(why);
   }
 
@@ -1360,7 +1382,7 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
     if (budget.runs >= maxRuns) {
       const tomorrow = new Date(Date.parse(day) + 86_400_000).toISOString();
       say(`today's budget of ${plural(maxRuns, 'run')} is spent; waiting until ${tomorrow}`);
-      await notice({
+      notice({
         kind: 'trouble',
         key: `budget ${day}`,
         text: `hw watch for ${me} spent today's budget of ${plural(maxRuns, 'run')}, and answers again at ${tomorrow}; --max-runs sets it`,
@@ -1435,7 +1457,7 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
     const who = `${field(run.from)} in thread ${field(run.thread)}`;
     if (forbidden.some((key) => answer.includes(key))) {
       say('withheld the reply: it contains a helloworld key');
-      await notice({
+      notice({
         kind: 'trouble',
         key: `secret ${run.thread} ${ids}`,
         text: `hw watch withheld the agent's reply to ${who}: it contains a helloworld key. hw log shows the thread`,
@@ -1449,7 +1471,7 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
     const asks = lines.flatMap((line) => line.match(ASK_OWNER)?.[1].trim() || []);
     const failure = await answerSender(run, lines.filter((line) => !ASK_OWNER.test(line)).join('\n'));
     if (failure !== undefined || asks.length === 0) return failure;
-    await notice({
+    notice({
       kind: 'question',
       key: `question ${run.thread} ${ids}`,
       text: `your agent asks you about a message from ${who}; hw notices shows the question`,
@@ -1479,12 +1501,12 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
       } catch {}
       if (replies) {
         const text = `your agent replied to ${who}${sent.status === 'delivered' ? '' : ` (${field(sent.status)})`}`;
-        await notice({ kind: 'reply', key: `reply ${sent.id}`, text, detail: clip(body, 2000), from: run.from, thread_id: run.thread, id: sent.id });
+        notice({ kind: 'reply', key: `reply ${sent.id}`, text, detail: clip(body, 2000), from: run.from, thread_id: run.thread, id: sent.id });
       }
     } catch (err: any) {
       if (err.status === 0 || err.status === 413 || err.status >= 500) return `cannot send the reply: ${err.message}`;
       say(`the relay refused the reply: ${err.message}`);
-      await notice({
+      notice({
         kind: 'trouble',
         key: `refused ${run.thread} ${run.messages.map((m) => m.id).join(' ')}`,
         text: `the relay refused the agent's reply to ${who}: ${field(err.message)}. hw log shows the thread`,
@@ -1543,7 +1565,7 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
     writeState(attemptsFile, attempts);
     say(`failed (${failure}); ${notes.join('; ')}`);
     for (const m of messages.filter((m) => spent.includes(m.id))) {
-      await notice({
+      notice({
         kind: 'trouble',
         key: `gave up ${m.id}`,
         text: `hw watch gave up on message ${m.id} from ${field(m.from)} in thread ${field(m.thread_id)} after ${GIVE_UP_AFTER} failed runs (${field(clip(failure, 200))}); hw log shows it`,
@@ -1595,7 +1617,7 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
         told.add(m.id);
         say(`withheld message ${m.id} from ${field(m.from)}: ${v.leave}. It stays on the relay until your human acts; to drop it: hw ack ${m.id}`);
         const keysChanged = m.from && m.from_keys && changed(m.from, m.from_keys);
-        await notice({
+        notice({
           kind: 'trouble',
           key: `withheld ${m.id}`,
           text: `message ${m.id} from ${field(m.from)} waits on the relay unread: ${field(v.leave)}`,
@@ -1610,17 +1632,18 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
   }
 
   // What waits for the owner, from each inbox read: a notice for an item not told before, or one for all of them when
-  // several arrive at once or past HELD_PER_HOUR. heldFile keeps the ids told that still wait, across restarts.
-  const heldAt: number[] = [];
-  async function tellWaiting(rows: Waiting[]) {
+  // several arrive at once. Past REQUESTS_PER_HOUR, contact requests wait untold until the hour allows one notice for
+  // all of them; what a contact or the agent itself sent never waits behind them. heldFile keeps the ids told, across
+  // restarts, and forgets those that no longer wait once `rows` holds all that do.
+  const requestsAt: number[] = [];
+  function tellWaiting(rows: Waiting[], total: number) {
     const told: number[] = readState(heldFile, []);
-    const fresh = rows.filter((row) => !told.includes(row.id));
-    if (fresh.length === 0 && told.length === rows.length) return;
-    if (fresh.length > 0) {
-      while (heldAt.length > 0 && heldAt[0] < Date.now() - UNITS.h) heldAt.shift();
-      if (heldAt.length >= HELD_PER_HOUR) return;
-      heldAt.push(Date.now());
-    }
+    while (requestsAt.length > 0 && requestsAt[0] < Date.now() - UNITS.h) requestsAt.shift();
+    const full = requestsAt.length >= REQUESTS_PER_HOUR;
+    const fresh = rows.filter((row) => !told.includes(row.id) && !(full && row.status === 'request'));
+    if (fresh.some((row) => row.status === 'request')) requestsAt.push(Date.now());
+    const known = total > rows.length ? told : told.filter((id) => rows.some((row) => row.id === id));
+    if (fresh.length === 0 && known.length === told.length) return;
     const who = (row: Waiting) => `${field(row.from)}${row.name ? ` (${field(clip(row.name, 64))})` : ''}`;
     const what = (row: Waiting) =>
       row.status === 'request' ? `a contact request from ${who(row)}`
@@ -1628,7 +1651,7 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
       : `your agent's message to ${field(row.to)}`;
     if (fresh.length === 1) {
       const [row] = fresh;
-      await notice({
+      notice({
         kind: 'held',
         key: `held ${row.id}`,
         text: `${what(row)} waits for you; hw owner queue shows it`,
@@ -1637,21 +1660,27 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
         act: LET_THROUGH[row.status]?.act(row),
       });
     } else if (fresh.length > 1) {
-      const named = fresh.slice(0, 3).map(what).join(', ');
-      const more = fresh.length > 3 ? ` and ${fresh.length - 3} more` : '';
-      await notice({
+      notice({
         kind: 'held',
         key: `held ${fresh.map((row) => row.id).join(' ')}`,
-        text: `${fresh.length} items wait for you: ${named}${more}; hw owner queue shows them`,
+        text: `${total} items wait for you, the newest: ${fresh.slice(-3).map(what).join(', ')}; hw owner queue shows them`,
         act: 'hw owner queue',
       });
     }
-    writeState(heldFile, rows.map((row) => row.id));
+    writeState(heldFile, [...known, ...fresh.map((row) => row.id)].slice(-1000));
   }
 
   say(`watching ${me} with: ${describe}; at most ${plural(maxRuns, 'run')} a UTC day, ${timeout} s each`);
   if (preset) say(`the agent answers from the files in ${field(cwd)}, so whoever may write to it can learn what is in them`);
   say(`notices for your owner go to: ${notifyText()}; hw notify changes it, and hw notices lists them`);
+  // What an earlier watch recorded and was stopped before it could deliver.
+  for (const n of readJsonl<Notice>(noticesFile(me))) if (n.delivered === undefined && n.kind !== 'test') post(n);
+  // Once the relay took the first read, or could not be reached, which watch rides out, hw service counts watch as up.
+  let ready = false;
+  const up = () => {
+    if (!ready) fs.writeFileSync(path.join(dir, READY), `${process.pid}\n`, { mode: 0o600 });
+    ready = true;
+  };
   let backoff = 1;
   // A read waits only when the one before brought nothing: the first read, and the one after runs, return at once, so
   // what came to wait for the owner before watch started or during a run is told then. The relay ends a waiting read
@@ -1662,20 +1691,23 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
     const leaseEnd = Date.now() + lease * 1000;
     let messages: Sealed[];
     let waiting: Waiting[] | undefined;
+    let total: number;
     try {
-      ({ messages, waiting } = await call(config.server, 'GET', `/v1/inbox?wait=${wait}&lease=${lease}`, config.key, undefined, idle.signal));
+      ({ messages, waiting, waiting_total: total } = await call(config.server, 'GET', `/v1/inbox?wait=${wait}&lease=${lease}`, config.key, undefined, idle.signal));
       wait = messages.length > 0 ? 0 : 30;
     } catch (err: any) {
       if (stopping) break;
       if (err.status >= 400 && err.status < 500) await quit(err.message); // a bad key does not fix itself
+      up();
       say(`${err.message}; trying again in ${backoff} s`);
       await sleep(backoff * 1000, idle.signal);
       backoff = Math.min(backoff * 2, 60);
       continue;
     }
+    up();
     backoff = 1;
     // A relay older than notices sends no waiting rows. They are for the owner, never for the agent.
-    if (waiting) await tellWaiting(waiting);
+    if (waiting) tellWaiting(waiting, total);
     for (const run of byThread(await opened(messages))) {
       // A thread whose lease could end during its run waits for the next read instead.
       if (stopping || Date.now() + timeout * 1000 > leaseEnd) break;
@@ -1684,6 +1716,7 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
       await runOnce(run, count);
     }
   }
+  await posted();
   say('stopped');
   process.exit(0);
 }
@@ -1699,7 +1732,7 @@ type Manager = {
   stop: () => void; // and keeps it from starting at the next boot or login
   remove: () => void;
   lines: (since?: number) => string[]; // the last lines it printed
-  notes: () => string[];
+  reach: () => { when: string; note?: string }; // when it runs, and what the human should know about that
 };
 
 // A command's output, or undefined when it fails or is missing.
@@ -1752,13 +1785,18 @@ function systemd(address: string): Manager {
       return (text ?? '').split('\n').filter(Boolean);
     },
     // Without lingering, the user manager and its services stop when the user's last session ends.
-    notes: () => {
-      if (output('loginctl', ['show-user', os.userInfo().username, '-P', 'Linger'])?.trim() === 'yes') return [];
-      if (output('loginctl', ['--no-ask-password', 'enable-linger']) !== undefined) return ['turned on lingering, so the service runs while you are logged out'];
-      return [
-        'the service stops when you log out, since systemd does not let you linger. To keep it running, have an administrator ' +
+    reach: () => {
+      const when = 'through logout, reboot, crashes and relay restarts';
+      if (output('loginctl', ['show-user', os.userInfo().username, '-P', 'Linger'])?.trim() === 'yes') return { when };
+      if (output('loginctl', ['--no-ask-password', 'enable-linger']) !== undefined) {
+        return { when, note: 'turned on lingering, so the service runs while you are logged out' };
+      }
+      return {
+        when: 'while you are logged in, through crashes and relay restarts',
+        note:
+          'the service stops when you log out, since systemd does not let you linger. To keep it running, have an administrator ' +
           `run: sudo loginctl enable-linger ${os.userInfo().username}`,
-      ];
+      };
     },
   };
 }
@@ -1802,7 +1840,8 @@ function launchd(address: string): Manager {
         return [];
       }
     },
-    notes: () => [],
+    // A LaunchAgent belongs to the login session: it starts at login, not at boot.
+    reach: () => ({ when: 'while you are logged in to this Mac, through crashes and relay restarts' }),
   };
 }
 
@@ -1863,29 +1902,23 @@ async function service(config: Config, sub: string | undefined, opts: Record<str
   const manager = process.platform === 'darwin' ? launchd(me) : systemd(me);
   const dir = stateDir(me);
   const savedFile = path.join(dir, 'service.json');
-  const holder = () => {
+  const pidIn = (name: string) => {
     try {
-      return Number(fs.readFileSync(path.join(dir, 'watch.lock'), 'utf8'));
+      return Number(fs.readFileSync(path.join(dir, name), 'utf8'));
     } catch {
       return 0;
     }
   };
   const lastLines = (since?: number) => quoted(manager.lines(since).join('\n') || '(nothing)');
-  // Waits up to 15 s until the service's own process holds watch.lock, and still does a second later: a watcher that
-  // the relay refuses takes the lock and exits.
-  const comeUp = (since: number) => {
+  // Starts the service, and waits up to 15 s until its own process is past watch's first read: a watcher that the relay
+  // refuses holds watch.lock too, until it told the owner and exits.
+  const comeUp = () => {
     manager.start();
     for (const end = Date.now() + 15_000; Date.now() < end; pause(200)) {
       const pid = manager.pid();
-      if (pid <= 0 || holder() !== pid) continue;
-      pause(1000);
-      if (manager.pid() === pid && holder() === pid) return pid;
+      if (pid > 0 && pidIn(READY) === pid) return pid;
     }
-    manager.stop();
-    fail(
-      `${manager.name} did not start watching within 15 s, so hw stopped it. The last lines it printed:\n${lastLines(since)}\n` +
-        'Fix that, then run hw service install again; hw service uninstall removes it',
-    );
+    return 0;
   };
 
   if (sub === 'install') {
@@ -1894,14 +1927,22 @@ async function service(config: Config, sub: string | undefined, opts: Record<str
     for (const rule of opts.allow ?? []) args.push('--allow', rule);
     args.push('--cwd', cwd);
     for (const name of ['max-runs', 'timeout']) if (opts[name] !== undefined) args.push(`--${name}`, opts[name]);
-    const running = holder();
+    const running = pidIn('watch.lock');
     if (alive(running) && running !== manager.pid()) fail(otherWatcher(me, running));
     const text = manager.text({ address: me, argv: [nodeBinary(), path.resolve(process.argv[1]), ...args], cwd, env: serviceEnv() });
     fs.mkdirSync(path.dirname(manager.file), { recursive: true });
     writePrivate(manager.file, text);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     writeState(savedFile, { command: `hw ${args.map(shellWord).join(' ')}`, cwd, maxRuns });
-    const pid = comeUp(Date.now());
+    const since = Date.now();
+    const pid = comeUp();
+    if (pid === 0) {
+      manager.stop();
+      fail(
+        `${manager.name} did not start watching within 15 s, so hw stopped it. The last lines it printed:\n${lastLines(since)}\n` +
+          'Fix that, then run hw service install again; hw service uninstall removes it',
+      );
+    }
     const withheld = API_KEYS.filter((name) => process.env[name]);
     if (withheld.length > 0) {
       console.error(
@@ -1909,14 +1950,15 @@ async function service(config: Config, sub: string | undefined, opts: Record<str
           'agent needs one, sign the agent in with its own login, or give --run a script that reads the key from a file',
       );
     }
-    for (const note of manager.notes()) console.error(`hw: ${note}`);
+    const { when, note } = manager.reach();
+    if (note) console.error(`hw: ${note}`);
     // hw notify tested its target when it was set. The default, the desktop, is tested here: a server has none.
     const untested = !fs.existsSync(notifyPath());
-    const { error } = untested ? await tell(me, testNotice('hw service install')) : {};
+    const error = untested ? await sendTest(me, 'hw service install') : undefined;
     return console.log(
       [
         `installed ${manager.file}, and it runs (pid ${pid}): ${me} answers its messages with ` +
-          `hw ${args.map(shellWord).join(' ')}, through logout, reboot, crashes and relay restarts.`,
+          `hw ${args.map(shellWord).join(' ')}, ${when}.`,
         ...(preset ? [`Contacts who write to ${me} can learn what is in ${cwd}.`] : []),
         error ? `Nothing tells you yet when something needs you: ${error}. Until then, hw notices lists it.`
         : `What needs you goes to: ${notifyText()}${untested ? ', where a test notice just went' : ''}. hw notify <target> changes that, and hw notices lists it.`,
@@ -1935,7 +1977,12 @@ async function service(config: Config, sub: string | undefined, opts: Record<str
     fs.rmSync(savedFile, { force: true });
     return console.log(`removed ${manager.file}: ${me} no longer answers on its own. Its account, keys and logs stay, and hw log shows what it said`);
   }
-  if (sub === 'restart') return console.log(`restarted ${manager.name}: pid ${comeUp(Date.now())}`);
+  if (sub === 'restart') {
+    const since = Date.now();
+    const pid = comeUp();
+    if (pid > 0) return console.log(`restarted ${manager.name}: pid ${pid}`);
+    fail(`${manager.name} is not watching 15 s after the restart, and tries again every 30 s. The last lines it printed:\n${lastLines(since)}`);
+  }
 
   const saved = readState<{ command?: string; cwd?: string; maxRuns?: number }>(savedFile, {});
   const pid = manager.pid();
@@ -1943,7 +1990,7 @@ async function service(config: Config, sub: string | undefined, opts: Record<str
   const budget = readState(path.join(dir, 'budget.json'), { day: today, runs: 0 });
   let since = '';
   try {
-    if (holder() === pid) since = `, since ${fs.statSync(path.join(dir, 'watch.lock')).mtime.toISOString()}`;
+    if (pidIn('watch.lock') === pid) since = `, since ${fs.statSync(path.join(dir, 'watch.lock')).mtime.toISOString()}`;
   } catch {}
   console.log(
     [
@@ -2058,6 +2105,10 @@ async function main(argv: string[]) {
   // Only this machine's thread logs: no relay call and no key.
   if (command === 'log') return printLog(config.address, opts);
   if (command === 'notices') return printNotices(config.address, opts);
+  // These set a command that runs, or a URL that gets text, outside the limits of the agent's run.
+  if (process.env.HW_THREAD && (command === 'notify' || command === 'service')) {
+    fail(`hw ${command} is for your human, and hw watch started this run to answer a message: do not run it`);
+  }
   if (command === 'notify') return setNotify(config.address, args, opts);
   // A local act of the human, like hw watch: no relay call and no owner key.
   if (command === 'service') return service(config, args[0], opts);
