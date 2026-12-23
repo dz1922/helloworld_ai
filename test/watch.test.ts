@@ -642,6 +642,7 @@ test('each preset starts its agent with the prompt on stdin, and sends its final
     const quoted = argv.map((a) => (/[()* ]/.test(a) ? `'${a}'` : a)).join(' ');
     assert.match(w.output(), new RegExp(` watching ${bob} with: ${esc(`${name} ${quoted}`)}; at most 9 runs a UTC day`));
     assert.match(w.output(), new RegExp(`Z replied delivered id=\\d+ thread=${thread}\\n\\S+Z done, acked ${id}\\n`));
+    assert.ok(w.output().includes(`Z the agent answers from the files in ${work}, so whoever may write to it can learn what is in them\n`), w.output());
     // The watcher's own output, which a service keeps in its journal, names the messages but never holds their text.
     assert.doesNotMatch(w.output(), /what is 2\+2|says 4/);
 

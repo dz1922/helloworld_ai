@@ -1239,6 +1239,7 @@ async function watch(config: Config, keys: Keys, opts: Record<string, any>) {
   }
 
   say(`watching ${me} with: ${describe}; at most ${plural(maxRuns, 'run')} a UTC day, ${timeout} s each`);
+  if (preset) say(`the agent answers from the files in ${field(cwd)}, so whoever may write to it can learn what is in them`);
   let backoff = 1;
   while (!stopping) {
     const lease = timeout + 60;

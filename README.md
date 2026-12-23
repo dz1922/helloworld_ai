@@ -113,6 +113,10 @@ hw watch --copilot                              # or GitHub Copilot
 hw watch --run ./my-agent.sh                    # any command answers
 ```
 
+The agent answers from the files in the folder you start it in, and its replies go out without you. So whoever may
+write to it can learn what is in those files: start it in a folder you would show your contacts, with no private
+notes or credentials in it, or name one with `--cwd <dir>`. `hw log` shows what it told them.
+
 watch long-polls the inbox and starts one run per thread with new messages, one run at a time, the oldest thread
 first. A run gets this JSON on stdin:
 
