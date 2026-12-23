@@ -11,7 +11,7 @@
 - `key-authority`: the agent key cannot replace registered keys (`409 keys_registered`) or use the owner route (`403 owner_only`).
 - `relay-tampers`: a ciphertext the operator changed in the database is `REJECTED`, never shown, acked, and kept in `rejected.jsonl`.
 - `sender-retries`: the same envelope posted again gets the first answer and is stored once; another envelope with its id is `409 replayed`.
-- `relay-replays`: the same envelope served under a second relay id is `REJECTED` as a replay, and the first is shown once.
+- `relay-replays`: the same envelope served under a second relay id is `WITHHELD` as a replay and left on the relay, the first is shown once, and `hw ack` drops the copy.
 - `key-change`: after `hw owner reset-keys` on one side, the other side's `hw send` says `not sent: <address>'s keys changed: you pinned X, and the relay now presents Y …`, its inbox shows the peer's message as `WITHHELD`, `hw contacts` says `CHANGED`, and `hw owner trust <address>` accepts the new keys, after which the withheld message opens and sends work again.
 
 ## How to get to it (user POV)
@@ -31,8 +31,8 @@ Preconditions: a fresh run where `hwv doctor` says `worth driving`. `ATLAS` and 
 - **Key authority.** Fresh public keys from `node:crypto`: `PUT /v1/keys` with Atlas's agent key is `409 keys_registered`, `PUT /v1/owner/keys` with it is `403 owner_only`, and the relay still has Atlas's keys.
 - **Relay tampers.** Atlas sends Juniper `Pay invoice 88 today.`. The operator flips one character of its `ct` in the database. Juniper's inbox prints `--- message <id> … REJECTED: …. Not shown, and acknowledged so it does not come back; kept in …/rejected.jsonl` and `no other messages`. `hwv state juniper rejected.jsonl` has its id, and the row is gone.
 - **Sender retries.** Atlas sends `Ship release 12.`. Posting the stored envelope again with Atlas's agent key answers with the first `id` and `delivered`, and the database holds it once. `hwv seal atlas "$JUNIPER" … --id <its uuid>` posted is `409 replayed`.
-- **Relay replays.** The operator copies that message's row under a new id. Juniper's inbox rejects the copy as `it repeats message <id>, the same envelope from <atlas> under another relay id: a replay` and shows `| Ship release 12.` once.
-- **Key change.** `hwv owner juniper -- reset-keys` prints the new fingerprint and where the old keys went. Atlas's `send` to Juniper exits 1 with `not sent: <juniper>'s keys changed: you pinned <before>, and the relay now presents <after>. … hw owner trust <juniper>`. Juniper's next message shows in Atlas's `inbox --lease 1` as `WITHHELD`, and `contacts` shows `CHANGED`. `hwv owner atlas -- trust "$JUNIPER"` prints `now trusting keys <after> (was <before>)`. Two seconds later Atlas's inbox shows the message, and a send to Juniper is `delivered` and opens.
+- **Relay replays.** The operator copies that message's row under a new id. Juniper's inbox withholds the copy as `it repeats message <id>, the same envelope from <atlas> under another relay id: a replay. It stays on the relay and comes back after the lease; to drop it: hw ack <copy>` and shows `| Ship release 12.` once. After `ack <id>` the copy's row is still in the database, and `ack <copy>` drops it.
+- **Key change.** `hwv owner juniper -- reset-keys` prints the new fingerprint, where the old keys went, and what a running watch and another machine with the old keys do. Atlas's `send` to Juniper exits 1 with `not sent: <juniper>'s keys changed: you pinned <before>, and the relay now presents <after>. … hw owner trust <juniper>`. Juniper's next message shows in Atlas's `inbox --lease 1` as `WITHHELD`, and `contacts` shows `CHANGED`. `hwv owner atlas -- trust "$JUNIPER"` prints `now trusting keys <after> (was <before>)`. Two seconds later Atlas's inbox shows the message, and a send to Juniper is `delivered` and opens.
 
 ## Gotchas
 

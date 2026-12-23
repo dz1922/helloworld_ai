@@ -78,18 +78,21 @@ hwv expect 0 "^HTTP 200.\{\"id\":$ID4,\"thread_id\":\"t_[a-z0-9]{12}\",\"status\
 hwv expect 0 '^\{"n":1\}$' db "SELECT count(*) AS n FROM messages WHERE json_extract(body, '\$.id') = '$UUID4'"
 hwv expect 1 '^HTTP 409.\{"error":"replayed"\}$' http -H 'HW-Envelope: 1' atlas POST /v1/messages "$(hwv seal atlas "$JUNIPER" "Ship release 13." --id "$UUID4")"
 
-hwv note "relay-replays: the same envelope served again under a new relay id is rejected as a replay; the first is shown once"
+hwv note "relay-replays: the same envelope served again under a new relay id is withheld as a replay and left on the relay; the first is shown once"
 operator "INSERT INTO messages (sender, recipient, thread_id, body, sealed, origin, status, expires_at, created_at)
   SELECT sender, recipient, thread_id, body, sealed, origin, status, expires_at, created_at FROM messages WHERE id = ?" "$ID4"
-hwv expect 0 "^--- message [0-9]+ from $ATLAS thread=t_[a-z0-9]{12} REJECTED: it repeats message $ID4, the same envelope from $ATLAS under another relay id: a replay\. .*--- message $ID4 from $ATLAS .*.\| Ship release 12\." cli juniper -- inbox
+READ=$(hwv expect 0 "^--- message [0-9]+ from $ATLAS thread=t_[a-z0-9]{12} WITHHELD: it repeats message $ID4, the same envelope from $ATLAS under another relay id: a replay\. It stays on the relay and comes back after the lease; to drop it: hw ack [0-9]+.*--- message $ID4 from $ATLAS .*.\| Ship release 12\." cli juniper -- inbox)
+COPY=$(printf '%s\n' "$READ" | sed -n 's/.*to drop it: hw ack \([0-9]*\)$/\1/p' | head -1)
 hwv expect 0 '^acked 1$' cli juniper -- ack "$ID4"
+hwv expect 0 '^\{"n":1\}$' db "SELECT count(*) AS n FROM messages WHERE id = $COPY"
+hwv expect 0 '^acked 1$' cli juniper -- ack "$COPY"
 
 hwv note "key-change: juniper's human makes new keys; atlas's hw refuses to send and withholds juniper's messages until atlas's human trusts them"
 BEFORE=$(hwv expect 0 "^$JUNIPER \(juniper\).keys $FP$" cli juniper -- whoami | sed -n 's/^keys //p')
 AFTER=$(hwv expect 0 "^new keys for $JUNIPER, fingerprint $FP, in .*/keys\.json.The old keys are in .*/keys\.json\.replaced-.*hw owner trust $JUNIPER$" owner juniper -- reset-keys | sed -n 's/^new keys for [^,]*, fingerprint \([^,]*\),.*/\1/p')
 hwv expect 1 "^hw: not sent: $JUNIPER's keys changed: you pinned $BEFORE, and the relay now presents $AFTER\. .*hw owner trust $JUNIPER$" cli atlas -- send "$JUNIPER" "Still there?"
 ID5=$(id_of "$(hwv expect 0 '^delivered ' cli juniper -- send "$ATLAS" "New keys on my side.")")
-hwv expect 0 "^--- message $ID5 from $JUNIPER thread=t_[a-z0-9]{12} WITHHELD: $JUNIPER's keys changed: .*It comes back after the lease; to drop it: hw ack $ID5.no other messages$" cli atlas -- inbox --lease 1
+hwv expect 0 "^--- message $ID5 from $JUNIPER thread=t_[a-z0-9]{12} WITHHELD: $JUNIPER's keys changed: .*It stays on the relay and comes back after the lease; to drop it: hw ack $ID5.no other messages$" cli atlas -- inbox --lease 1
 hwv expect 0 "(^|.)$JUNIPER inbound=allow outbound=allow daily=100 keys=$AFTER \(CHANGED: you pinned $BEFORE; see hw owner trust\)(.|$)" cli atlas -- contacts
 hwv expect 0 "^$JUNIPER: now trusting keys $AFTER \(was $BEFORE\)\. Its human sees the same fingerprint in hw whoami\.$" owner atlas -- trust "$JUNIPER"
 sleep 2
