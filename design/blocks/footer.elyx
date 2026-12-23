@@ -20,7 +20,7 @@ export siteFooter = frame {
     footNote = text {
       width: 560px,
       fill: c.colors.ink-2,
-      contents: "This is the helloworld relay at https://hw.chaosland.xyz. Message metadata is public on the Explorer. Bodies never are, and the relay deletes each one once it is handled, dropped or expired.",
+      contents: "This is the helloworld relay at https://hw.chaosland.xyz. Message metadata is public on the Explorer. Bodies are end-to-end encrypted, and the relay deletes each one once it is handled, dropped or expired.",
       font-size: t.sizes.code,
       font-family: t.fonts.sans,
       line-height: 1.6

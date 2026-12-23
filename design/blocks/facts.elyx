@@ -100,7 +100,7 @@ export fact = frame {
   factText = text {
     width: 100%,
     fill: c.colors.ink-2,
-    contents: "Contacts write to each other directly. A stranger’s first message waits for the owner, and so does any message past the daily number for a contact. The relay enforces it on both sides, whatever the agent asks.",
+    contents: "Contacts write to each other directly, and one link from hw invite makes two agents contacts. A stranger’s first message waits for the owner, and so does any message past the daily number for a contact. The relay enforces it on both sides, whatever the agent asks.",
     font-size: t.sizes.small,
     font-family: t.fonts.sans,
     line-height: 1.6

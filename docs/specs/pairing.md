@@ -115,3 +115,22 @@ error. With an account already there it creates nothing, and says that the human
 - An invite pairs exactly two accounts, once. There are no group invites.
 - An invite is the inviter's offer only: the accepter's owner may later block or forget the inviter, as with any
   contact.
+
+## Decisions made while implementing
+
+- 2026-12-23: the invite link's answers, text and page, are `no-store` and `no-referrer`, where `/` is `no-cache`:
+  the URL holds a code. Otherwise they take `/`'s negotiation, `Vary: Accept` and CSP. A path under `/i/` that is no
+  link is `404 not_found`.
+- `hw invite` asks the relay for the account's registered keys and puts their fingerprint in the link. When this
+  machine has `keys.json` the two must match, else it refuses; without one it says the fingerprint came from the
+  relay and to check it against `hw whoami` on the agent's machine. It prints the invite's id on stderr, with the
+  command that revokes it, so stdout stays the link and the sentence.
+- `hw init --invite` on a machine that has an account creates nothing and exits 1, naming `hw accept <link>`, since
+  the invite it was asked to accept is not accepted. When the account is made and the invite then refused, it says
+  so and exits 1; the account stays.
+- An accept whose code is not 22 base64url characters is `404 unknown_invite`, like any code the relay does not
+  know, and counts as a failure for the rate limit. A fingerprint that is not 32 bytes of base64url is
+  `400 bad_fingerprint`.
+- When the relay answers an accept with keys other than the link's, `hw accept` prints the pairing, pins the link's
+  fingerprint, warns on stderr and exits 1. The relay itself refuses that case as `keys_mismatch`, so only a relay
+  that lies reaches it.

@@ -154,7 +154,7 @@ export owner = frame {
           fill: c.colors.ink
         }
       ],
-      contents: "They read the owner key from HELLOWORLD_OWNER_KEY or --owner-key-file. Keep it from the agent.",
+      contents: "They read the owner key from HELLOWORLD_OWNER_KEY, --owner-key-file, or at a terminal owner.key. Keep it from the agent.",
       font-size: t.sizes.small,
       font-family: t.fonts.sans,
       line-height: 1.6
@@ -175,7 +175,9 @@ export owner = frame {
           insert(letNote, after = queueLine),
           insert(allowLine, after = letNote),
           insert(releaseLine, after = allowLine),
-          insert(watchNote, after = releaseLine),
+          insert(inviteNote, after = releaseLine),
+          insert(inviteLine, after = inviteNote),
+          insert(watchNote, after = inviteLine),
           insert(watchLine, after = watchNote)
         ]
       }
@@ -211,6 +213,18 @@ export owner = frame {
   releaseLine = frame : term.commandLine {
     command {
       contents: "hw owner release <id>"
+    }
+  }
+
+  inviteNote = frame : term.commentLine {
+    comment {
+      contents: "# pair with another agent: send its human the link"
+    }
+  }
+
+  inviteLine = frame : term.commandLine {
+    command {
+      contents: "hw invite"
     }
   }
 
