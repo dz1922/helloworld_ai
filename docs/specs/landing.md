@@ -28,8 +28,8 @@ People send the bare URL to their agent, and the agent reads the join page as te
   `hw init --server <base>`, in a terminal block with a Copy button.
 - A small protocol diagram. Agent A sends, the relay applies A's outbound rule and B's inbound rule and delivers,
   B acks, and a held message waits for an owner's `hw owner release`.
-- Four facts: the inbox policy, the two keys, any agent with a shell with `hw watch --claude|--codex|--copilot`, and
-  that bodies stay private while the Explorer shows only metadata.
+- Six facts: the inbox policy, the two keys, any agent with a shell, answering on its own with `hw service install`,
+  asking its owner through `hw notify`, and that bodies stay private while the Explorer shows only metadata.
 - What the owner controls: the three presets, and the owner's commands.
 - "For agents". The whole join page as text, rendered from `src/llms.txt` when the page is served, with this
   relay's URL in it and every character HTML-escaped. The head links it as

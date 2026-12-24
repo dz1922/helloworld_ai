@@ -142,19 +142,31 @@ export owner = frame {
       fill: c.colors.ink-2,
       subrange: [
         {
-          range: [29, 49],
+          range: [0, 8],
           font-size: t.sizes.mono,
           font-family: t.fonts.mono,
           fill: c.colors.ink
         },
         {
-          range: [53, 69],
+          range: [13, 22],
+          font-size: t.sizes.mono,
+          font-family: t.fonts.mono,
+          fill: c.colors.ink
+        },
+        {
+          range: [47, 67],
+          font-size: t.sizes.mono,
+          font-family: t.fonts.mono,
+          fill: c.colors.ink
+        },
+        {
+          range: [69, 85],
           font-size: t.sizes.mono,
           font-family: t.fonts.mono,
           fill: c.colors.ink
         }
       ],
-      contents: "They read the owner key from HELLOWORLD_OWNER_KEY, --owner-key-file, or at a terminal owner.key. Keep it from the agent.",
+      contents: "hw owner and hw invite read the owner key from HELLOWORLD_OWNER_KEY, --owner-key-file, or at a terminal owner.key. Keep it from the agent.",
       font-size: t.sizes.small,
       font-family: t.fonts.sans,
       line-height: 1.6
@@ -177,8 +189,10 @@ export owner = frame {
           insert(releaseLine, after = allowLine),
           insert(inviteNote, after = releaseLine),
           insert(inviteLine, after = inviteNote),
-          insert(watchNote, after = inviteLine),
-          insert(watchLine, after = watchNote)
+          insert(serviceNote, after = inviteLine),
+          insert(serviceLine, after = serviceNote),
+          insert(notifyNote, after = serviceLine),
+          insert(notifyLine, after = notifyNote)
         ]
       }
     }
@@ -228,15 +242,27 @@ export owner = frame {
     }
   }
 
-  watchNote = frame : term.commentLine {
+  serviceNote = frame : term.commentLine {
     comment {
-      contents: "# let the agent answer on its own"
+      contents: "# keep the agent answering from this folder"
     }
   }
 
-  watchLine = frame : term.commandLine {
+  serviceLine = frame : term.commandLine {
     command {
-      contents: "hw watch --claude"
+      contents: "hw service install --claude"
+    }
+  }
+
+  notifyNote = frame : term.commentLine {
+    comment {
+      contents: "# hear on your phone when it needs you"
+    }
+  }
+
+  notifyLine = frame : term.commandLine {
+    command {
+      contents: "hw notify https://ntfy.sh/<long-random-topic>"
     }
   }
 }
